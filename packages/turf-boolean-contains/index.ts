@@ -409,26 +409,34 @@ function isSegmentCoveredByLine(
   return covered >= 1 - ULP_TOLERANCE;
 }
 
-// Splits segment a->b parametrically at every intersection with `rings` (and
-// at endpoints of collinear ring edges), returning sorted parameters spanning
-// [0, 1] in full double precision without coordinate truncation.
-function splitEdgeParamsByRings(
+// Single-pass split and classification of edge a->b against `rings` and
+// `polygonal`: collects crossing split params and collinear boundary intervals
+// together, then classifies each non-boundary sub-segment midpoint.
+function classifyEdgeInPolygonal(
   a: Position,
   b: Position,
-  rings: Position[][]
-): number[] {
+  polygonal: Polygon | MultiPolygon,
+  rings: Position[][],
+  stopOn: "outside" | "interior"
+): { hasInterior: boolean; hasOutside: boolean } {
   const [ax, ay] = a;
   const [bx, by] = b;
   const dx1 = bx - ax;
   const dy1 = by - ay;
   const segLenSq = dx1 * dx1 + dy1 * dy1;
-  if (segLenSq === 0) return [0, 1];
+  if (segLenSq === 0) return { hasInterior: false, hasOutside: false };
+  const segLen = Math.sqrt(segLenSq);
 
-  const segMinX = Math.min(ax, bx);
-  const segMaxX = Math.max(ax, bx);
-  const segMinY = Math.min(ay, by);
-  const segMaxY = Math.max(ay, by);
+  const aabbPad =
+    Math.max(4 * Number.EPSILON, ULP_TOLERANCE) *
+    Math.max(Math.abs(ax), Math.abs(ay), Math.abs(bx), Math.abs(by));
+  const segMinX = Math.min(ax, bx) - aabbPad;
+  const segMaxX = Math.max(ax, bx) + aabbPad;
+  const segMinY = Math.min(ay, by) - aabbPad;
+  const segMaxY = Math.max(ay, by) + aabbPad;
+
   const params: number[] = [0, 1];
+  const boundaryIntervals: [number, number][] = [];
 
   for (const ring of rings) {
     for (let i = 0; i < ring.length - 1; i++) {
@@ -448,9 +456,11 @@ function splitEdgeParamsByRings(
       const dx2 = dx - cx;
       const dy2 = dy - cy;
       const edgeLenSq = dx2 * dx2 + dy2 * dy2;
+      if (edgeLenSq === 0) continue;
+      const edgeLen = Math.sqrt(edgeLenSq);
       const denom = dx1 * dy2 - dy1 * dx2;
 
-      if (Math.abs(denom) > ULP_TOLERANCE * Math.sqrt(segLenSq * edgeLenSq)) {
+      if (Math.abs(denom) > ULP_TOLERANCE * segLen * edgeLen) {
         const diffX = cx - ax;
         const diffY = cy - ay;
         const t = (diffX * dy2 - diffY * dx2) / denom;
@@ -464,44 +474,43 @@ function splitEdgeParamsByRings(
           params.push(t);
         }
       } else {
-        // Parallel edges: if collinear, project ring edge endpoints onto a->b
-        const cross = (cx - ax) * dy1 - (cy - ay) * dx1;
-        const crossTol =
-          ULP_TOLERANCE * coordsScale(a, b, c, d) * Math.sqrt(segLenSq);
-        if (Math.abs(cross) <= crossTol) {
-          const tc = ((cx - ax) * dx1 + (cy - ay) * dy1) / segLenSq;
-          const td = ((dx - ax) * dx1 + (dy - ay) * dy1) / segLenSq;
-          if (tc > ULP_TOLERANCE && tc < 1 - ULP_TOLERANCE) params.push(tc);
-          if (td > ULP_TOLERANCE && td < 1 - ULP_TOLERANCE) params.push(td);
+        const tc = ((cx - ax) * dx1 + (cy - ay) * dy1) / segLenSq;
+        const td = ((dx - ax) * dx1 + (dy - ay) * dy1) / segLenSq;
+        const lo = Math.max(0, Math.min(tc, td));
+        const hi = Math.min(1, Math.max(tc, td));
+        if (hi > lo) {
+          const scale = coordsScale(a, b, c, d);
+          const tol = Math.max(
+            4 * Number.EPSILON * scale,
+            ULP_TOLERANCE * Math.min(scale, Math.max(segLen, edgeLen))
+          );
+          const d0 = Math.abs(
+            (ax + lo * dx1 - cx) * dy2 - (ay + lo * dy1 - cy) * dx2
+          );
+          const d1 = Math.abs(
+            (ax + hi * dx1 - cx) * dy2 - (ay + hi * dy1 - cy) * dx2
+          );
+          if (d0 <= tol * edgeLen && d1 <= tol * edgeLen) {
+            boundaryIntervals.push([lo, hi]);
+            if (lo > ULP_TOLERANCE && lo < 1 - ULP_TOLERANCE) params.push(lo);
+            if (hi > ULP_TOLERANCE && hi < 1 - ULP_TOLERANCE) params.push(hi);
+          }
         }
       }
     }
   }
 
   if (params.length > 2) params.sort((p, q) => p - q);
-  return params;
-}
-
-// Splits edge a->b against `rings` and classifies every non-degenerate
-// sub-segment against `polygonal`, stopping early when `stopOn` is observed.
-function classifyEdgeInPolygonal(
-  a: Position,
-  b: Position,
-  polygonal: Polygon | MultiPolygon,
-  rings: Position[][],
-  stopOn: "outside" | "interior"
-): { hasInterior: boolean; hasOutside: boolean } {
-  const params = splitEdgeParamsByRings(a, b, rings);
-  const dx = b[0] - a[0];
-  const dy = b[1] - a[1];
-  const origLenSq = dx * dx + dy * dy;
-
-  // If the original edge had no interior split points and either endpoint is
-  // strictly inside `polygonal`, the edge cannot lie along any boundary edge.
-  const unsplitStrictlyInterior =
+  // An unsplit edge with a strictly interior endpoint cannot lie on the boundary
+  // (prevents 4*EPSILON*scale from swallowing a 1e-14 interior chord at lon=100).
+  if (
+    boundaryIntervals.length > 0 &&
     params.length === 2 &&
     (booleanPointInPolygon(a, polygonal, { ignoreBoundary: true }) ||
-      booleanPointInPolygon(b, polygonal, { ignoreBoundary: true }));
+      booleanPointInPolygon(b, polygonal, { ignoreBoundary: true }))
+  ) {
+    boundaryIntervals.length = 0;
+  }
 
   let hasInterior = false;
   let hasOutside = false;
@@ -511,17 +520,13 @@ function classifyEdgeInPolygonal(
     const t1 = params[k + 1];
     if (t1 - t0 <= ULP_TOLERANCE) continue;
 
-    if (!unsplitStrictlyInterior) {
-      const p0: Position = t0 === 0 ? a : [a[0] + t0 * dx, a[1] + t0 * dy];
-      const p1: Position = t1 === 1 ? b : [a[0] + t1 * dx, a[1] + t1 * dy];
-      if (isSubSegmentOnRingsBoundary(p0, p1, dx, dy, origLenSq, rings)) {
-        continue;
-      }
+    const tm = (t0 + t1) / 2;
+    if (boundaryIntervals.some(([lo, hi]) => tm >= lo && tm <= hi)) {
+      continue;
     }
 
-    const tm = (t0 + t1) / 2;
     if (
-      booleanPointInPolygon([a[0] + tm * dx, a[1] + tm * dy], polygonal, {
+      booleanPointInPolygon([ax + tm * dx1, ay + tm * dy1], polygonal, {
         ignoreBoundary: true,
       })
     ) {
@@ -744,90 +749,6 @@ function isPolyInPoly(
   }
 
   return true;
-}
-
-// Squared shortest distance from a point to a line segment on the plane, in
-// the coordinate units of the inputs.
-function pointToSegmentDistanceSq(
-  point: Position,
-  start: Position,
-  end: Position
-): number {
-  const dx = end[0] - start[0];
-  const dy = end[1] - start[1];
-  const lenSq = dx * dx + dy * dy;
-  const t =
-    lenSq > 0
-      ? Math.max(
-          0,
-          Math.min(
-            1,
-            ((point[0] - start[0]) * dx + (point[1] - start[1]) * dy) / lenSq
-          )
-        )
-      : 0;
-  const ox = point[0] - (start[0] + t * dx);
-  const oy = point[1] - (start[1] + t * dy);
-  return ox * ox + oy * oy;
-}
-
-// Whether sub-segment [p0, p1] (derived from an edge with direction
-// (edgeDx, edgeDy)) lies along a single parallel edge of `rings` within
-// ULP-scale double-precision tolerance.
-function isSubSegmentOnRingsBoundary(
-  p0: Position,
-  p1: Position,
-  edgeDx: number,
-  edgeDy: number,
-  edgeLenSq: number,
-  rings: Position[][]
-): boolean {
-  const edgeLen = Math.sqrt(edgeLenSq);
-  const subMinX = Math.min(p0[0], p1[0]);
-  const subMaxX = Math.max(p0[0], p1[0]);
-  const subMinY = Math.min(p0[1], p1[1]);
-  const subMaxY = Math.max(p0[1], p1[1]);
-
-  for (const ring of rings) {
-    for (let i = 0; i < ring.length - 1; i++) {
-      const start = ring[i];
-      const end = ring[i + 1];
-      const ringDx = end[0] - start[0];
-      const ringDy = end[1] - start[1];
-      const ringLenSq = ringDx * ringDx + ringDy * ringDy;
-      if (ringLenSq === 0) continue;
-      const ringLen = Math.sqrt(ringLenSq);
-      if (
-        Math.abs(edgeDx * ringDy - edgeDy * ringDx) >
-        ULP_TOLERANCE * edgeLen * ringLen
-      ) {
-        continue;
-      }
-
-      const scale = coordsScale(p0, p1, start, end);
-      const tol = Math.max(
-        4 * Number.EPSILON * scale,
-        ULP_TOLERANCE * Math.min(scale, Math.max(edgeLen, ringLen))
-      );
-      if (
-        subMinX < Math.min(start[0], end[0]) - tol ||
-        subMaxX > Math.max(start[0], end[0]) + tol ||
-        subMinY < Math.min(start[1], end[1]) - tol ||
-        subMaxY > Math.max(start[1], end[1]) + tol
-      ) {
-        continue;
-      }
-
-      const tolSq = tol * tol;
-      if (
-        pointToSegmentDistanceSq(p0, start, end) <= tolSq &&
-        pointToSegmentDistanceSq(p1, start, end) <= tolSq
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
 }
 
 function bbox2d(bbox: BBox): [number, number, number, number] | null {
