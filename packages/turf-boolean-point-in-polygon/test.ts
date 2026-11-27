@@ -2,6 +2,14 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import test from "tape";
+import {
+  Feature,
+  GeometryCollection,
+  LineString,
+  MultiPolygon,
+  Point,
+  Polygon,
+} from "geojson";
 import { multiPolygon, point } from "@turf/helpers";
 import { polygon } from "@turf/helpers";
 import { booleanPointInPolygon } from "./index.js";
@@ -237,5 +245,347 @@ test("boolean-point-in-polygon -- issue #15", (t) => {
   ]);
 
   t.true(booleanPointInPolygon(pt1, poly));
+  t.end();
+});
+
+test("boolean-point-in-polygon -- unclosed ring closure validation and 3-point degenerate rings", (t) => {
+  const closureError = /First and last coordinates in a ring must be the same/;
+
+  // Unclosed 4-point rectangle sharing x only ([0, 0] vs [0, 2])
+  const unclosedSharedX: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [2, 0],
+        [2, 2],
+        [0, 2],
+      ],
+    ],
+  };
+  t.throws(
+    () => booleanPointInPolygon(point([1, 1]), unclosedSharedX),
+    closureError,
+    "unclosed ring sharing x throws for interior point [1, 1]"
+  );
+  t.throws(
+    () => booleanPointInPolygon(point([-100, 1]), unclosedSharedX),
+    closureError,
+    "unclosed ring sharing x throws consistently for distant point [-100, 1]"
+  );
+
+  // Unclosed 4-point ring sharing y only ([0, 0] vs [1, 0])
+  const unclosedSharedY: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [2, 0],
+        [2, 2],
+        [1, 0],
+      ],
+    ],
+  };
+  t.throws(
+    () => booleanPointInPolygon(point([1, 1]), unclosedSharedY),
+    closureError,
+    "unclosed ring sharing y throws closure error"
+  );
+
+  // Valid outer ring with unclosed hole sharing x only ([2, 2] vs [2, 6])
+  const unclosedHolePoly: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+      [
+        [2, 2],
+        [6, 2],
+        [6, 6],
+        [2, 6],
+      ],
+    ],
+  };
+  t.throws(
+    () => booleanPointInPolygon(point([1, 1]), unclosedHolePoly),
+    closureError,
+    "unclosed hole ring sharing x throws closure error"
+  );
+
+  // 3-point zero-area degenerate closed rings
+  const degenerateOuter: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [10, 0],
+        [0, 0],
+      ],
+    ],
+  };
+  t.false(
+    booleanPointInPolygon(point([5, 0]), degenerateOuter),
+    "3-point zero-area degenerate outer ring returns false for [5, 0]"
+  );
+
+  const degenerateHolePoly: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+      [
+        [2, 5],
+        [8, 5],
+        [2, 5],
+      ],
+    ],
+  };
+  t.true(
+    booleanPointInPolygon(point([5, 5]), degenerateHolePoly, {
+      ignoreBoundary: true,
+    }),
+    "3-point zero-area degenerate hole is ignored under ignoreBoundary: true"
+  );
+
+  t.end();
+});
+
+test("boolean-point-in-polygon -- empty, null, non-polygonal, and non-finite inputs", (t) => {
+  const outerSq: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+    ],
+  };
+
+  // Feature(null) returns false cleanly
+  const nullFeat: Feature<null> = {
+    type: "Feature",
+    properties: {},
+    geometry: null,
+  };
+  t.false(
+    booleanPointInPolygon(point([1, 1]), nullFeat as unknown as Polygon),
+    "Feature(null) returns false without throwing"
+  );
+
+  // Non-Polygon/MultiPolygon geometries throw explicit domain error
+  const lineGeom: LineString = {
+    type: "LineString",
+    coordinates: [
+      [0, 0],
+      [5, 5],
+    ],
+  };
+  const gcGeom: GeometryCollection = {
+    type: "GeometryCollection",
+    geometries: [outerSq],
+  };
+  t.throws(
+    () => booleanPointInPolygon(point([1, 1]), lineGeom as unknown as Polygon),
+    /polygon must be a Polygon or MultiPolygon/,
+    "LineString throws polygon type error"
+  );
+  t.throws(
+    () => booleanPointInPolygon(point([1, 1]), gcGeom as unknown as Polygon),
+    /polygon must be a Polygon or MultiPolygon/,
+    "GeometryCollection throws polygon type error"
+  );
+
+  // Empty Polygon, empty outer ring, empty hole
+  const emptyPoly: Polygon = { type: "Polygon", coordinates: [] };
+  const emptyOuterRing: Polygon = { type: "Polygon", coordinates: [[]] };
+  const emptyHolePoly: Polygon = {
+    type: "Polygon",
+    coordinates: [outerSq.coordinates[0], []],
+  };
+  t.false(
+    booleanPointInPolygon(point([1, 1]), emptyPoly),
+    "empty Polygon returns false"
+  );
+  t.false(
+    booleanPointInPolygon(point([1, 1]), emptyOuterRing),
+    "Polygon with empty outer ring returns false"
+  );
+  t.true(
+    booleanPointInPolygon(point([5, 5]), emptyHolePoly),
+    "Polygon with empty hole ignores empty hole and returns true for interior point"
+  );
+
+  // Empty Point, NaN, and Infinity coordinates return false
+  const emptyPt: Point = { type: "Point", coordinates: [] };
+  t.false(booleanPointInPolygon(emptyPt, outerSq), "empty Point returns false");
+  t.false(
+    booleanPointInPolygon([Number.NaN, 5], outerSq),
+    "NaN point coordinate returns false"
+  );
+  t.false(
+    booleanPointInPolygon([Number.POSITIVE_INFINITY, 5], outerSq),
+    "Infinity point coordinate returns false"
+  );
+
+  t.end();
+});
+
+test("boolean-point-in-polygon -- RFC 7946 3D BBox, antimeridian BBox, Geometry.bbox, and non-finite BBox", (t) => {
+  const sqRing = [
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+  ];
+
+  // 6-element 3D Feature BBox with negative minElevation
+  const poly3dNeg = polygon([sqRing], {}, { bbox: [0, 0, -100, 10, 10, 500] });
+  t.true(
+    booleanPointInPolygon(point([5, 5]), poly3dNeg),
+    "6-element 3D BBox (minZ=-100) accepts interior point [5, 5]"
+  );
+  t.false(
+    booleanPointInPolygon(point([15, 5]), poly3dNeg),
+    "6-element 3D BBox (minZ=-100) rejects out-of-range longitude [15, 5]"
+  );
+  t.false(
+    booleanPointInPolygon(point([5, 15]), poly3dNeg),
+    "6-element 3D BBox (minZ=-100) rejects out-of-range latitude [5, 15]"
+  );
+
+  // 6-element 3D Feature BBox with positive minElevation < maxX
+  const poly3dPos = polygon([sqRing], {}, { bbox: [0, 0, 2, 10, 10, 500] });
+  t.true(
+    booleanPointInPolygon(point([5, 5]), poly3dPos),
+    "6-element 3D BBox (minZ=2) accepts interior point [5, 5]"
+  );
+  t.false(
+    booleanPointInPolygon(point([15, 5]), poly3dPos),
+    "6-element 3D BBox (minZ=2) rejects out-of-range longitude [15, 5]"
+  );
+  t.false(
+    booleanPointInPolygon(point([5, 15]), poly3dPos),
+    "6-element 3D BBox (minZ=2) rejects out-of-range latitude [5, 15]"
+  );
+
+  // Antimeridian west > east BBox (4-element and 6-element)
+  const pacificCoords = [
+    [
+      [
+        [175, -5],
+        [180, -5],
+        [180, 5],
+        [175, 5],
+        [175, -5],
+      ],
+    ],
+    [
+      [
+        [-180, -5],
+        [-175, -5],
+        [-175, 5],
+        [-180, 5],
+        [-180, -5],
+      ],
+    ],
+  ];
+  const pacific4d = multiPolygon(
+    pacificCoords,
+    {},
+    { bbox: [175, -5, -175, 5] }
+  );
+  t.true(
+    booleanPointInPolygon(point([177, 0]), pacific4d),
+    "4-element antimeridian BBox accepts east half [177, 0]"
+  );
+  t.true(
+    booleanPointInPolygon(point([-177, 0]), pacific4d),
+    "4-element antimeridian BBox accepts west half [-177, 0]"
+  );
+  t.false(
+    booleanPointInPolygon(point([0, 0]), pacific4d),
+    "4-element antimeridian BBox rejects exterior [0, 0]"
+  );
+  t.false(
+    booleanPointInPolygon(point([177, 20]), pacific4d),
+    "4-element antimeridian BBox rejects out-of-range latitude [177, 20]"
+  );
+
+  const pacific6d = multiPolygon(
+    pacificCoords,
+    {},
+    { bbox: [175, -5, -200, -175, 5, 400] }
+  );
+  t.true(
+    booleanPointInPolygon(point([177, 0]), pacific6d),
+    "6-element 3D antimeridian BBox accepts east half [177, 0]"
+  );
+  t.true(
+    booleanPointInPolygon(point([-177, 0]), pacific6d),
+    "6-element 3D antimeridian BBox accepts west half [-177, 0]"
+  );
+  t.false(
+    booleanPointInPolygon(point([0, 0]), pacific6d),
+    "6-element 3D antimeridian BBox rejects exterior [0, 0]"
+  );
+  t.false(
+    booleanPointInPolygon(point([177, 20]), pacific6d),
+    "6-element 3D antimeridian BBox rejects out-of-range latitude [177, 20]"
+  );
+
+  // Raw Geometry.bbox passthrough (6-element 3D Polygon & antimeridian MultiPolygon)
+  const rawPoly3d: Polygon = {
+    type: "Polygon",
+    bbox: [0, 0, -100, 10, 10, 500],
+    coordinates: [sqRing],
+  };
+  t.true(
+    booleanPointInPolygon(point([5, 5]), rawPoly3d),
+    "raw Polygon Geometry.bbox (6-element 3D) accepts [5, 5]"
+  );
+  t.false(
+    booleanPointInPolygon(point([5, 15]), rawPoly3d),
+    "raw Polygon Geometry.bbox (6-element 3D) rejects [5, 15]"
+  );
+
+  const rawPacificMp: MultiPolygon = {
+    type: "MultiPolygon",
+    bbox: [175, -5, -175, 5],
+    coordinates: pacificCoords,
+  };
+  t.true(
+    booleanPointInPolygon(point([177, 0]), rawPacificMp),
+    "raw MultiPolygon Geometry.bbox crossing antimeridian accepts [177, 0]"
+  );
+  t.true(
+    booleanPointInPolygon(point([-177, 0]), rawPacificMp),
+    "raw MultiPolygon Geometry.bbox crossing antimeridian accepts [-177, 0]"
+  );
+
+  // Non-finite BBox falls back safely without rejecting interior point
+  const nonFiniteBBoxPoly = polygon(
+    [sqRing],
+    {},
+    { bbox: [Number.POSITIVE_INFINITY, 0, 10, 10] }
+  );
+  t.true(
+    booleanPointInPolygon(point([5, 5]), nonFiniteBBoxPoly),
+    "non-finite BBox does not falsely reject interior point [5, 5]"
+  );
+
   t.end();
 });

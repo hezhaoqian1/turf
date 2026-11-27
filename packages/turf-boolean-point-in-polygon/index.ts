@@ -4,6 +4,7 @@ import {
   Feature,
   MultiPolygon,
   Polygon,
+  Position,
   GeoJsonProperties,
 } from "geojson";
 import { Coord } from "@turf/helpers";
@@ -56,21 +57,39 @@ function booleanPointInPolygon<
 
   const pt = getCoord(point);
   const geom = getGeom(polygon);
-  const type = geom.type;
-  const bbox = polygon.bbox;
-  let polys: any[] = geom.coordinates;
+  if (!geom) {
+    return false;
+  }
+
+  const type: string = geom.type;
+  if (type !== "Polygon" && type !== "MultiPolygon") {
+    throw new Error("polygon must be a Polygon or MultiPolygon");
+  }
+
+  if (pt.length < 2 || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) {
+    return false;
+  }
+
+  const bbox = polygon.bbox ?? geom.bbox;
 
   // Quick elimination if point is not inside bbox
   if (bbox && inBBox(pt, bbox) === false) {
     return false;
   }
 
-  if (type === "Polygon") {
-    polys = [polys];
+  const polys: Position[][][] =
+    geom.type === "Polygon" ? [geom.coordinates] : geom.coordinates;
+  if (!Array.isArray(polys)) {
+    return false;
   }
 
-  for (var i = 0; i < polys.length; ++i) {
-    const polyResult = pip(pt, polys[i]);
+  for (let i = 0; i < polys.length; ++i) {
+    const candidate = preparePolygonRings(polys[i]);
+    if (!candidate) {
+      continue;
+    }
+
+    const polyResult = pip(pt, candidate);
     // If being on the boundary doesn't count, stay in the loop to see if we're inside another polygon
     // The RFC does not prevent polygons from overlapping; https://datatracker.ietf.org/doc/html/rfc7946#section-3.1.7
     if (polyResult === 0 && !options.ignoreBoundary) return true;
@@ -81,6 +100,53 @@ function booleanPointInPolygon<
   return false;
 }
 
+// Validates a linear ring per RFC 7946 §3.1.6: rings with fewer than 4
+// positions (or malformed endpoints) are treated as empty/degenerate; rings
+// with 4+ positions whose first and last XY coordinates differ throw the
+// standard ring-closure error before reaching point-in-polygon-hao.
+function isValidRing(ring: Position[]): boolean {
+  if (!Array.isArray(ring) || ring.length < 4) {
+    return false;
+  }
+  const first = ring[0];
+  const last = ring[ring.length - 1];
+  if (
+    !Array.isArray(first) ||
+    first.length < 2 ||
+    !Array.isArray(last) ||
+    last.length < 2
+  ) {
+    return false;
+  }
+  if (first[0] !== last[0] || first[1] !== last[1]) {
+    throw new Error("First and last coordinates in a ring must be the same");
+  }
+  return true;
+}
+
+// Validates a polygon's exterior ring and holes without allocating on normal
+// inputs, lazily filtering out degenerate (< 4 position) holes only when present.
+function preparePolygonRings(poly: Position[][]): Position[][] | null {
+  if (!Array.isArray(poly) || poly.length === 0 || !isValidRing(poly[0])) {
+    return null;
+  }
+  if (poly.length === 1) {
+    return poly;
+  }
+
+  let candidate: Position[][] | null = null;
+  for (let h = 1; h < poly.length; h++) {
+    if (isValidRing(poly[h])) {
+      if (candidate !== null) {
+        candidate.push(poly[h]);
+      }
+    } else if (candidate === null) {
+      candidate = poly.slice(0, h);
+    }
+  }
+  return candidate ?? poly;
+}
+
 /**
  * inBBox
  *
@@ -89,10 +155,32 @@ function booleanPointInPolygon<
  * @param {BBox} bbox BBox [west, south, east, north]
  * @returns {boolean} true/false if point is inside BBox
  */
-function inBBox(pt: number[], bbox: BBox) {
-  return (
-    bbox[0] <= pt[0] && bbox[1] <= pt[1] && bbox[2] >= pt[0] && bbox[3] >= pt[1]
-  );
+function inBBox(pt: number[], bbox: BBox): boolean {
+  const len = bbox.length;
+  if (len !== 4 && len !== 6) {
+    return true;
+  }
+  const minX = bbox[0];
+  const minY = bbox[1];
+  const maxX = len === 6 ? bbox[3] : bbox[2];
+  const maxY = len === 6 ? bbox[4] : bbox[3];
+  if (
+    !Number.isFinite(minX) ||
+    !Number.isFinite(minY) ||
+    !Number.isFinite(maxX) ||
+    !Number.isFinite(maxY)
+  ) {
+    return true;
+  }
+  if (pt[1] < minY || pt[1] > maxY) {
+    return false;
+  }
+  // RFC 7946 §5.2 antimeridian-crossing bbox (west > east): skip longitude
+  // culling so planar point-in-polygon evaluates the actual ring coordinates.
+  if (minX > maxX) {
+    return true;
+  }
+  return pt[0] >= minX && pt[0] <= maxX;
 }
 
 export { booleanPointInPolygon };
