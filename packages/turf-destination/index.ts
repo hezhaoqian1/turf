@@ -54,15 +54,27 @@ function destination<P extends GeoJsonProperties = GeoJsonProperties>(
   const radians = lengthToRadians(distance, options.units);
 
   // Main
-  const latitude2 = Math.asin(
-    Math.sin(latitude1) * Math.cos(radians) +
-      Math.cos(latitude1) * Math.sin(radians) * Math.cos(bearingRad)
-  );
+  const sinLat1 = Math.sin(latitude1);
+  const cosLat1 = Math.cos(latitude1);
+  const sinRad = Math.sin(radians);
+  const cosRad = Math.cos(radians);
+  const sinBearing = Math.sin(bearingRad);
+  const cosBearing = Math.cos(bearingRad);
+
+  // Clamp sinLat2 to [-1, 1] to prevent floating-point overshoot from producing
+  // NaN in Math.asin when arriving exactly at a pole (preserving NaN inputs).
+  const sinLat2 = sinLat1 * cosRad + cosLat1 * sinRad * cosBearing;
+  const latitude2 = Math.asin(sinLat2 > 1 ? 1 : sinLat2 < -1 ? -1 : sinLat2);
+
+  // Use the algebraically equivalent form with the positive factor cos(lat1)
+  // cancelled out of both atan2 arguments:
+  //   cos(r) - sin(lat1)*sin(lat2) = cos(lat1)*(cos(lat1)*cos(r) - sin(lat1)*sin(r)*cos(brg))
+  // This avoids catastrophic cancellation when departing from the poles.
   const longitude2 =
     longitude1 +
     Math.atan2(
-      Math.sin(bearingRad) * Math.sin(radians) * Math.cos(latitude1),
-      Math.cos(radians) - Math.sin(latitude1) * Math.sin(latitude2)
+      sinBearing * sinRad,
+      cosLat1 * cosRad - sinLat1 * sinRad * cosBearing
     );
   const lng = radiansToDegrees(longitude2);
   const lat = radiansToDegrees(latitude2);
