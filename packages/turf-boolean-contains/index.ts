@@ -47,9 +47,7 @@ function booleanContains(
 ): boolean {
   const geom1 = unwrapGeometry(feature1);
   const geom2 = unwrapGeometry(feature2);
-  if (!geom1 || !geom2) {
-    return false;
-  }
+  if (!geom1 || !geom2) return false;
 
   const type1 = geom1.type;
   const type2 = geom2.type;
@@ -140,9 +138,7 @@ function unwrapGeometry(
 // `@turf/boolean-point-in-polygon` or `@turf/bbox`, preventing 6-element 3D,
 // antimeridian, or stale bboxes from triggering false negatives in planar ops.
 function withoutBBox<T extends Polygon | MultiPolygon>(geom: T): T {
-  if (geom.bbox === undefined) {
-    return geom;
-  }
+  if (geom.bbox === undefined) return geom;
   return { type: geom.type, coordinates: geom.coordinates } as T;
 }
 
@@ -157,9 +153,7 @@ function isLineClosed(line: LineString): boolean {
     return false;
   }
   for (let i = 1; i < coords.length - 1; i++) {
-    if (!compareCoords(coords[i], coords[0])) {
-      return true;
-    }
+    if (!compareCoords(coords[i], coords[0])) return true;
   }
   return false;
 }
@@ -169,16 +163,13 @@ function isLineClosed(line: LineString): boolean {
 // lines exclude their start and end vertices even when revisited or repeated).
 function isPointInLineInterior(pt: Position, line: LineString): boolean {
   const coords = line.coordinates;
-  if (pt.length < 2 || coords.length < 2) {
+  if (pt.length < 2 || coords.length < 2) return false;
+  if (
+    !isLineClosed(line) &&
+    (compareCoords(pt, coords[0]) ||
+      compareCoords(pt, coords[coords.length - 1]))
+  ) {
     return false;
-  }
-  if (!isLineClosed(line)) {
-    if (
-      compareCoords(pt, coords[0]) ||
-      compareCoords(pt, coords[coords.length - 1])
-    ) {
-      return false;
-    }
   }
   return isPointOnLine(pt, line);
 }
@@ -194,7 +185,6 @@ function isPolygonInMultiPolygon(
     return false;
   }
   const poly = withoutBBox(polygon);
-  // Compute the polygon's bbox once instead of once per member polygon
   const polygonBbox = calcBbox(poly);
   return multiPolygon.coordinates.some((coords) =>
     isPolyInPoly({ type: "Polygon", coordinates: coords }, poly, polygonBbox)
@@ -216,17 +206,13 @@ function isMultiLineStringInMultiPolygon(
   const allRings = mp.coordinates.flat(1);
   let oneInterior = false;
   for (const lineCoords of multiLineString.coordinates) {
-    if (lineCoords.length < 2) {
-      return false;
-    }
-    const line: LineString = { type: "LineString", coordinates: lineCoords };
-    const lineStatus = lineInPolygonalStatus(mp, allRings, mpBbox, line);
-    if (lineStatus === "outside") {
-      return false;
-    }
-    if (lineStatus === "interior") {
-      oneInterior = true;
-    }
+    if (lineCoords.length < 2) return false;
+    const status = lineInPolygonalStatus(mp, allRings, mpBbox, {
+      type: "LineString",
+      coordinates: lineCoords,
+    });
+    if (status === "outside") return false;
+    if (status === "interior") oneInterior = true;
   }
   return oneInterior;
 }
@@ -296,11 +282,7 @@ function isMultiPointOnLine(
   }
   let haveFoundInteriorPoint = false;
   for (const coord of multiPoint.coordinates) {
-    // Membership check first so points not on the line exit early
-    if (coord.length < 2 || !isPointOnLine(coord, lineString)) {
-      return false;
-    }
-    // Only probe for an interior point until one has been found
+    if (coord.length < 2 || !isPointOnLine(coord, lineString)) return false;
     if (!haveFoundInteriorPoint && isPointInLineInterior(coord, lineString)) {
       haveFoundInteriorPoint = true;
     }
@@ -321,18 +303,11 @@ function isMultiPointInPoly(
   const poly = withoutBBox(polygonal);
   let oneInside = false;
   for (const coord of multiPoint.coordinates) {
-    // All points must be inside the polygonal geometry (boundary OK)
-    if (!booleanPointInPolygon(coord, poly)) {
-      return false;
-    }
-    // Track if at least one point is strictly in the interior
+    if (!booleanPointInPolygon(coord, poly)) return false;
     if (!oneInside) {
-      oneInside = booleanPointInPolygon(coord, poly, {
-        ignoreBoundary: true,
-      });
+      oneInside = booleanPointInPolygon(coord, poly, { ignoreBoundary: true });
     }
   }
-  // At least one point must be in the interior (not just on boundary)
   return oneInside;
 }
 
@@ -342,38 +317,39 @@ function isLineOnLine(
 ): boolean {
   const coords1 = lineString1.coordinates;
   const coords2 = lineString2.coordinates;
-  if (coords1.length < 2 || coords2.length < 2) {
-    return false;
-  }
-
-  for (let i = 0; i < coords2.length; i++) {
-    if (!isPointOnLine(coords2[i], lineString1)) {
-      return false;
-    }
-  }
+  if (coords1.length < 2 || coords2.length < 2) return false;
+  if (!coords2.every((pt) => isPointOnLine(pt, lineString1))) return false;
 
   let hasNonZeroSegment = false;
   for (let i = 0; i < coords2.length - 1; i++) {
     const a = coords2[i];
     const b = coords2[i + 1];
-    if (compareCoords(a, b)) {
-      continue;
-    }
+    if (compareCoords(a, b)) continue;
     hasNonZeroSegment = true;
-    if (!isSegmentCoveredByLine(a, b, coords1)) {
-      return false;
-    }
+    if (!isSegmentCoveredByLine(a, b, coords1)) return false;
   }
 
-  if (hasNonZeroSegment) {
-    // Any non-degenerate 1D segment covered by lineString1 shares 1D interior
-    // with lineString1 (whose boundary has at most two 0D endpoints).
-    return true;
-  }
+  // Non-degenerate covered segments share 1D interior with lineString1;
+  // zero-length lineString2 must lie strictly in lineString1's interior.
+  return hasNonZeroSegment || isPointInLineInterior(coords2[0], lineString1);
+}
 
-  // Degenerate zero-length lineString2 (all vertices identical): must lie in
-  // the interior of lineString1.
-  return isPointInLineInterior(coords2[0], lineString1);
+function coordsScale(
+  a: Position,
+  b: Position,
+  c: Position,
+  d: Position
+): number {
+  return Math.max(
+    Math.abs(a[0]),
+    Math.abs(a[1]),
+    Math.abs(b[0]),
+    Math.abs(b[1]),
+    Math.abs(c[0]),
+    Math.abs(c[1]),
+    Math.abs(d[0]),
+    Math.abs(d[1])
+  );
 }
 
 // Checks whether segment a->b is completely covered by the union of collinear
@@ -383,8 +359,7 @@ function isSegmentCoveredByLine(
   b: Position,
   lineCoords: Position[]
 ): boolean {
-  const ax = a[0];
-  const ay = a[1];
+  const [ax, ay] = a;
   const dx = b[0] - ax;
   const dy = b[1] - ay;
   const lenSq = dx * dx + dy * dy;
@@ -404,45 +379,32 @@ function isSegmentCoveredByLine(
       continue;
     }
 
-    const scale = Math.max(
-      Math.abs(ax),
-      Math.abs(ay),
-      Math.abs(b[0]),
-      Math.abs(b[1]),
-      Math.abs(c[0]),
-      Math.abs(c[1]),
-      Math.abs(d[0]),
-      Math.abs(d[1])
-    );
     const crossTol =
-      ULP_TOLERANCE * Math.min(scale, Math.max(segLen, edgeLen)) * segLen;
-
-    const crossC = Math.abs((c[0] - ax) * dy - (c[1] - ay) * dx);
-    if (crossC > crossTol) continue;
-    const crossD = Math.abs((d[0] - ax) * dy - (d[1] - ay) * dx);
-    if (crossD > crossTol) continue;
+      ULP_TOLERANCE *
+      Math.min(coordsScale(a, b, c, d), Math.max(segLen, edgeLen)) *
+      segLen;
+    if (
+      Math.abs((c[0] - ax) * dy - (c[1] - ay) * dx) > crossTol ||
+      Math.abs((d[0] - ax) * dy - (d[1] - ay) * dx) > crossTol
+    ) {
+      continue;
+    }
 
     const tc = ((c[0] - ax) * dx + (c[1] - ay) * dy) / lenSq;
     const td = ((d[0] - ax) * dx + (d[1] - ay) * dy) / lenSq;
     const lo = Math.max(0, Math.min(tc, td));
     const hi = Math.min(1, Math.max(tc, td));
-    if (hi > lo) {
-      intervals.push([lo, hi]);
-    }
+    if (hi > lo) intervals.push([lo, hi]);
   }
 
   if (intervals.length === 0) return false;
   intervals.sort((u, v) => u[0] - v[0]);
-
   if (intervals[0][0] > ULP_TOLERANCE) return false;
+
   let covered = intervals[0][1];
   for (let i = 1; i < intervals.length; i++) {
-    if (intervals[i][0] > covered + ULP_TOLERANCE) {
-      return false;
-    }
-    if (intervals[i][1] > covered) {
-      covered = intervals[i][1];
-    }
+    if (intervals[i][0] > covered + ULP_TOLERANCE) return false;
+    if (intervals[i][1] > covered) covered = intervals[i][1];
   }
   return covered >= 1 - ULP_TOLERANCE;
 }
@@ -455,38 +417,33 @@ function splitEdgeParamsByRings(
   b: Position,
   rings: Position[][]
 ): number[] {
-  const ax = a[0];
-  const ay = a[1];
-  const bx = b[0];
-  const by = b[1];
+  const [ax, ay] = a;
+  const [bx, by] = b;
   const dx1 = bx - ax;
   const dy1 = by - ay;
   const segLenSq = dx1 * dx1 + dy1 * dy1;
   if (segLenSq === 0) return [0, 1];
 
-  const segMinX = ax < bx ? ax : bx;
-  const segMaxX = ax < bx ? bx : ax;
-  const segMinY = ay < by ? ay : by;
-  const segMaxY = ay < by ? by : ay;
-
+  const segMinX = Math.min(ax, bx);
+  const segMaxX = Math.max(ax, bx);
+  const segMinY = Math.min(ay, by);
+  const segMaxY = Math.max(ay, by);
   const params: number[] = [0, 1];
 
-  for (let r = 0; r < rings.length; r++) {
-    const ring = rings[r];
+  for (const ring of rings) {
     for (let i = 0; i < ring.length - 1; i++) {
       const c = ring[i];
       const d = ring[i + 1];
-      const cx = c[0];
-      const cy = c[1];
-      const dx = d[0];
-      const dy = d[1];
-
-      const edgeMinX = cx < dx ? cx : dx;
-      const edgeMaxX = cx < dx ? dx : cx;
-      if (edgeMaxX < segMinX || edgeMinX > segMaxX) continue;
-      const edgeMinY = cy < dy ? cy : dy;
-      const edgeMaxY = cy < dy ? dy : cy;
-      if (edgeMaxY < segMinY || edgeMinY > segMaxY) continue;
+      const [cx, cy] = c;
+      const [dx, dy] = d;
+      if (
+        Math.max(cx, dx) < segMinX ||
+        Math.min(cx, dx) > segMaxX ||
+        Math.max(cy, dy) < segMinY ||
+        Math.min(cy, dy) > segMaxY
+      ) {
+        continue;
+      }
 
       const dx2 = dx - cx;
       const dy2 = dy - cy;
@@ -509,34 +466,19 @@ function splitEdgeParamsByRings(
       } else {
         // Parallel edges: if collinear, project ring edge endpoints onto a->b
         const cross = (cx - ax) * dy1 - (cy - ay) * dx1;
-        const scale = Math.max(
-          Math.abs(ax),
-          Math.abs(ay),
-          Math.abs(bx),
-          Math.abs(by),
-          Math.abs(cx),
-          Math.abs(cy),
-          Math.abs(dx),
-          Math.abs(dy)
-        );
-        const crossTol = ULP_TOLERANCE * scale * Math.sqrt(segLenSq);
+        const crossTol =
+          ULP_TOLERANCE * coordsScale(a, b, c, d) * Math.sqrt(segLenSq);
         if (Math.abs(cross) <= crossTol) {
           const tc = ((cx - ax) * dx1 + (cy - ay) * dy1) / segLenSq;
           const td = ((dx - ax) * dx1 + (dy - ay) * dy1) / segLenSq;
-          if (tc > ULP_TOLERANCE && tc < 1 - ULP_TOLERANCE) {
-            params.push(tc);
-          }
-          if (td > ULP_TOLERANCE && td < 1 - ULP_TOLERANCE) {
-            params.push(td);
-          }
+          if (tc > ULP_TOLERANCE && tc < 1 - ULP_TOLERANCE) params.push(tc);
+          if (td > ULP_TOLERANCE && td < 1 - ULP_TOLERANCE) params.push(td);
         }
       }
     }
   }
 
-  if (params.length > 2) {
-    params.sort((p, q) => p - q);
-  }
+  if (params.length > 2) params.sort((p, q) => p - q);
   return params;
 }
 
@@ -578,17 +520,16 @@ function classifyEdgeInPolygonal(
     }
 
     const tm = (t0 + t1) / 2;
-    const midpoint: Position = [a[0] + tm * dx, a[1] + tm * dy];
-    if (booleanPointInPolygon(midpoint, polygonal, { ignoreBoundary: true })) {
+    if (
+      booleanPointInPolygon([a[0] + tm * dx, a[1] + tm * dy], polygonal, {
+        ignoreBoundary: true,
+      })
+    ) {
       hasInterior = true;
-      if (stopOn === "interior") {
-        return { hasInterior, hasOutside };
-      }
+      if (stopOn === "interior") return { hasInterior, hasOutside };
     } else {
       hasOutside = true;
-      if (stopOn === "outside") {
-        return { hasInterior, hasOutside };
-      }
+      if (stopOn === "outside") return { hasInterior, hasOutside };
     }
   }
 
@@ -618,17 +559,13 @@ function lineInPolygonalStatus(
   polyBbox: BBox,
   linestring: LineString
 ): "outside" | "boundary" | "interior" {
-  const lineBbox = calcBbox(linestring, { recompute: true });
-
-  if (!doBBoxOverlap(polyBbox, lineBbox)) {
+  if (!doBBoxOverlap(polyBbox, calcBbox(linestring, { recompute: true }))) {
     return "outside";
   }
 
   const coords = linestring.coordinates;
-  for (let i = 0; i < coords.length; i++) {
-    if (!booleanPointInPolygon(coords[i], polygonal)) {
-      return "outside";
-    }
+  if (!coords.every((pt) => booleanPointInPolygon(pt, polygonal))) {
+    return "outside";
   }
 
   let hasInteriorSegment = false;
@@ -647,12 +584,8 @@ function lineInPolygonalStatus(
       rings,
       "outside"
     );
-    if (hasOutside) {
-      return "outside";
-    }
-    if (hasInterior) {
-      hasInteriorSegment = true;
-    }
+    if (hasOutside) return "outside";
+    if (hasInterior) hasInteriorSegment = true;
   }
 
   if (!hasNonZeroEdge) {
@@ -675,9 +608,7 @@ function findPolygonInteriorPoint(polygon: Polygon): Position | null {
 
   const ys: number[] = [];
   for (const ring of rings) {
-    for (let i = 0; i < ring.length - 1; i++) {
-      ys.push(ring[i][1]);
-    }
+    for (let i = 0; i < ring.length - 1; i++) ys.push(ring[i][1]);
   }
   if (ys.length < 3) return null;
   ys.sort((a, b) => a - b);
@@ -779,9 +710,7 @@ function isPolyInPoly(
 
   // Step 1: Every point of boundary(poly2) must lie in poly1 (interior or boundary).
   for (const ring of rings2) {
-    if (ringViolatesPolygonal(ring, poly1, rings1, "outside")) {
-      return false;
-    }
+    if (ringViolatesPolygonal(ring, poly1, rings1, "outside")) return false;
   }
 
   // Step 2: Interior(poly2) must intersect Interior(poly1) (rejects e.g. poly2
@@ -826,20 +755,20 @@ function pointToSegmentDistanceSq(
 ): number {
   const dx = end[0] - start[0];
   const dy = end[1] - start[1];
-  const segmentLengthSquared = dx * dx + dy * dy;
-
-  let t = 0;
-  if (segmentLengthSquared > 0) {
-    t =
-      ((point[0] - start[0]) * dx + (point[1] - start[1]) * dy) /
-      segmentLengthSquared;
-    if (t < 0) t = 0;
-    else if (t > 1) t = 1;
-  }
-
-  const offsetX = point[0] - (start[0] + t * dx);
-  const offsetY = point[1] - (start[1] + t * dy);
-  return offsetX * offsetX + offsetY * offsetY;
+  const lenSq = dx * dx + dy * dy;
+  const t =
+    lenSq > 0
+      ? Math.max(
+          0,
+          Math.min(
+            1,
+            ((point[0] - start[0]) * dx + (point[1] - start[1]) * dy) / lenSq
+          )
+        )
+      : 0;
+  const ox = point[0] - (start[0] + t * dx);
+  const oy = point[1] - (start[1] + t * dy);
+  return ox * ox + oy * oy;
 }
 
 // Whether sub-segment [p0, p1] (derived from an edge with direction
@@ -854,23 +783,12 @@ function isSubSegmentOnRingsBoundary(
   rings: Position[][]
 ): boolean {
   const edgeLen = Math.sqrt(edgeLenSq);
-  const p0x = p0[0];
-  const p0y = p0[1];
-  const p1x = p1[0];
-  const p1y = p1[1];
-  const subMinX = p0x < p1x ? p0x : p1x;
-  const subMaxX = p0x < p1x ? p1x : p0x;
-  const subMinY = p0y < p1y ? p0y : p1y;
-  const subMaxY = p0y < p1y ? p1y : p0y;
-  const absSubMax = Math.max(
-    Math.abs(p0x),
-    Math.abs(p0y),
-    Math.abs(p1x),
-    Math.abs(p1y)
-  );
+  const subMinX = Math.min(p0[0], p1[0]);
+  const subMaxX = Math.max(p0[0], p1[0]);
+  const subMinY = Math.min(p0[1], p1[1]);
+  const subMaxY = Math.max(p0[1], p1[1]);
 
-  for (let r = 0; r < rings.length; r++) {
-    const ring = rings[r];
+  for (const ring of rings) {
     for (let i = 0; i < ring.length - 1; i++) {
       const start = ring[i];
       const end = ring[i + 1];
@@ -886,24 +804,19 @@ function isSubSegmentOnRingsBoundary(
         continue;
       }
 
-      const scale = Math.max(
-        absSubMax,
-        Math.abs(start[0]),
-        Math.abs(start[1]),
-        Math.abs(end[0]),
-        Math.abs(end[1])
-      );
+      const scale = coordsScale(p0, p1, start, end);
       const tol = Math.max(
         4 * Number.EPSILON * scale,
         ULP_TOLERANCE * Math.min(scale, Math.max(edgeLen, ringLen))
       );
-
-      const edgeMinX = (start[0] < end[0] ? start[0] : end[0]) - tol;
-      const edgeMaxX = (start[0] < end[0] ? end[0] : start[0]) + tol;
-      if (subMinX < edgeMinX || subMaxX > edgeMaxX) continue;
-      const edgeMinY = (start[1] < end[1] ? start[1] : end[1]) - tol;
-      const edgeMaxY = (start[1] < end[1] ? end[1] : start[1]) + tol;
-      if (subMinY < edgeMinY || subMaxY > edgeMaxY) continue;
+      if (
+        subMinX < Math.min(start[0], end[0]) - tol ||
+        subMaxX > Math.max(start[0], end[0]) + tol ||
+        subMinY < Math.min(start[1], end[1]) - tol ||
+        subMaxY > Math.max(start[1], end[1]) + tol
+      ) {
+        continue;
+      }
 
       const tolSq = tol * tol;
       if (
