@@ -18,7 +18,9 @@ import { earthRadius } from "@turf/helpers";
  */
 function area(
   geojson:
-    Feature<Geometry | null> | FeatureCollection<Geometry | null> | Geometry
+    | Feature<Geometry | null, unknown>
+    | FeatureCollection<Geometry | null, unknown>
+    | Geometry
 ): number {
   if (!geojson) {
     return 0;
@@ -101,6 +103,48 @@ const FACTOR = (earthRadius * earthRadius) / 2;
  * @type {number}
  */
 const PI_OVER_180 = Math.PI / 180;
+
+const TWO_PI = 2 * Math.PI;
+const FOUR_PI = 4 * Math.PI;
+const SPHERE_RADIUS_SQ = earthRadius * earthRadius;
+
+// Exact spherical excess area (Eriksson / D3-geo colatitude half-angle formula)
+// anchored at the nearest pole for pole-enclosing geographic rings.
+function polarRingArea(coords: Position[], n: number): number {
+  let latSum = 0;
+  for (let i = 0; i < n; i++) {
+    latSum += coords[i][1];
+  }
+  const flip = latSum < 0 ? -1 : 1;
+
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const p1 = coords[i];
+    const p2 = coords[i + 1 === n ? 0 : i + 1];
+    let dLonDeg = p2[0] - p1[0];
+    if (dLonDeg > 180) {
+      dLonDeg -= 360;
+    } else if (dLonDeg < -180) {
+      dLonDeg += 360;
+    }
+    const dLon = dLonDeg * PI_OVER_180;
+    const halfColat1 = ((90 - flip * p1[1]) * PI_OVER_180) / 2;
+    const halfColat2 = ((90 - flip * p2[1]) * PI_OVER_180) / 2;
+    const s1 = Math.sin(halfColat1);
+    const c1 = Math.cos(halfColat1);
+    const s2 = Math.sin(halfColat2);
+    const c2 = Math.cos(halfColat2);
+    const prod = s1 * s2;
+    total +=
+      2 * Math.atan2(prod * Math.sin(dLon), c1 * c2 + prod * Math.cos(dLon));
+  }
+
+  let wrapped = Math.abs(total) % FOUR_PI;
+  if (wrapped > TWO_PI) {
+    wrapped = FOUR_PI - wrapped;
+  }
+  return wrapped * SPHERE_RADIUS_SQ;
+}
 
 // Chamberlain-Duquette area on continuously unwrapped longitudes for geographic
 // rings that cross the antimeridian without enclosing a pole.
@@ -186,8 +230,13 @@ function ringArea(coords: number[][]): number {
     }
   }
 
-  if (allInGeoRange && hasAntimeridianJump && Math.abs(netWrappedLon) <= 180) {
-    return unwrappedRingArea(coords, coordsLength);
+  if (allInGeoRange) {
+    if (Math.abs(netWrappedLon) > 180) {
+      return polarRingArea(coords, coordsLength);
+    }
+    if (hasAntimeridianJump) {
+      return unwrappedRingArea(coords, coordsLength);
+    }
   }
 
   let total = 0;
