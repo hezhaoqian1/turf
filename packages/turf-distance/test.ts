@@ -4,7 +4,7 @@ import { fileURLToPath } from "url";
 import test from "tape";
 import { loadJsonFileSync } from "load-json-file";
 import { writeJsonFileSync } from "write-json-file";
-import { point } from "@turf/helpers";
+import { earthRadius, point } from "@turf/helpers";
 import { distance } from "./index.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -61,5 +61,69 @@ test("distance -- throws", (t) => {
     () => distance(point([0, 0]), point([10, 10]), { units: "foo" }),
     /units is invalid/
   );
+  t.end();
+});
+
+test("distance -- integer and floating-point antipodal pairs never return NaN and match pi*R within 1e-9 km", (t) => {
+  const halfCircumferenceKm = (Math.PI * earthRadius) / 1000;
+
+  // Integer and float antipodal pairs (including pairs that produce NaN on un-clamped Haversine)
+  const antipodes: Array<[[number, number], [number, number]]> = [
+    [
+      [-180, -58],
+      [0, 58],
+    ],
+    [
+      [0, 8],
+      [180, -8],
+    ],
+    [
+      [-180, 8],
+      [0, -8],
+    ],
+    [
+      [-73, 40],
+      [107, -40],
+    ],
+    [
+      [35.123456, 42.654321],
+      [-144.876544, -42.654321],
+    ],
+    [
+      [0, 90],
+      [0, -90],
+    ],
+    [
+      [0, 0],
+      [180, 0],
+    ],
+  ];
+
+  for (const [p1, p2] of antipodes) {
+    const dKm = distance(point(p1), point(p2));
+    t.true(
+      Number.isFinite(dKm) && Math.abs(dKm - halfCircumferenceKm) < 1e-9,
+      `antipodes ${JSON.stringify(p1)} -> ${JSON.stringify(p2)} match pi*R within 1e-9 km (got ${dKm}, expected ${halfCircumferenceKm})`
+    );
+    const dRad = distance(point(p1), point(p2), { units: "radians" });
+    t.true(
+      Number.isFinite(dRad) && Math.abs(dRad - Math.PI) < 1e-12,
+      `antipodes ${JSON.stringify(p1)} -> ${JSON.stringify(p2)} match pi rad within 1e-12 (got ${dRad})`
+    );
+  }
+
+  // Near-antipodal pair (1e-12 deg offset from exact antipode)
+  const dNear = distance(point([10, 20]), point([-170 + 1e-12, -20]));
+  t.true(
+    Number.isFinite(dNear) && Math.abs(dNear - halfCircumferenceKm) < 1e-6,
+    `near-antipodal pair (1e-12 deg offset) is finite and accurate (got ${dNear})`
+  );
+
+  // NaN input must still propagate NaN
+  t.true(
+    Number.isNaN(distance([Number.NaN, 0], [0, 0])),
+    "NaN coordinate still propagates NaN"
+  );
+
   t.end();
 });

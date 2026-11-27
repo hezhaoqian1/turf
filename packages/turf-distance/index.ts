@@ -40,9 +40,29 @@ function distance(
   var lat1 = degreesToRadians(coordinates1[1]);
   var lat2 = degreesToRadians(coordinates2[1]);
 
-  var a =
+  const a =
     Math.pow(Math.sin(dLat / 2), 2) +
     Math.pow(Math.sin(dLon / 2), 2) * Math.cos(lat1) * Math.cos(lat2);
+
+  // Near antipodes (a > 1 - 1e-6, within ~12.7 km of exact antipode), Haversine
+  // suffers O(sqrt(eps)) cancellation in sqrt(1 - a) and can overshoot a > 1
+  // producing NaN. Switch to the algebraically equivalent spherical Vincenty
+  // formula which is accurate to machine precision across the antipodal region
+  // while leaving all non-antipodal pairs bit-for-bit identical to Haversine.
+  if (a > 1 - 1e-6) {
+    const sinLat1 = Math.sin(lat1);
+    const cosLat1 = Math.cos(lat1);
+    const sinLat2 = Math.sin(lat2);
+    const cosLat2 = Math.cos(lat2);
+    const sinDLon = Math.sin(dLon);
+    const cosDLon = Math.cos(dLon);
+    const num = Math.hypot(
+      cosLat2 * sinDLon,
+      cosLat1 * sinLat2 - sinLat1 * cosLat2 * cosDLon
+    );
+    const den = sinLat1 * sinLat2 + cosLat1 * cosLat2 * cosDLon;
+    return radiansToLength(Math.atan2(num, den), options.units);
+  }
 
   return radiansToLength(
     2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)),
