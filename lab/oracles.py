@@ -1,0 +1,1549 @@
+"""Shapely (GEOS) and GeographicLib dual-track differential oracles for Turf.js."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+
+from geographiclib.geodesic import Geodesic
+from shapely import unary_union
+from shapely.geometry import (
+    GeometryCollection,
+    LineString,
+    MultiLineString,
+    MultiPoint,
+    MultiPolygon,
+    Point,
+    Polygon,
+    shape,
+)
+from shapely.geometry.base import BaseGeometry
+from shapely.ops import transform as shapely_transform
+from shapely.validation import explain_validity
+
+from bridge import UNDEFINED, TurfResult
+
+# Exact Earth mean radius declared in @turf/helpers
+TURF_EARTH_RADIUS_M = 6371008.8
+
+GEO_WGS84 = Geodesic.WGS84
+GEO_SPHERE = Geodesic(TURF_EARTH_RADIUS_M, 0.0)
+
+
+class Verdict(str, Enum):
+    PASS = "PASS"
+    SUSPECTED_TURF_BUG = "SUSPECTED_TURF_BUG"
+    EXPECTED_MODEL_DIFF = "EXPECTED_MODEL_DIFF"
+    INVALID_INPUT_DIFF = "INVALID_INPUT_DIFF"
+    ROBUSTNESS_ISSUE = "ROBUSTNESS_ISSUE"
+    ORACLE_LIMITATION = "ORACLE_LIMITATION"
+
+
+@dataclass
+class EvalResult:
+    verdict: Verdict
+    summary: str
+    turf_summary: Any = None
+    oracle_summary: Any = None
+    metrics: dict[str, Any] = field(default_factory=dict)
+    rationale: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Helpers: GeoJSON validation & geometry extraction
+# ---------------------------------------------------------------------------
+
+
+def has_non_finite(obj: Any) -> bool:
+    """Recursively check whether any numeric value is NaN or +/-Infinity."""
+    if isinstance(obj, bool) or obj is None or isinstance(obj, str) or obj is UNDEFINED:
+        return False
+    if isinstance(obj, float):
+        return math.isnan(obj) or math.isinf(obj)
+    if isinstance(obj, int):
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(has_non_finite(x) for x in obj)
+    if isinstance(obj, dict):
+        return any(has_non_finite(v) for v in obj.values())
+    return False
+
+
+def unwrap_geometry(geojson: Any) -> dict[str, Any] | None:
+    """Extract a Geometry dict from a Feature or raw Geometry."""
+    if not isinstance(geojson, dict):
+        return None
+    gtype = geojson.get("type")
+    if gtype == "Feature":
+        geom = geojson.get("geometry")
+        return geom if isinstance(geom, dict) else None
+    if gtype in (
+        "Point",
+        "MultiPoint",
+        "LineString",
+        "MultiLineString",
+        "Polygon",
+        "MultiPolygon",
+        "GeometryCollection",
+    ):
+        return geojson
+    return None
+
+
+def _validate_ring(ring: Any, path: str, errors: list[str]) -> None:
+    if not isinstance(ring, list):
+        errors.append(f"{path}: ring is not a list")
+        return
+    if len(ring) < 4:
+        errors.append(f"{path}: ring has {len(ring)} positions (< 4)")
+        return
+    for idx, pos in enumerate(ring):
+        if not isinstance(pos, list) or len(pos) < 2:
+            errors.append(f"{path}[{idx}]: invalid position")
+            return
+        if not isinstance(pos[0], (int, float)) or not isinstance(pos[1], (int, float)):
+            errors.append(f"{path}[{idx}]: non-numeric coordinate")
+            return
+        if math.isnan(pos[0]) or math.isinf(pos[0]) or math.isnan(pos[1]) or math.isinf(pos[1]):
+            errors.append(f"{path}[{idx}]: non-finite coordinate")
+            return
+    if ring[0][0] != ring[-1][0] or ring[0][1] != ring[-1][1]:
+        errors.append(f"{path}: unclosed ring ({ring[0]} != {ring[-1]})")
+
+
+def validate_geojson_structure(geojson: Any) -> list[str]:
+    """Validate structural GeoJSON invariants (finite coords, closed rings >= 4)."""
+    errors: list[str] = []
+    if geojson is UNDEFINED or geojson is None:
+        return ["output is null/undefined"]
+    if not isinstance(geojson, dict):
+        return [f"output is not a JSON object: {type(geojson).__name__}"]
+    if has_non_finite(geojson):
+        errors.append("contains NaN or Infinity coordinate")
+
+    gtype = geojson.get("type")
+    if gtype == "FeatureCollection":
+        feats = geojson.get("features")
+        if not isinstance(feats, list):
+            errors.append("FeatureCollection.features is not a list")
+        else:
+            for idx, feat in enumerate(feats):
+                sub = validate_geojson_structure(feat)
+                errors.extend(f"features[{idx}].{e}" for e in sub)
+        return errors
+
+    if gtype == "Feature":
+        geom = geojson.get("geometry")
+        if geom is None:
+            return errors
+        return validate_geojson_structure(geom)
+
+    if gtype == "GeometryCollection":
+        geoms = geojson.get("geometries")
+        if not isinstance(geoms, list):
+            errors.append("GeometryCollection.geometries is not a list")
+        else:
+            for idx, g in enumerate(geoms):
+                sub = validate_geojson_structure(g)
+                errors.extend(f"geometries[{idx}].{e}" for e in sub)
+        return errors
+
+    coords = geojson.get("coordinates")
+    if gtype == "Point":
+        if not isinstance(coords, list) or len(coords) < 2:
+            errors.append("Point coordinates invalid")
+    elif gtype == "MultiPoint":
+        if not isinstance(coords, list):
+            errors.append("MultiPoint coordinates invalid")
+    elif gtype == "LineString":
+        if not isinstance(coords, list) or len(coords) < 2:
+            errors.append(f"LineString has {len(coords) if isinstance(coords, list) else 'invalid'} coords (< 2)")
+    elif gtype == "MultiLineString":
+        if not isinstance(coords, list):
+            errors.append("MultiLineString coordinates invalid")
+        else:
+            for i, line in enumerate(coords):
+                if not isinstance(line, list) or len(line) < 2:
+                    errors.append(f"MultiLineString[{i}] has < 2 coords")
+    elif gtype == "Polygon":
+        if not isinstance(coords, list) or len(coords) == 0:
+            errors.append("Polygon has no rings")
+        else:
+            for i, ring in enumerate(coords):
+                _validate_ring(ring, f"Polygon.ring[{i}]", errors)
+    elif gtype == "MultiPolygon":
+        if not isinstance(coords, list):
+            errors.append("MultiPolygon coordinates invalid")
+        else:
+            for p_idx, poly in enumerate(coords):
+                if not isinstance(poly, list) or len(poly) == 0:
+                    errors.append(f"MultiPolygon[{p_idx}] has no rings")
+                    continue
+                for r_idx, ring in enumerate(poly):
+                    _validate_ring(ring, f"MultiPolygon[{p_idx}].ring[{r_idx}]", errors)
+    else:
+        errors.append(f"unknown GeoJSON type: {gtype!r}")
+    return errors
+
+
+def to_shapely(geojson: Any) -> BaseGeometry:
+    """Convert GeoJSON Geometry/Feature/FeatureCollection into a Shapely geometry."""
+    if not isinstance(geojson, dict):
+        raise ValueError(f"Expected dict GeoJSON, got {type(geojson).__name__}")
+    gtype = geojson.get("type")
+    if gtype == "FeatureCollection":
+        geoms = [to_shapely(f) for f in geojson.get("features", [])]
+        if not geoms:
+            return GeometryCollection()
+        return GeometryCollection(geoms)
+    if gtype == "Feature":
+        geom = geojson.get("geometry")
+        if geom is None:
+            return GeometryCollection()
+        return to_shapely(geom)
+    return shape(geojson)
+
+
+def extract_polygonal(geom: BaseGeometry) -> BaseGeometry:
+    """Keep only 2D polygonal components (matching Turf intersect/union/difference semantics)."""
+    if geom.is_empty:
+        return Polygon()
+    if isinstance(geom, (Polygon, MultiPolygon)):
+        return geom
+    if isinstance(geom, GeometryCollection):
+        polys: list[Polygon] = []
+        for sub in geom.geoms:
+            extracted = extract_polygonal(sub)
+            if isinstance(extracted, Polygon) and not extracted.is_empty:
+                polys.append(extracted)
+            elif isinstance(extracted, MultiPolygon):
+                polys.extend(p for p in extracted.geoms if not p.is_empty)
+        if not polys:
+            return Polygon()
+        if len(polys) == 1:
+            return polys[0]
+        return unary_union(polys)
+    return Polygon()
+
+
+def extract_all_points(geojson: Any) -> list[tuple[float, float]]:
+    """Collect all 2D coordinates from any GeoJSON object."""
+    pts: list[tuple[float, float]] = []
+
+    def walk_coords(c: Any) -> None:
+        if not isinstance(c, list) or not c:
+            return
+        if isinstance(c[0], (int, float)) and len(c) >= 2:
+            pts.append((float(c[0]), float(c[1])))
+        else:
+            for item in c:
+                walk_coords(item)
+
+    def walk_obj(obj: Any) -> None:
+        if not isinstance(obj, dict):
+            return
+        t = obj.get("type")
+        if t == "FeatureCollection":
+            for f in obj.get("features", []):
+                walk_obj(f)
+        elif t == "Feature":
+            walk_obj(obj.get("geometry"))
+        elif t == "GeometryCollection":
+            for g in obj.get("geometries", []):
+                walk_obj(g)
+        elif "coordinates" in obj:
+            walk_coords(obj["coordinates"])
+
+    walk_obj(geojson)
+    return pts
+
+
+def angle_diff_deg(a: float, b: float) -> float:
+    """Smallest signed angular difference (a - b) wrapped to (-180, 180]."""
+    d = (a - b + 180.0) % 360.0 - 180.0
+    if d == -180.0:
+        return 180.0
+    return d
+
+
+# ---------------------------------------------------------------------------
+# 1. Polygon Overlay Oracles: intersect, union, difference
+# ---------------------------------------------------------------------------
+
+
+def evaluate_overlay(op: str, payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
+    try:
+        g1 = to_shapely(payload["geom1"])
+        g2 = to_shapely(payload["geom2"])
+    except Exception as exc:
+        return EvalResult(
+            verdict=Verdict.ORACLE_LIMITATION,
+            summary=f"Shapely failed to parse input: {exc}",
+        )
+
+    inputs_valid = g1.is_valid and g2.is_valid
+    validity_notes = []
+    if not g1.is_valid:
+        validity_notes.append(f"geom1 invalid: {explain_validity(g1)}")
+    if not g2.is_valid:
+        validity_notes.append(f"geom2 invalid: {explain_validity(g2)}")
+
+    if not turf_res.ok:
+        verdict = Verdict.SUSPECTED_TURF_BUG if inputs_valid else Verdict.INVALID_INPUT_DIFF
+        return EvalResult(
+            verdict=verdict,
+            summary=f"Turf {op} threw {turf_res.error_type}: {turf_res.error}",
+            turf_summary={"error": turf_res.error},
+            oracle_summary={"inputs_valid": inputs_valid, "notes": validity_notes},
+            rationale="Valid polygons should not cause Turf overlay operations to throw."
+            if inputs_valid
+            else "; ".join(validity_notes),
+        )
+
+    if not inputs_valid:
+        # Still inspect Turf output for structural errors (NaN / unclosed rings)
+        if turf_res.result is not None:
+            struct_errs = validate_geojson_structure(turf_res.result)
+            if struct_errs:
+                return EvalResult(
+                    verdict=Verdict.ROBUSTNESS_ISSUE,
+                    summary=f"Invalid input caused malformed GeoJSON output: {struct_errs[0]}",
+                    metrics={"struct_errors": struct_errs},
+                    rationale="; ".join(validity_notes),
+                )
+        return EvalResult(
+            verdict=Verdict.INVALID_INPUT_DIFF,
+            summary=f"Skipped strict GEOS overlay diff due to invalid input ({'; '.join(validity_notes)})",
+            rationale="OGC Simple Features requires valid input polygons for well-defined overlay semantics.",
+        )
+
+    try:
+        if op == "intersect":
+            expected = extract_polygonal(g1.intersection(g2))
+        elif op == "union":
+            expected = extract_polygonal(unary_union([g1, g2]))
+        elif op == "difference":
+            expected = extract_polygonal(g1.difference(g2))
+        else:
+            raise ValueError(f"Unsupported overlay op: {op}")
+    except Exception as exc:
+        return EvalResult(
+            verdict=Verdict.ORACLE_LIMITATION,
+            summary=f"GEOS {op} raised: {exc}",
+        )
+
+    if turf_res.result is None:
+        turf_geom: BaseGeometry = Polygon()
+    else:
+        struct_errs = validate_geojson_structure(turf_res.result)
+        if struct_errs:
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=f"Turf {op} returned invalid GeoJSON: {struct_errs[0]}",
+                metrics={"struct_errors": struct_errs},
+                rationale="Overlay of valid polygons must produce structurally valid GeoJSON.",
+            )
+        turf_geom = to_shapely(turf_res.result)
+
+    turf_valid = turf_geom.is_empty or turf_geom.is_valid
+    turf_valid_reason = "" if turf_valid else explain_validity(turf_geom)
+
+    exp_area = float(expected.area)
+    turf_area = float(turf_geom.area)
+    ref_area = max(exp_area, turf_area, float(g1.area), float(g2.area), 1e-18)
+
+    if not turf_valid:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf {op} produced OGC-invalid geometry: {turf_valid_reason}",
+            turf_summary={"area": turf_area, "valid": False, "reason": turf_valid_reason},
+            oracle_summary={"area": exp_area, "empty": expected.is_empty},
+            metrics={"expected_area": exp_area, "turf_area": turf_area},
+            rationale="Boolean overlay of two OGC-valid polygons must yield an OGC-valid polygon/multipolygon.",
+        )
+
+    try:
+        sym_diff_area = float(expected.symmetric_difference(turf_geom).area)
+    except Exception as exc:
+        return EvalResult(
+            verdict=Verdict.ORACLE_LIMITATION,
+            summary=f"GEOS symmetric_difference failed: {exc}",
+        )
+
+    # Scale-aware tolerance: tolerate minor floating-point vertex rounding (1e-6 relative to result area)
+    denom = max(exp_area, turf_area)
+    if denom == 0.0:
+        is_match = sym_diff_area == 0.0
+        rel_err = 0.0
+    else:
+        rel_err = sym_diff_area / denom
+        # Allow tiny rounding for degenerate 0-area results compared against 1e-15 noise
+        is_match = rel_err <= 1e-5 or sym_diff_area <= 1e-13 * ref_area
+
+    if not is_match:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"Turf {op} area/shape mismatch: sym_diff={sym_diff_area:.3e}, "
+                f"rel_err={rel_err:.3e} (turf_area={turf_area:.3e}, geos_area={exp_area:.3e})"
+            ),
+            turf_summary={"area": turf_area, "empty": turf_geom.is_empty},
+            oracle_summary={"area": exp_area, "empty": expected.is_empty},
+            metrics={
+                "sym_diff_area": sym_diff_area,
+                "rel_err": rel_err,
+                "turf_area": turf_area,
+                "expected_area": exp_area,
+            },
+            rationale="Both inputs are OGC-valid; 2D polygonal boolean output disagrees with GEOS.",
+        )
+
+    return EvalResult(
+        verdict=Verdict.PASS,
+        summary="Match",
+        metrics={"sym_diff_area": sym_diff_area, "rel_err": rel_err},
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. Spatial Predicate Oracles: booleanPointInPolygon, booleanContains,
+#    booleanWithin, booleanIntersects
+# ---------------------------------------------------------------------------
+
+
+def evaluate_pip(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
+    try:
+        pt = to_shapely(payload["point"])
+        poly = to_shapely(payload["polygon"])
+    except Exception as exc:
+        return EvalResult(Verdict.ORACLE_LIMITATION, f"Shapely parse error: {exc}")
+
+    ignore_boundary = bool(payload.get("ignoreBoundary", False))
+    if not turf_res.ok:
+        verdict = Verdict.SUSPECTED_TURF_BUG if poly.is_valid else Verdict.INVALID_INPUT_DIFF
+        return EvalResult(
+            verdict=verdict,
+            summary=f"Turf booleanPointInPolygon threw {turf_res.error_type}: {turf_res.error}",
+        )
+
+    if not isinstance(turf_res.result, bool):
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Non-boolean return value: {turf_res.result!r}",
+        )
+
+    if not poly.is_valid:
+        reason = explain_validity(poly)
+        # RFC 7946 §3.1.7 allows overlapping MultiPolygon members, unlike OGC MultiPolygon
+        return EvalResult(
+            verdict=Verdict.INVALID_INPUT_DIFF,
+            summary=f"Polygon invalid under OGC ({reason}); turf={turf_res.result}",
+            turf_summary=turf_res.result,
+            oracle_summary={"poly_valid": False, "reason": reason},
+            rationale="OGC Simple Features disallows self-intersecting polygons and overlapping MultiPolygon members.",
+        )
+
+    expected = bool(poly.contains(pt) if ignore_boundary else poly.covers(pt))
+    if turf_res.result != expected:
+        dist_to_boundary = float(pt.distance(poly.boundary))
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"booleanPointInPolygon(ignoreBoundary={ignore_boundary}) mismatch: "
+                f"turf={turf_res.result}, geos={expected} (dist_to_boundary={dist_to_boundary:.3e})"
+            ),
+            turf_summary=turf_res.result,
+            oracle_summary=expected,
+            metrics={"dist_to_boundary": dist_to_boundary, "ignoreBoundary": ignore_boundary},
+            rationale=(
+                "OGC/Shapely `contains` (ignoreBoundary=true) / `covers` (ignoreBoundary=false) "
+                "matches Turf's documented boundary semantics on valid polygons."
+            ),
+        )
+    return EvalResult(Verdict.PASS, "Match")
+
+
+def evaluate_binary_predicate(
+    op: str, payload: dict[str, Any], turf_res: TurfResult
+) -> EvalResult:
+    try:
+        g1 = to_shapely(payload["geom1"])
+        g2 = to_shapely(payload["geom2"])
+    except Exception as exc:
+        return EvalResult(Verdict.ORACLE_LIMITATION, f"Shapely parse error: {exc}")
+
+    inputs_valid = g1.is_valid and g2.is_valid
+
+    if not turf_res.ok:
+        msg = turf_res.error or ""
+        if "not supported" in msg:
+            return EvalResult(
+                verdict=Verdict.EXPECTED_MODEL_DIFF,
+                summary=f"Turf {op} explicitly does not support geometry pair: {msg}",
+                rationale="Turf documents/enforces limited geometry-type pairs for booleanContains/booleanWithin.",
+            )
+        verdict = Verdict.SUSPECTED_TURF_BUG if inputs_valid else Verdict.INVALID_INPUT_DIFF
+        return EvalResult(
+            verdict=verdict,
+            summary=f"Turf {op} threw {turf_res.error_type}: {msg}",
+        )
+
+    if not isinstance(turf_res.result, bool):
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Non-boolean return value from {op}: {turf_res.result!r}",
+        )
+
+    if not inputs_valid:
+        return EvalResult(
+            verdict=Verdict.INVALID_INPUT_DIFF,
+            summary=(
+                f"Invalid input geometry ({explain_validity(g1)} | {explain_validity(g2)}); "
+                f"turf={turf_res.result}"
+            ),
+        )
+
+    if op == "booleanContains":
+        expected = bool(g1.contains(g2))
+        de9im = g1.relate(g2)
+    elif op == "booleanWithin":
+        expected = bool(g1.within(g2))
+        de9im = g1.relate(g2)
+    elif op == "booleanIntersects":
+        expected = bool(g1.intersects(g2))
+        de9im = g1.relate(g2)
+    else:
+        raise ValueError(f"Unknown binary predicate: {op}")
+
+    if turf_res.result != expected:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"{op} mismatch: turf={turf_res.result}, geos={expected} "
+                f"(DE-9IM={de9im}, types={g1.geom_type}/{g2.geom_type})"
+            ),
+            turf_summary=turf_res.result,
+            oracle_summary={"expected": expected, "de9im": de9im},
+            metrics={"de9im": de9im, "type1": g1.geom_type, "type2": g2.geom_type},
+            rationale=(
+                f"Turf {op} documents standard OGC DE-9IM semantics; GEOS reports DE-9IM={de9im}."
+            ),
+        )
+    return EvalResult(Verdict.PASS, "Match", metrics={"de9im": de9im})
+
+
+# ---------------------------------------------------------------------------
+# 3. simplify & convex Oracles
+# ---------------------------------------------------------------------------
+
+
+def _check_simplify_geom(
+    orig: BaseGeometry, simp: BaseGeometry, tol: float, hq: bool
+) -> EvalResult:
+    if simp.geom_type != orig.geom_type:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Geometry type changed from {orig.geom_type} to {simp.geom_type}",
+        )
+
+    # Pure RDP (hq=True) guarantees Hausdorff <= tol; radial pre-pass + RDP (hq=False) <= 2*tol.
+    hd_limit = (tol if hq else 2.0 * tol) * 1.001 + 1e-9
+
+    if isinstance(orig, (LineString, MultiLineString)):
+        hd = float(orig.hausdorff_distance(simp))
+        geos_simp = orig.simplify(tol, preserve_topology=False)
+        geos_hd = float(orig.hausdorff_distance(geos_simp))
+        if hd > hd_limit:
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=(
+                    f"simplify(highQuality={hq}) exceeded bound: "
+                    f"hausdorff={hd:.4g} > limit={hd_limit:.4g} (tol={tol:.4g})"
+                ),
+                metrics={"hausdorff": hd, "geos_hausdorff": geos_hd, "tolerance": tol, "highQuality": hq},
+                rationale="Simplification Hausdorff distance must stay within the algorithmic tolerance bound.",
+            )
+        return EvalResult(
+            verdict=Verdict.PASS,
+            summary="Match",
+            metrics={"hausdorff": hd, "geos_hausdorff": geos_hd},
+        )
+
+    if isinstance(orig, (Polygon, MultiPolygon)):
+        hd_boundary = float(orig.boundary.hausdorff_distance(simp.boundary))
+        # Always enforce tolerance bound BEFORE classifying non-topology-preserving self-intersections
+        if hd_boundary > hd_limit:
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=(
+                    f"Polygon simplify(highQuality={hq}) boundary Hausdorff "
+                    f"{hd_boundary:.4g} exceeded limit={hd_limit:.4g} (tol={tol:.4g})"
+                ),
+                metrics={"boundary_hausdorff": hd_boundary, "tolerance": tol, "highQuality": hq},
+            )
+        if not simp.is_valid and orig.is_valid:
+            reason = explain_validity(simp)
+            return EvalResult(
+                verdict=Verdict.EXPECTED_MODEL_DIFF,
+                summary=(
+                    f"simplify produced OGC-invalid polygon ({reason}) due to non-topology-preserving "
+                    f"2D simplify-js (boundary_hausdorff={hd_boundary:.4g}, tol={tol:.4g})"
+                ),
+                turf_summary={"valid": False, "reason": reason},
+                oracle_summary={"preserve_topology_valid": orig.simplify(tol, preserve_topology=True).is_valid},
+                metrics={"boundary_hausdorff": hd_boundary, "tolerance": tol},
+                rationale=(
+                    "Turf documents using 2D simplify-js (non-topology-preserving RDP), unlike "
+                    "GEOS TopologyPreservingSimplifier; ring self-intersection or hole-crossing can occur."
+                ),
+            )
+        return EvalResult(
+            verdict=Verdict.PASS,
+            summary="Match",
+            metrics={"boundary_hausdorff": hd_boundary},
+        )
+
+    if isinstance(orig, GeometryCollection):
+        assert isinstance(simp, GeometryCollection)
+        if len(orig.geoms) != len(simp.geoms):
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=(
+                    f"GeometryCollection member count changed: "
+                    f"{len(orig.geoms)} -> {len(simp.geoms)}"
+                ),
+            )
+        first_model_diff: EvalResult | None = None
+        for idx, (sub_o, sub_s) in enumerate(zip(orig.geoms, simp.geoms)):
+            sub_ev = _check_simplify_geom(sub_o, sub_s, tol, hq)
+            if sub_ev.verdict == Verdict.SUSPECTED_TURF_BUG:
+                return EvalResult(
+                    verdict=Verdict.SUSPECTED_TURF_BUG,
+                    summary=f"GeometryCollection[{idx}]: {sub_ev.summary}",
+                    metrics=sub_ev.metrics,
+                    rationale=sub_ev.rationale,
+                )
+            if sub_ev.verdict == Verdict.EXPECTED_MODEL_DIFF and first_model_diff is None:
+                first_model_diff = EvalResult(
+                    verdict=Verdict.EXPECTED_MODEL_DIFF,
+                    summary=f"GeometryCollection[{idx}]: {sub_ev.summary}",
+                    metrics=sub_ev.metrics,
+                    rationale=sub_ev.rationale,
+                )
+        if first_model_diff is not None:
+            return first_model_diff
+        return EvalResult(
+            verdict=Verdict.PASS,
+            summary="Match",
+            metrics={"hausdorff": float(orig.hausdorff_distance(simp))},
+        )
+
+    return EvalResult(Verdict.PASS, "Match")
+
+
+def evaluate_simplify(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
+    orig_geojson = payload["geom"]
+    tol = float(payload.get("tolerance", 1.0))
+    hq = bool(payload.get("highQuality", False))
+
+    try:
+        orig = to_shapely(orig_geojson)
+    except Exception as exc:
+        return EvalResult(Verdict.ORACLE_LIMITATION, f"Shapely parse error: {exc}")
+
+    if not turf_res.ok:
+        verdict = Verdict.SUSPECTED_TURF_BUG if orig.is_valid else Verdict.INVALID_INPUT_DIFF
+        return EvalResult(
+            verdict=verdict,
+            summary=f"Turf simplify threw {turf_res.error_type}: {turf_res.error}",
+        )
+
+    struct_errs = validate_geojson_structure(turf_res.result)
+    if struct_errs:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf simplify produced invalid GeoJSON: {struct_errs[0]}",
+            metrics={"struct_errors": struct_errs},
+            rationale="simplify must preserve valid GeoJSON structure (closed rings >= 4, finite coords).",
+        )
+
+    try:
+        simp = to_shapely(turf_res.result)
+    except Exception as exc:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Shapely could not parse simplified output: {exc}",
+        )
+
+    return _check_simplify_geom(orig, simp, tol, hq)
+
+
+def evaluate_convex(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
+    pts = extract_all_points(payload["geojson"])
+    if not turf_res.ok:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf convex threw {turf_res.error_type}: {turf_res.error}",
+        )
+
+    if not pts:
+        if turf_res.result is None:
+            return EvalResult(Verdict.PASS, "Empty input -> null")
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Empty input returned non-null: {turf_res.result!r}",
+        )
+
+    mp = MultiPoint(pts)
+    expected = mp.convex_hull
+
+    if expected.geom_type != "Polygon" or expected.area == 0.0:
+        if turf_res.result is None:
+            return EvalResult(Verdict.PASS, "Degenerate/collinear input -> null")
+        struct_errs = validate_geojson_structure(turf_res.result)
+        turf_geom = None if struct_errs else to_shapely(turf_res.result)
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"Degenerate/collinear points (GEOS hull={expected.geom_type}, area=0) "
+                f"returned non-null Polygon (turf_area={turf_geom.area if turf_geom else 'invalid'})"
+            ),
+            turf_summary={
+                "area": float(turf_geom.area) if turf_geom else None,
+                "valid": bool(turf_geom.is_valid) if turf_geom else False,
+                "struct_errs": struct_errs,
+            },
+            oracle_summary={"geom_type": expected.geom_type, "area": 0.0},
+            rationale=(
+                "Collinear or <3 distinct points have no 2D convex hull polygon; "
+                "Turf convex documents returning null when a valid polygon cannot be formed."
+            ),
+        )
+
+    # Expected a non-degenerate 2D polygon hull
+    if turf_res.result is None:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf convex returned null for valid non-collinear point set (GEOS hull area={expected.area:.3e})",
+            oracle_summary={"area": float(expected.area)},
+            rationale="Point set has positive 2D convex hull area in GEOS.",
+        )
+
+    struct_errs = validate_geojson_structure(turf_res.result)
+    if struct_errs:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf convex returned malformed GeoJSON: {struct_errs[0]}",
+        )
+
+    turf_hull = to_shapely(turf_res.result)
+    if not turf_hull.is_valid:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf convex returned OGC-invalid polygon: {explain_validity(turf_hull)}",
+        )
+
+    sym_area = float(expected.symmetric_difference(turf_hull).area)
+    rel_err = sym_area / max(float(expected.area), 1e-18)
+    # Also check all input points are covered within tiny fp tolerance
+    max_outside_dist = max(float(Point(p).distance(turf_hull)) for p in pts)
+    scale = max(math.sqrt(float(expected.area)), 1e-9)
+
+    if rel_err > 1e-5 or max_outside_dist > 1e-7 * scale:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"Turf convex hull disagrees with GEOS: rel_sym_diff={rel_err:.3e}, "
+                f"max_outside_dist={max_outside_dist:.3e}"
+            ),
+            metrics={
+                "rel_sym_diff": rel_err,
+                "max_outside_dist": max_outside_dist,
+                "expected_area": float(expected.area),
+                "turf_area": float(turf_hull.area),
+            },
+        )
+
+    return EvalResult(
+        verdict=Verdict.PASS,
+        summary="Match",
+        metrics={"rel_sym_diff": rel_err, "max_outside_dist": max_outside_dist},
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. buffer Oracle (Spherical AEQD + GEOS same-model + geodesic boundary check)
+# ---------------------------------------------------------------------------
+
+
+def _bbox_center(geom: BaseGeometry) -> tuple[float, float]:
+    minx, miny, maxx, maxy = geom.bounds
+    return ((minx + maxx) / 2.0, (miny + maxy) / 2.0)
+
+
+def _aeqd_forward(
+    lon_deg: float, lat_deg: float, lon0_deg: float, lat0_deg: float
+) -> tuple[float, float]:
+    """Spherical Azimuthal Equidistant projection matching d3-geo geoAzimuthalEquidistant."""
+    lam = math.radians(lon_deg - lon0_deg)
+    phi = math.radians(lat_deg)
+    phi0 = math.radians(lat0_deg)
+    sin_phi0 = math.sin(phi0)
+    cos_phi0 = math.cos(phi0)
+    sin_phi = math.sin(phi)
+    cos_phi = math.cos(phi)
+    cos_lam = math.cos(lam)
+    cos_c = max(-1.0, min(1.0, sin_phi0 * sin_phi + cos_phi0 * cos_phi * cos_lam))
+    c = math.acos(cos_c)
+    if c < 1e-12:
+        k = 1.0
+    elif abs(math.pi - c) < 1e-12:
+        k = 0.0
+    else:
+        k = c / math.sin(c)
+    x = TURF_EARTH_RADIUS_M * k * cos_phi * math.sin(lam)
+    # Note: d3-geo screen coordinates have +y downward (south), while math AEQD has +y north;
+    # symmetric area/buffer shapes are identical up to y-reflection.
+    y = TURF_EARTH_RADIUS_M * k * (cos_phi0 * sin_phi - sin_phi0 * cos_phi * cos_lam)
+    return (x, y)
+
+
+def units_to_meters(value: float, units: str) -> float:
+    factors = {
+        "meters": 1.0,
+        "metres": 1.0,
+        "m": 1.0,
+        "millimeters": 0.001,
+        "millimetres": 0.001,
+        "mm": 0.001,
+        "centimeters": 0.01,
+        "centimetres": 0.01,
+        "cm": 0.01,
+        "kilometers": 1000.0,
+        "kilometres": 1000.0,
+        "km": 1000.0,
+        "miles": 1609.344,
+        "mi": 1609.344,
+        "nauticalmiles": 1852.0,
+        "nmi": 1852.0,
+        "inches": 0.0254,
+        "in": 0.0254,
+        "yards": 0.9144,
+        "yd": 0.9144,
+        "feet": 0.3048,
+        "ft": 0.3048,
+        "radians": TURF_EARTH_RADIUS_M,
+        "rad": TURF_EARTH_RADIUS_M,
+        "degrees": TURF_EARTH_RADIUS_M * math.pi / 180.0,
+        "deg": TURF_EARTH_RADIUS_M * math.pi / 180.0,
+    }
+    if units not in factors:
+        raise ValueError(f"Unsupported unit in oracle: {units}")
+    return value * factors[units]
+
+
+def evaluate_buffer(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
+    geom_dict = payload["geom"]
+    radius = float(payload["radius"])
+    units = str(payload.get("units", "kilometers"))
+    steps = int(payload.get("steps", 8))
+
+    try:
+        orig = to_shapely(geom_dict)
+    except Exception as exc:
+        return EvalResult(Verdict.ORACLE_LIMITATION, f"Shapely parse error: {exc}")
+
+    if not turf_res.ok:
+        verdict = Verdict.SUSPECTED_TURF_BUG if orig.is_valid else Verdict.INVALID_INPUT_DIFF
+        return EvalResult(
+            verdict=verdict,
+            summary=f"Turf buffer threw {turf_res.error_type}: {turf_res.error}",
+        )
+
+    if not orig.is_valid:
+        reason = explain_validity(orig)
+        if turf_res.result is not None and turf_res.result is not UNDEFINED:
+            struct_errs = validate_geojson_structure(turf_res.result)
+            if struct_errs:
+                return EvalResult(
+                    verdict=Verdict.ROBUSTNESS_ISSUE,
+                    summary=f"Invalid input caused malformed GeoJSON from buffer: {struct_errs[0]}",
+                    metrics={"struct_errors": struct_errs},
+                    rationale=f"Input invalid: {reason}",
+                )
+        return EvalResult(
+            verdict=Verdict.INVALID_INPUT_DIFF,
+            summary=(
+                f"Input geometry is OGC-invalid ({reason}); buffer(radius={radius}) behavior "
+                f"differs between d3-geo/JSTS (y-flipped orientation) and GEOS"
+            ),
+            rationale=(
+                "For self-intersecting rings (e.g. bowtie under buffer(0)), JSTS/GEOS discard "
+                "negatively-oriented lobes; d3-geo screen-space y-inversion flips winding."
+            ),
+        )
+
+    lon0, lat0 = _bbox_center(orig)
+    dist_m = units_to_meters(radius, units)
+
+    def proj(x: Any, y: Any, z: Any = None) -> tuple[Any, Any]:
+        if isinstance(x, (int, float)):
+            return _aeqd_forward(float(x), float(y), lon0, lat0)
+        xs = []
+        ys = []
+        for xi, yi in zip(x, y):
+            px, py = _aeqd_forward(float(xi), float(yi), lon0, lat0)
+            xs.append(px)
+            ys.append(py)
+        return (xs, ys)
+
+    orig_proj = shapely_transform(proj, orig)
+    expected_proj = orig_proj.buffer(dist_m, quad_segs=steps)
+
+    if turf_res.result is UNDEFINED or turf_res.result is None:
+        if expected_proj.is_empty or expected_proj.area < 1e-3:
+            return EvalResult(Verdict.PASS, "Buffer vanished as expected")
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"Turf buffer returned undefined/null, but AEQD+GEOS buffer has area "
+                f"{expected_proj.area:.3e} m^2"
+            ),
+            oracle_summary={"expected_area_m2": float(expected_proj.area)},
+        )
+
+    struct_errs = validate_geojson_structure(turf_res.result)
+    if struct_errs:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf buffer returned invalid GeoJSON: {struct_errs[0]}",
+            metrics={"struct_errors": struct_errs},
+            rationale="Buffer output must have finite coordinates and closed rings.",
+        )
+
+    turf_geom = to_shapely(turf_res.result)
+    # Check 2D validity in lon/lat space (flag pole/antimeridian wrap issues distinctly)
+    lonlat_valid = turf_geom.is_valid
+    lonlat_reason = "" if lonlat_valid else explain_validity(turf_geom)
+
+    # Project Turf output into the same AEQD plane to measure exact geometric accuracy
+    turf_proj = shapely_transform(proj, turf_geom)
+    if not turf_proj.is_valid:
+        turf_proj = turf_proj.buffer(0)
+
+    exp_area = float(expected_proj.area)
+    turf_area = float(turf_proj.area)
+    sym_area = float(expected_proj.symmetric_difference(turf_proj).area)
+    rel_err = sym_area / max(exp_area, turf_area, 1.0)
+
+    # For point buffers, also verify boundary vertices against exact sphere distance
+    max_radial_rel_err = 0.0
+    if isinstance(orig, Point) and radius > 0 and isinstance(turf_geom, Polygon):
+        for bx, by in turf_geom.exterior.coords:
+            s_sphere = float(GEO_SPHERE.Inverse(lat0, lon0, by, bx)["s12"])
+            r_err = abs(s_sphere - dist_m) / max(dist_m, 1e-9)
+            if r_err > max_radial_rel_err:
+                max_radial_rel_err = r_err
+
+    if not lonlat_valid:
+        # Near poles or antimeridian, unsplit geographic polygons cross +-180 and self-intersect in 2D
+        near_seam = abs(lat0) > 85.0 or abs(lon0) > 170.0 or dist_m > 3_000_000.0
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"Turf buffer produced OGC-invalid lon/lat geometry ({lonlat_reason}); "
+                f"aeqd_rel_sym_diff={rel_err:.3e}"
+            ),
+            turf_summary={"lonlat_valid": False, "reason": lonlat_reason, "aeqd_area_m2": turf_area},
+            oracle_summary={"aeqd_area_m2": exp_area},
+            metrics={
+                "aeqd_rel_sym_diff": rel_err,
+                "max_radial_rel_err": max_radial_rel_err,
+                "near_seam": near_seam,
+            },
+            rationale=(
+                "Antimeridian/polar wrap without splitting produces invalid GeoJSON polygons."
+                if near_seam
+                else "Buffer of valid geometry away from poles/antimeridian must be OGC-valid."
+            ),
+        )
+
+    if rel_err > 1e-2 or max_radial_rel_err > 1e-3:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"Turf buffer diverges from AEQD+GEOS: rel_sym_diff={rel_err:.3e}, "
+                f"max_radial_rel_err={max_radial_rel_err:.3e}"
+            ),
+            metrics={
+                "aeqd_rel_sym_diff": rel_err,
+                "max_radial_rel_err": max_radial_rel_err,
+                "turf_area_m2": turf_area,
+                "expected_area_m2": exp_area,
+            },
+        )
+
+    return EvalResult(
+        verdict=Verdict.PASS,
+        summary="Match",
+        metrics={
+            "aeqd_rel_sym_diff": rel_err,
+            "max_radial_rel_err": max_radial_rel_err,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Geodesic Oracles: distance, bearing, destination, area
+# ---------------------------------------------------------------------------
+
+
+def evaluate_distance(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
+    p1 = payload["from"]["coordinates"]
+    p2 = payload["to"]["coordinates"]
+    lon1, lat1 = float(p1[0]), float(p1[1])
+    lon2, lat2 = float(p2[0]), float(p2[1])
+
+    if not turf_res.ok:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf distance threw {turf_res.error_type}: {turf_res.error}",
+        )
+
+    val = turf_res.result
+    if not isinstance(val, (int, float)) or math.isnan(val) or math.isinf(val) or val < 0.0:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf distance returned invalid number: {val!r}",
+            turf_summary=val,
+            rationale="Geodesic distance between valid coordinates must be finite and non-negative.",
+        )
+
+    units = str(payload.get("units", "kilometers"))
+    turf_m = units_to_meters(float(val), units)
+    sphere_m = float(GEO_SPHERE.Inverse(lat1, lon1, lat2, lon2)["s12"])
+    wgs84_m = float(GEO_WGS84.Inverse(lat1, lon1, lat2, lon2)["s12"])
+
+    abs_err_sphere = abs(turf_m - sphere_m)
+    rel_err_sphere = abs_err_sphere / max(sphere_m, 1.0)
+    abs_err_wgs84 = abs(turf_m - wgs84_m)
+    rel_err_wgs84 = abs_err_wgs84 / max(wgs84_m, 1.0)
+
+    metrics = {
+        "turf_m": turf_m,
+        "sphere_m": sphere_m,
+        "wgs84_m": wgs84_m,
+        "abs_err_sphere_m": abs_err_sphere,
+        "rel_err_sphere": rel_err_sphere,
+        "abs_err_wgs84_m": abs_err_wgs84,
+        "rel_err_wgs84": rel_err_wgs84,
+    }
+
+    # Track 1: Must agree accurately with Turf's declared spherical model (R = 6371008.8m)
+    if abs_err_sphere > 1e-2 and rel_err_sphere > 1e-7:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"Turf distance disagrees with exact sphere (R={TURF_EARTH_RADIUS_M}): "
+                f"turf={turf_m:.6f}m, sphere={sphere_m:.6f}m (abs_err={abs_err_sphere:.3e}m, rel={rel_err_sphere:.3e})"
+            ),
+            turf_summary=turf_m,
+            oracle_summary={"sphere_m": sphere_m, "wgs84_m": wgs84_m},
+            metrics=metrics,
+            rationale="Haversine formula should match GeographicLib zero-flattening sphere within numerical precision.",
+        )
+
+    # Track 2: Record sphere-vs-WGS84 model difference when notable (>0.1%), within theoretical ~0.6% bound
+    if wgs84_m > 1.0 and rel_err_wgs84 > 0.001:
+        return EvalResult(
+            verdict=Verdict.EXPECTED_MODEL_DIFF,
+            summary=(
+                f"Matches sphere model (err={abs_err_sphere:.2e}m); differs from WGS84 ellipsoid "
+                f"by {rel_err_wgs84 * 100:.3f}% ({abs_err_wgs84:.2f}m)"
+            ),
+            turf_summary=turf_m,
+            oracle_summary={"sphere_m": sphere_m, "wgs84_m": wgs84_m},
+            metrics=metrics,
+            rationale=(
+                "Turf distance documents using spherical Haversine (earthRadius=6371008.8m); "
+                "WGS84 ellipsoid flattening (1/298.257) introduces up to ~0.56% expected difference."
+            ),
+        )
+
+    return EvalResult(Verdict.PASS, "Match", metrics=metrics)
+
+
+def evaluate_bearing(
+    payload: dict[str, Any], turf_res: TurfResult, final: bool = False
+) -> EvalResult:
+    p1 = payload["start"]["coordinates"]
+    p2 = payload["end"]["coordinates"]
+    lon1, lat1 = float(p1[0]), float(p1[1])
+    lon2, lat2 = float(p2[0]), float(p2[1])
+
+    if not turf_res.ok:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf bearing(final={final}) threw {turf_res.error_type}: {turf_res.error}",
+        )
+
+    val = turf_res.result
+    if not isinstance(val, (int, float)) or math.isnan(val) or math.isinf(val):
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf bearing(final={final}) returned non-finite: {val!r}",
+        )
+
+    if val < -180.0 - 1e-12 or val > 180.0 + 1e-12:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf bearing(final={final}) out of documented [-180, 180] range: {val}",
+            turf_summary=val,
+            rationale="JSDoc specifies return range [-180, 180] degrees.",
+        )
+
+    inv_sphere = GEO_SPHERE.Inverse(lat1, lon1, lat2, lon2)
+    inv_wgs84 = GEO_WGS84.Inverse(lat1, lon1, lat2, lon2)
+    s_sphere = float(inv_sphere["s12"])
+    sphere_azi = float(inv_sphere["azi2" if final else "azi1"])
+    wgs84_azi = float(inv_wgs84["azi2" if final else "azi1"])
+
+    half_circ = math.pi * TURF_EARTH_RADIUS_M
+    # Degenerate bearings: identical points, exact antipodal points, or exact poles
+    if s_sphere < 1e-6:
+        return EvalResult(
+            Verdict.PASS,
+            "Coincident points (azimuth undefined; finite value in range)",
+            metrics={"turf_deg": val, "s_sphere_m": s_sphere},
+        )
+    if abs(s_sphere - half_circ) < 1.0:
+        return EvalResult(
+            Verdict.EXPECTED_MODEL_DIFF,
+            f"Antipodal points (geodesic azimuth non-unique); turf={val:.4f}°, sphere={sphere_azi:.4f}°",
+            metrics={"turf_deg": val, "sphere_deg": sphere_azi, "wgs84_deg": wgs84_azi},
+            rationale="Great-circle azimuth between antipodal points is non-unique.",
+        )
+    if abs(lat1) >= 89.999999 or abs(lat2) >= 89.999999:
+        return EvalResult(
+            Verdict.EXPECTED_MODEL_DIFF,
+            f"Exact pole endpoint (meridian singularity); turf={val:.4f}°, sphere={sphere_azi:.4f}°",
+            metrics={"turf_deg": val, "sphere_deg": sphere_azi, "wgs84_deg": wgs84_azi},
+            rationale="Azimuth convention at exact geographic poles depends on longitude reference.",
+        )
+
+    err_sphere = abs(angle_diff_deg(float(val), sphere_azi))
+    err_wgs84 = abs(angle_diff_deg(float(val), wgs84_azi))
+    metrics = {
+        "turf_deg": float(val),
+        "sphere_deg": sphere_azi,
+        "wgs84_deg": wgs84_azi,
+        "err_sphere_deg": err_sphere,
+        "err_wgs84_deg": err_wgs84,
+        "final": final,
+    }
+
+    if err_sphere > 1e-5:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"Turf bearing(final={final}) disagrees with exact sphere: "
+                f"turf={val:.6f}°, sphere={sphere_azi:.6f}° (diff={err_sphere:.3e}°)"
+            ),
+            turf_summary=val,
+            oracle_summary={"sphere_deg": sphere_azi, "wgs84_deg": wgs84_azi},
+            metrics=metrics,
+            rationale="Spherical great-circle initial/final bearing must match zero-flattening GeographicLib.",
+        )
+
+    if err_wgs84 > 0.05:
+        return EvalResult(
+            verdict=Verdict.EXPECTED_MODEL_DIFF,
+            summary=(
+                f"Matches sphere bearing (err={err_sphere:.2e}°); differs from WGS84 by {err_wgs84:.4f}°"
+            ),
+            turf_summary=val,
+            oracle_summary={"sphere_deg": sphere_azi, "wgs84_deg": wgs84_azi},
+            metrics=metrics,
+            rationale="Spherical great-circle azimuth differs slightly from WGS84 ellipsoidal geodesic azimuth.",
+        )
+
+    return EvalResult(Verdict.PASS, "Match", metrics=metrics)
+
+
+def evaluate_destination(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
+    origin = payload["origin"]["coordinates"]
+    lon1, lat1 = float(origin[0]), float(origin[1])
+    dist_val = float(payload["distance"])
+    bear = float(payload["bearing"])
+    units = str(payload.get("units", "kilometers"))
+    dist_m = units_to_meters(dist_val, units)
+
+    if not turf_res.ok:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf destination threw {turf_res.error_type}: {turf_res.error}",
+        )
+
+    struct_errs = validate_geojson_structure(turf_res.result)
+    if struct_errs:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf destination produced invalid GeoJSON: {struct_errs[0]}",
+            turf_summary=turf_res.result,
+            metrics={"struct_errors": struct_errs},
+            rationale="destination must return a valid Point Feature with finite lon/lat coordinates.",
+        )
+
+    geom = unwrap_geometry(turf_res.result)
+    assert geom is not None
+    tlon, tlat = float(geom["coordinates"][0]), float(geom["coordinates"][1])
+
+    if tlat < -90.0 - 1e-12 or tlat > 90.0 + 1e-12:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf destination latitude out of [-90, 90]: {tlat}",
+            turf_summary=[tlon, tlat],
+        )
+
+    dir_sphere = GEO_SPHERE.Direct(lat1, lon1, bear, dist_m)
+    dir_wgs84 = GEO_WGS84.Direct(lat1, lon1, bear, dist_m)
+    slat, slon = float(dir_sphere["lat2"]), float(dir_sphere["lon2"])
+    wlat, wlon = float(dir_wgs84["lat2"]), float(dir_wgs84["lon2"])
+
+    # Physical distance error on the sphere (handles polar & antimeridian wrapping cleanly)
+    err_sphere_m = float(GEO_SPHERE.Inverse(tlat, tlon, slat, slon)["s12"])
+    err_wgs84_m = float(GEO_WGS84.Inverse(tlat, tlon, wlat, wlon)["s12"])
+    lon_out_of_range = tlon < -180.0 - 1e-12 or tlon > 180.0 + 1e-12
+
+    metrics = {
+        "turf_coord": [tlon, tlat],
+        "sphere_coord": [slon, slat],
+        "wgs84_coord": [wlon, wlat],
+        "err_sphere_m": err_sphere_m,
+        "err_wgs84_m": err_wgs84_m,
+        "lon_out_of_range": lon_out_of_range,
+    }
+
+    if err_sphere_m > max(1e-2, abs(dist_m) * 1e-7):
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"Turf destination disagrees with exact sphere: pos_err={err_sphere_m:.3e}m "
+                f"(turf=[{tlon:.6f},{tlat:.6f}], sphere=[{slon:.6f},{slat:.6f}])"
+            ),
+            turf_summary=[tlon, tlat],
+            oracle_summary={"sphere": [slon, slat], "wgs84": [wlon, wlat]},
+            metrics=metrics,
+            rationale="Spherical direct geodesic formula must agree with GeographicLib zero-flattening sphere.",
+        )
+
+    if abs(tlon) > 360.0 + 1e-12:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"Turf destination longitude exceeds [-360, 360]: lon={tlon:.6f} "
+                f"(sphere pos_err={err_sphere_m:.2e}m after wrapping)"
+            ),
+            turf_summary=[tlon, tlat],
+            oracle_summary={"sphere": [slon, slat]},
+            metrics=metrics,
+            rationale="Longitude wrapped beyond a full +-360° turn.",
+        )
+
+    if lon_out_of_range:
+        return EvalResult(
+            verdict=Verdict.EXPECTED_MODEL_DIFF,
+            summary=(
+                f"Matches sphere position (err={err_sphere_m:.2e}m); uses unwrapped continuous "
+                f"longitude lon={tlon:.6f} (180 < |lon| <= 360 vs GeographicLib [-180, 180])"
+            ),
+            turf_summary=[tlon, tlat],
+            oracle_summary={"sphere": [slon, slat]},
+            metrics=metrics,
+            rationale=(
+                "Turf destination intentionally preserves continuous longitude across +-180° "
+                "for downstream ring/circle construction (DECISIONS.md), differing from GeographicLib [-180, 180]."
+            ),
+        )
+
+    rel_wgs84 = err_wgs84_m / max(abs(dist_m), 1.0)
+    if abs(dist_m) > 1.0 and rel_wgs84 > 0.001:
+        return EvalResult(
+            verdict=Verdict.EXPECTED_MODEL_DIFF,
+            summary=(
+                f"Matches sphere model (err={err_sphere_m:.2e}m); differs from WGS84 by "
+                f"{err_wgs84_m:.2f}m ({rel_wgs84 * 100:.3f}%)"
+            ),
+            turf_summary=[tlon, tlat],
+            oracle_summary={"sphere": [slon, slat], "wgs84": [wlon, wlat]},
+            metrics=metrics,
+            rationale="Turf destination uses spherical model (earthRadius=6371008.8m) rather than WGS84 ellipsoid.",
+        )
+
+    return EvalResult(Verdict.PASS, "Match", metrics=metrics)
+
+
+def _geodesic_ring_area(geod: Geodesic, ring: list[list[float]]) -> float:
+    poly = geod.Polygon(False)
+    # Exclude closing duplicate vertex
+    pts = ring[:-1] if len(ring) > 1 and ring[0] == ring[-1] else ring
+    for lon, lat in pts:
+        poly.AddPoint(float(lat), float(lon))
+    _, _, area_signed = poly.Compute(False, True)
+    return abs(float(area_signed))
+
+
+def _geodesic_geom_area(geod: Geodesic, geom: dict[str, Any]) -> float:
+    t = geom.get("type")
+    if t == "Polygon":
+        rings = geom.get("coordinates", [])
+        if not rings:
+            return 0.0
+        total = _geodesic_ring_area(geod, rings[0])
+        for hole in rings[1:]:
+            total -= _geodesic_ring_area(geod, hole)
+        return total
+    if t == "MultiPolygon":
+        return sum(
+            _geodesic_geom_area(geod, {"type": "Polygon", "coordinates": poly})
+            for poly in geom.get("coordinates", [])
+        )
+    return 0.0
+
+
+def _ring_max_lon_jump(geom: dict[str, Any]) -> float:
+    max_jump = 0.0
+    rings: list[list[list[float]]] = []
+    if geom.get("type") == "Polygon":
+        rings = geom.get("coordinates", [])
+    elif geom.get("type") == "MultiPolygon":
+        for p in geom.get("coordinates", []):
+            rings.extend(p)
+    for ring in rings:
+        for i in range(len(ring) - 1):
+            jump = abs(float(ring[i + 1][0]) - float(ring[i][0]))
+            if jump > max_jump:
+                max_jump = jump
+    return max_jump
+
+
+def _chamberlain_duquette_ring_area(ring: list[list[float]]) -> float:
+    """Independent reference implementation of Chamberlain & Duquette (2007) JPL 07-03 Eq. (1)."""
+    n = len(ring) - 1
+    if n <= 2:
+        return 0.0
+    factor = (TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M) / 2.0
+    d2r = math.pi / 180.0
+    total = 0.0
+    for i in range(n):
+        lo = ring[i][0] * d2r
+        mid_lat = ring[(i + 1) % n][1] * d2r
+        hi = ring[(i + 2) % n][0] * d2r
+        total += (hi - lo) * math.sin(mid_lat)
+    return abs(total * factor)
+
+
+def _chamberlain_duquette_geom_area(geom: dict[str, Any]) -> float:
+    t = geom.get("type")
+    if t == "Polygon":
+        rings = geom.get("coordinates", [])
+        if not rings:
+            return 0.0
+        total = _chamberlain_duquette_ring_area(rings[0])
+        for hole in rings[1:]:
+            total -= _chamberlain_duquette_ring_area(hole)
+        return total
+    if t == "MultiPolygon":
+        return sum(
+            _chamberlain_duquette_geom_area({"type": "Polygon", "coordinates": poly})
+            for poly in geom.get("coordinates", [])
+        )
+    return 0.0
+
+
+def evaluate_area(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
+    geom = unwrap_geometry(payload["geojson"])
+    assert geom is not None
+
+    if not turf_res.ok:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf area threw {turf_res.error_type}: {turf_res.error}",
+        )
+
+    val = turf_res.result
+    if not isinstance(val, (int, float)) or math.isnan(val) or math.isinf(val):
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf area returned non-finite value: {val!r}",
+        )
+
+    try:
+        shp = to_shapely(geom)
+        input_valid = shp.is_valid
+    except Exception:
+        input_valid = False
+
+    turf_area = float(val)
+    sphere_area = _geodesic_geom_area(GEO_SPHERE, geom)
+    wgs84_area = _geodesic_geom_area(GEO_WGS84, geom)
+    cd_area = _chamberlain_duquette_geom_area(geom)
+    max_lon_jump = _ring_max_lon_jump(geom)
+
+    if not input_valid:
+        return EvalResult(
+            verdict=Verdict.INVALID_INPUT_DIFF,
+            summary=(
+                f"Invalid input polygon (turf_area={turf_area:.3e} m^2, "
+                f"geod_sphere={sphere_area:.3e} m^2)"
+            ),
+            metrics={"turf_area": turf_area, "sphere_area": sphere_area, "wgs84_area": wgs84_area},
+            rationale="Input polygon violates OGC validity (e.g. hole outside outer ring).",
+        )
+
+    if turf_area < 0.0:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf area returned negative area {turf_area:.3e} m^2 for valid polygon",
+            metrics={"turf_area": turf_area, "sphere_area": sphere_area},
+        )
+
+    denom_s = max(sphere_area, 1.0)
+    denom_w = max(wgs84_area, 1.0)
+    denom_cd = max(abs(cd_area), 1.0)
+    rel_err_sphere = abs(turf_area - sphere_area) / denom_s if sphere_area > 0 else (0.0 if turf_area < 1e-6 else 1.0)
+    rel_err_wgs84 = abs(turf_area - wgs84_area) / denom_w if wgs84_area > 0 else (0.0 if turf_area < 1e-6 else 1.0)
+    rel_err_cd = abs(turf_area - cd_area) / denom_cd
+
+    metrics = {
+        "turf_area": turf_area,
+        "cd_ref_area": cd_area,
+        "sphere_area": sphere_area,
+        "wgs84_area": wgs84_area,
+        "rel_err_cd": rel_err_cd,
+        "rel_err_sphere": rel_err_sphere,
+        "rel_err_wgs84": rel_err_wgs84,
+        "max_lon_jump_deg": max_lon_jump,
+    }
+
+    if max_lon_jump > 180.0 and rel_err_sphere > 0.01:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"Antimeridian-crossing polygon (lon jump {max_lon_jump:.1f}°) yields wrong area: "
+                f"turf={turf_area:.3e} m^2 vs sphere={sphere_area:.3e} m^2 (rel_err={rel_err_sphere:.3e})"
+            ),
+            turf_summary=turf_area,
+            oracle_summary={"sphere_area": sphere_area, "wgs84_area": wgs84_area},
+            metrics=metrics,
+            rationale=(
+                "ringArea computes (upperX - lowerX) * sin(middleY) without unwrapping longitude "
+                "differences across +-180°, interpreting a 2° antimeridian polygon as 358° wide."
+            ),
+        )
+
+    # If Turf already agrees accurately with exact spherical area (e.g. via exact spherical excess
+    # or unwrapped antimeridian/polar-cap handling), skip naive Chamberlain-Duquette comparison.
+    if rel_err_sphere > 0.01:
+        # Track 1: Does Turf at least match Chamberlain-Duquette (2007) JPL 07-03 Eq. (1)?
+        if rel_err_cd > 1e-9:
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=(
+                    f"Turf area disagrees with both exact sphere (rel_err={rel_err_sphere:.3e}) "
+                    f"and Chamberlain-Duquette reference (turf={turf_area:.6e}, cd_ref={cd_area:.6e})"
+                ),
+                metrics=metrics,
+            )
+        # Track 2: Matches Chamberlain-Duquette formula, but formula truncation error vs exact sphere > 1%
+        return EvalResult(
+            verdict=Verdict.EXPECTED_MODEL_DIFF,
+            summary=(
+                f"Matches Chamberlain-Duquette formula (err={rel_err_cd:.1e}), but formula "
+                f"truncation error vs exact sphere is {rel_err_sphere * 100:.2f}% "
+                f"(turf={turf_area:.3e}, sphere={sphere_area:.3e})"
+            ),
+            turf_summary=turf_area,
+            oracle_summary={"sphere_area": sphere_area, "wgs84_area": wgs84_area},
+            metrics=metrics,
+            rationale=(
+                "Chamberlain & Duquette (2007) trapezoidal spherical approximation incurs "
+                "O(dlat * tan|lat| / 2) and O(dlon^2) truncation error near poles and on wide edges."
+            ),
+        )
+
+    # Track 3: Quantify spherical vs WGS84 ellipsoid model difference
+    if rel_err_wgs84 > 0.002:
+        return EvalResult(
+            verdict=Verdict.EXPECTED_MODEL_DIFF,
+            summary=(
+                f"Matches sphere approximation (rel_err_sphere={rel_err_sphere * 100:.4f}%); "
+                f"differs from WGS84 ellipsoid by {rel_err_wgs84 * 100:.3f}%"
+            ),
+            turf_summary=turf_area,
+            oracle_summary={"sphere_area": sphere_area, "wgs84_area": wgs84_area},
+            metrics=metrics,
+            rationale="Turf area uses spherical approximation (R=6371008.8m) instead of WGS84 ellipsoid.",
+        )
+
+    return EvalResult(Verdict.PASS, "Match", metrics=metrics)
+
+
+# ---------------------------------------------------------------------------
+# 6. Robustness Probe Oracle
+# ---------------------------------------------------------------------------
+
+
+def evaluate_robustness(
+    op: str, tags: tuple[str, ...], turf_res: TurfResult
+) -> EvalResult:
+    """Evaluate how gracefully Turf handles NaN, Infinity, empty, unclosed, and degenerate inputs."""
+    if not turf_res.ok:
+        err_type = turf_res.error_type or ""
+        if err_type in ("TypeError", "RangeError", "ReferenceError", "TimeoutError"):
+            return EvalResult(
+                verdict=Verdict.ROBUSTNESS_ISSUE,
+                summary=f"{op} crashed with unguarded {err_type}: {turf_res.error}",
+                turf_summary={"errorType": err_type, "error": turf_res.error},
+                rationale="Malformed input triggered an unguarded JS runtime error instead of a domain Error.",
+            )
+        return EvalResult(
+            verdict=Verdict.PASS,
+            summary=f"{op} rejected malformed input cleanly ({err_type}: {turf_res.error})",
+            turf_summary={"errorType": err_type, "error": turf_res.error},
+        )
+
+    res = turf_res.result
+    if has_non_finite(res):
+        return EvalResult(
+            verdict=Verdict.ROBUSTNESS_ISSUE,
+            summary=f"{op} silently propagated NaN/Infinity in output: {res!r}",
+            turf_summary=res,
+            rationale="Returning NaN/Infinity silently corrupts downstream GeoJSON or numeric calculations.",
+        )
+
+    if isinstance(res, dict) and "type" in res:
+        struct_errs = validate_geojson_structure(res)
+        if struct_errs:
+            return EvalResult(
+                verdict=Verdict.ROBUSTNESS_ISSUE,
+                summary=f"{op} silently returned structurally invalid GeoJSON: {struct_errs[0]}",
+                turf_summary={"struct_errors": struct_errs},
+                rationale="Malformed input yielded invalid GeoJSON without throwing.",
+            )
+
+    if "nan" in tags or "inf" in tags:
+        return EvalResult(
+            verdict=Verdict.ROBUSTNESS_ISSUE,
+            summary=f"{op} accepted NaN/Infinity input and returned {res!r} without throwing",
+            turf_summary=res,
+            rationale="Non-finite coordinates were silently treated as finite/false instead of rejected.",
+        )
+
+    return EvalResult(
+        verdict=Verdict.PASS,
+        summary=f"{op} handled edge input without crash or NaN -> {type(res).__name__}",
+        turf_summary=res if isinstance(res, (bool, int, float, type(None))) else type(res).__name__,
+    )
