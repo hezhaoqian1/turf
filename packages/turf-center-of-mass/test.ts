@@ -4,10 +4,16 @@ import test from "tape";
 import { glob } from "glob";
 import { loadJsonFileSync } from "load-json-file";
 import { writeJsonFileSync } from "write-json-file";
-import { Polygon } from "geojson";
+import { Feature, MultiPolygon, Polygon } from "geojson";
 import { centroid } from "@turf/centroid";
 import { featureEach } from "@turf/meta";
-import { point, lineString, polygon, featureCollection } from "@turf/helpers";
+import {
+  point,
+  lineString,
+  polygon,
+  multiPolygon,
+  featureCollection,
+} from "@turf/helpers";
 import { centerOfMass } from "./index.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -357,6 +363,215 @@ test("center of mass -- holed polygons (rotated start, eccentric, same-winding, 
     Math.abs(ux - expectedEccX) < 1e-9 && Math.abs(uy - 5) < 1e-9,
     `unclosed holed polygon yields exact [69/17, 5] (got [${ux}, ${uy}])`
   );
+
+  t.end();
+});
+
+test("center of mass -- MultiPolygon area-weighted islands, micro-scale neutralization, zero-area members, and empty/null guards", (t) => {
+  // 1. Far-apart unequal-area solid islands:
+  //    [0..10]^2 (area 100, c=[5,5]) + [100..101]x[0..1] (area 1, c=[100.5,0.5]) -> [600.5/101, 500.5/101]
+  const farIslands = multiPolygon([
+    [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+    ],
+    [
+      [
+        [100, 0],
+        [101, 0],
+        [101, 1],
+        [100, 1],
+        [100, 0],
+      ],
+    ],
+  ]);
+  const [fx, fy] = centerOfMass(farIslands).geometry.coordinates;
+  t.true(
+    Math.abs(fx - 600.5 / 101) < 1e-9 && Math.abs(fy - 500.5 / 101) < 1e-9,
+    `far-apart unequal-area islands -> [600.5/101, 500.5/101] (got [${fx}, ${fy}])`
+  );
+
+  // 2. Unequal-mass holed MultiPolygon -> exact [251/46, 227/46]
+  const unequalHoledMp = multiPolygon([
+    [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+      [
+        [5, 1],
+        [5, 9],
+        [9, 9],
+        [9, 1],
+        [5, 1],
+      ],
+    ],
+    [
+      [
+        [100, 0],
+        [101, 0],
+        [101, 1],
+        [100, 1],
+        [100, 0],
+      ],
+    ],
+  ]);
+  const [mpx, mpy] = centerOfMass(unequalHoledMp).geometry.coordinates;
+  t.true(
+    Math.abs(mpx - 251 / 46) < 1e-9 && Math.abs(mpy - 227 / 46) < 1e-9,
+    `unequal-mass holed MultiPolygon -> [251/46, 227/46] (got [${mpx}, ${mpy}])`
+  );
+
+  // 3. 200-deg separated 1e-5 deg micro twin islands (guards double local neutralization)
+  //    Island A: [-100, 0] width 1e-5 height 1e-5 (area 1e-10, c=[-100+5e-6, 5e-6])
+  //    Island B: [ 100, 0] width 2e-5 height 1e-5 (area 2e-10, c=[ 100+1e-5, 5e-6])
+  //    Exact area-weighted centroid = [(100 + 2.5e-5) / 3, 5e-6]
+  const microIslands = multiPolygon([
+    [
+      [
+        [-100, 0],
+        [-100 + 1e-5, 0],
+        [-100 + 1e-5, 1e-5],
+        [-100, 1e-5],
+        [-100, 0],
+      ],
+    ],
+    [
+      [
+        [100, 0],
+        [100 + 2e-5, 0],
+        [100 + 2e-5, 1e-5],
+        [100, 1e-5],
+        [100, 0],
+      ],
+    ],
+  ]);
+  const [mx, my] = centerOfMass(microIslands).geometry.coordinates;
+  const expectedMicroX = (100 + 2.5e-5) / 3;
+  t.true(
+    Math.abs(mx - expectedMicroX) < 1e-9 && Math.abs(my - 5e-6) < 1e-9,
+    `200-deg separated 1e-5 deg twin islands avoid cancellation -> [${expectedMicroX}, 5e-6] (got [${mx}, ${my}])`
+  );
+
+  // 4. MultiPolygon with zero-area (coincident-hole) member + positive member ignores zero-area member
+  const mpWithZeroMember = multiPolygon([
+    [
+      [
+        [0.1, 0.2],
+        [10.3, 0.7],
+        [5.9, 8.3],
+        [0.1, 0.2],
+      ],
+      [
+        [10.3, 0.7],
+        [5.9, 8.3],
+        [0.1, 0.2],
+        [10.3, 0.7],
+      ],
+    ],
+    [
+      [
+        [20, 2],
+        [24, 2],
+        [24, 6],
+        [20, 6],
+        [20, 2],
+      ],
+    ],
+  ]);
+  const [zx, zy] = centerOfMass(mpWithZeroMember).geometry.coordinates;
+  t.true(
+    Math.abs(zx - 22) < 1e-9 && Math.abs(zy - 4) < 1e-9,
+    `MultiPolygon ignores zero-area coincident-hole member and returns [22, 4] (got [${zx}, ${zy}])`
+  );
+
+  // 5. All-zero-area MultiPolygon falls back safely to finite centroid without NaN
+  const mpAllZero = multiPolygon([
+    [
+      [
+        [0, 0],
+        [2, 0],
+        [2, 2],
+        [0, 2],
+        [0, 0],
+      ],
+      [
+        [2, 0],
+        [2, 2],
+        [0, 2],
+        [0, 0],
+        [2, 0],
+      ],
+    ],
+    [
+      [
+        [10, 0],
+        [12, 0],
+        [12, 2],
+        [10, 2],
+        [10, 0],
+      ],
+      [
+        [12, 0],
+        [12, 2],
+        [10, 2],
+        [10, 0],
+        [12, 0],
+      ],
+    ],
+  ]);
+  const [azx, azy] = centerOfMass(mpAllZero).geometry.coordinates;
+  t.true(
+    Math.abs(azx - 6) < 1e-9 && Math.abs(azy - 1) < 1e-9,
+    `all-zero-area MultiPolygon falls back to centroid [6, 1] (got [${azx}, ${azy}])`
+  );
+
+  // 6. MultiPolygon preserves options.properties
+  const mpWithProps = centerOfMass(farIslands, {
+    properties: { label: "mp" },
+  });
+  t.deepEqual(
+    mpWithProps.properties,
+    { label: "mp" },
+    "MultiPolygon forwards options.properties to result Point"
+  );
+
+  // 7. Empty Polygon, empty-ring Polygon, empty MultiPolygon, and Feature(null)
+  //    must throw a clean domain Error (never TypeError, never [NaN, NaN])
+  const assertCleanDomainError = (fn: () => unknown, label: string) => {
+    try {
+      fn();
+      t.fail(`${label} should throw an Error`);
+    } catch (err) {
+      t.true(
+        err instanceof Error && !(err instanceof TypeError),
+        `${label} throws clean domain Error (not TypeError): ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  };
+  const emptyPoly: Polygon = { type: "Polygon", coordinates: [] };
+  const emptyRingPoly: Polygon = { type: "Polygon", coordinates: [[]] };
+  const emptyMp: MultiPolygon = { type: "MultiPolygon", coordinates: [] };
+  const nullFeat: Feature<null> = {
+    type: "Feature",
+    properties: {},
+    geometry: null,
+  };
+  assertCleanDomainError(() => centerOfMass(emptyPoly), "empty Polygon");
+  assertCleanDomainError(
+    () => centerOfMass(emptyRingPoly),
+    "empty-ring Polygon"
+  );
+  assertCleanDomainError(() => centerOfMass(emptyMp), "empty MultiPolygon");
+  assertCleanDomainError(() => centerOfMass(nullFeat), "Feature(null)");
 
   t.end();
 });
