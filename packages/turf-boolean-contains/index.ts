@@ -674,8 +674,7 @@ function findPolygonInteriorPoint(polygon: Polygon): Position | null {
   if (rings.length === 0 || rings[0].length < 4) return null;
 
   const ys: number[] = [];
-  for (let r = 0; r < rings.length; r++) {
-    const ring = rings[r];
+  for (const ring of rings) {
     for (let i = 0; i < ring.length - 1; i++) {
       ys.push(ring[i][1]);
     }
@@ -686,25 +685,19 @@ function findPolygonInteriorPoint(polygon: Polygon): Position | null {
   const gaps: { gap: number; ym: number }[] = [];
   for (let i = 0; i < ys.length - 1; i++) {
     const gap = ys[i + 1] - ys[i];
-    if (gap > 0) {
-      gaps.push({ gap, ym: (ys[i] + ys[i + 1]) / 2 });
-    }
+    if (gap > 0) gaps.push({ gap, ym: (ys[i] + ys[i + 1]) / 2 });
   }
   if (gaps.length === 0) return null;
   gaps.sort((a, b) => b.gap - a.gap);
 
-  for (let g = 0; g < gaps.length; g++) {
-    const ym = gaps[g].ym;
+  for (const { ym } of gaps) {
     const xs: number[] = [];
-    for (let r = 0; r < rings.length; r++) {
-      const ring = rings[r];
+    for (const ring of rings) {
       for (let i = 0; i < ring.length - 1; i++) {
-        const p1 = ring[i];
-        const p2 = ring[i + 1];
-        const y1 = p1[1];
-        const y2 = p2[1];
+        const [x1, y1] = ring[i];
+        const [x2, y2] = ring[i + 1];
         if ((y1 < ym && y2 > ym) || (y2 < ym && y1 > ym)) {
-          xs.push(p1[0] + ((ym - y1) / (y2 - y1)) * (p2[0] - p1[0]));
+          xs.push(x1 + ((ym - y1) / (y2 - y1)) * (x2 - x1));
         }
       }
     }
@@ -714,12 +707,10 @@ function findPolygonInteriorPoint(polygon: Polygon): Position | null {
     let bestWidth = 0;
     let bestPoint: Position | null = null;
     for (let i = 0; i + 1 < xs.length; i += 2) {
-      const xLeft = xs[i];
-      const xRight = xs[i + 1];
-      const width = xRight - xLeft;
+      const width = xs[i + 1] - xs[i];
       if (width <= bestWidth) continue;
-      const xm = (xLeft + xRight) / 2;
-      if (xm > xLeft && xm < xRight) {
+      const xm = (xs[i] + xs[i + 1]) / 2;
+      if (xm > xs[i] && xm < xs[i + 1]) {
         const candidate: Position = [xm, ym];
         if (booleanPointInPolygon(candidate, poly, { ignoreBoundary: true })) {
           bestWidth = width;
@@ -727,11 +718,34 @@ function findPolygonInteriorPoint(polygon: Polygon): Position | null {
         }
       }
     }
-    if (bestPoint !== null) {
-      return bestPoint;
-    }
+    if (bestPoint !== null) return bestPoint;
   }
   return null;
+}
+
+// Checks whether any vertex or edge of `ring` enters the forbidden region
+// ("outside" or strict "interior") of `target`.
+function ringViolatesPolygonal(
+  ring: Position[],
+  target: Polygon,
+  targetRings: Position[][],
+  stopOn: "outside" | "interior"
+): boolean {
+  const forbidOutside = stopOn === "outside";
+  for (const pt of ring) {
+    const violated = forbidOutside
+      ? !booleanPointInPolygon(pt, target)
+      : booleanPointInPolygon(pt, target, { ignoreBoundary: true });
+    if (violated) return true;
+  }
+  for (let i = 0; i < ring.length - 1; i++) {
+    const a = ring[i];
+    const b = ring[i + 1];
+    if (compareCoords(a, b)) continue;
+    const res = classifyEdgeInPolygonal(a, b, target, targetRings, stopOn);
+    if (forbidOutside ? res.hasOutside : res.hasInterior) return true;
+  }
+  return false;
 }
 
 function isPolyInPoly(
@@ -739,22 +753,14 @@ function isPolyInPoly(
   feature2: Feature<Polygon> | Polygon,
   feature2Bbox?: BBox
 ): boolean {
-  // Handle Nulls
-  if (
-    !feature1 ||
-    (feature1.type === "Feature" && feature1.geometry === null)
-  ) {
-    return false;
-  }
-  if (
-    !feature2 ||
-    (feature2.type === "Feature" && feature2.geometry === null)
-  ) {
+  const raw1 = unwrapGeometry(feature1);
+  const raw2 = unwrapGeometry(feature2);
+  if (!raw1 || raw1.type !== "Polygon" || !raw2 || raw2.type !== "Polygon") {
     return false;
   }
 
-  const poly1 = withoutBBox(getGeom(feature1));
-  const poly2 = withoutBBox(getGeom(feature2));
+  const poly1 = withoutBBox(raw1);
+  const poly2 = withoutBBox(raw2);
   if (
     poly1.coordinates.length === 0 ||
     poly2.coordinates.length === 0 ||
@@ -764,9 +770,7 @@ function isPolyInPoly(
     return false;
   }
 
-  const poly1Bbox = calcBbox(poly1);
-  const poly2Bbox = feature2Bbox ?? calcBbox(poly2);
-  if (!doBBoxOverlap(poly1Bbox, poly2Bbox)) {
+  if (!doBBoxOverlap(calcBbox(poly1), feature2Bbox ?? calcBbox(poly2))) {
     return false;
   }
 
@@ -774,20 +778,9 @@ function isPolyInPoly(
   const rings2 = poly2.coordinates;
 
   // Step 1: Every point of boundary(poly2) must lie in poly1 (interior or boundary).
-  for (let r = 0; r < rings2.length; r++) {
-    const ring = rings2[r];
-    for (let i = 0; i < ring.length; i++) {
-      if (!booleanPointInPolygon(ring[i], poly1)) {
-        return false;
-      }
-    }
-    for (let i = 0; i < ring.length - 1; i++) {
-      const a = ring[i];
-      const b = ring[i + 1];
-      if (compareCoords(a, b)) continue;
-      if (classifyEdgeInPolygonal(a, b, poly1, rings1, "outside").hasOutside) {
-        return false;
-      }
+  for (const ring of rings2) {
+    if (ringViolatesPolygonal(ring, poly1, rings1, "outside")) {
+      return false;
     }
   }
 
@@ -806,24 +799,9 @@ function isPolyInPoly(
   for (let h = 1; h < rings1.length; h++) {
     const holeRing = rings1[h];
     if (holeRing.length < 4) continue;
-
-    for (let i = 0; i < holeRing.length; i++) {
-      if (booleanPointInPolygon(holeRing[i], poly2, { ignoreBoundary: true })) {
-        return false;
-      }
+    if (ringViolatesPolygonal(holeRing, poly2, rings2, "interior")) {
+      return false;
     }
-
-    for (let i = 0; i < holeRing.length - 1; i++) {
-      const a = holeRing[i];
-      const b = holeRing[i + 1];
-      if (compareCoords(a, b)) continue;
-      if (
-        classifyEdgeInPolygonal(a, b, poly2, rings2, "interior").hasInterior
-      ) {
-        return false;
-      }
-    }
-
     const holeInterior = findPolygonInteriorPoint({
       type: "Polygon",
       coordinates: [holeRing],
@@ -939,50 +917,28 @@ function isSubSegmentOnRingsBoundary(
   return false;
 }
 
+function bbox2d(bbox: BBox): [number, number, number, number] | null {
+  if (bbox.length === 4) return [bbox[0], bbox[1], bbox[2], bbox[3]];
+  if (bbox.length === 6) return [bbox[0], bbox[1], bbox[3], bbox[4]];
+  return null;
+}
+
 function doBBoxOverlap(bbox1: BBox, bbox2: BBox): boolean {
-  const len1 = bbox1.length;
-  const len2 = bbox2.length;
-  if ((len1 !== 4 && len1 !== 6) || (len2 !== 4 && len2 !== 6)) {
-    return true;
-  }
+  const b1 = bbox2d(bbox1);
+  const b2 = bbox2d(bbox2);
+  if (!b1 || !b2) return true;
+  if (!b1.every(Number.isFinite) || !b2.every(Number.isFinite)) return false;
 
-  const minX1 = bbox1[0];
-  const minY1 = bbox1[1];
-  const maxX1 = len1 === 6 ? bbox1[3] : bbox1[2];
-  const maxY1 = len1 === 6 ? bbox1[4] : bbox1[3];
-
-  const minX2 = bbox2[0];
-  const minY2 = bbox2[1];
-  const maxX2 = len2 === 6 ? bbox2[3] : bbox2[2];
-  const maxY2 = len2 === 6 ? bbox2[4] : bbox2[3];
-
-  if (
-    !Number.isFinite(minX1) ||
-    !Number.isFinite(minY1) ||
-    !Number.isFinite(maxX1) ||
-    !Number.isFinite(maxY1) ||
-    !Number.isFinite(minX2) ||
-    !Number.isFinite(minY2) ||
-    !Number.isFinite(maxX2) ||
-    !Number.isFinite(maxY2)
-  ) {
-    return false;
-  }
-
-  if (minY1 > minY2 || maxY1 < maxY2) {
-    return false;
-  }
+  const [minX1, minY1, maxX1, maxY1] = b1;
+  const [minX2, minY2, maxX2, maxY2] = b2;
+  if (minY1 > minY2 || maxY1 < maxY2) return false;
 
   const wraps1 = minX1 > maxX1;
   const wraps2 = minX2 > maxX2;
-
-  if (!wraps1 && !wraps2) {
+  if (wraps1 === wraps2) {
     return minX1 <= minX2 && maxX1 >= maxX2;
   }
-  if (wraps1 && wraps2) {
-    return minX1 <= minX2 && maxX1 >= maxX2;
-  }
-  if (wraps1 && !wraps2) {
+  if (wraps1) {
     // RFC 7946 §5.2: antimeridian-crossing bbox1 covers [minX1, 180] U [-180, maxX1]
     return (
       (minX2 >= minX1 && maxX2 <= 180) || (minX2 >= -180 && maxX2 <= maxX1)
