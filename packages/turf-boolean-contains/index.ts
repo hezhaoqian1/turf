@@ -85,10 +85,12 @@ function booleanContains(
     case "Polygon":
       switch (type2) {
         case "Point":
-          if (geom1.coordinates.length === 0) return false;
-          return booleanPointInPolygon(geom2, withoutBBox(geom1), {
-            ignoreBoundary: true,
-          });
+          return (
+            geom1.coordinates.length > 0 &&
+            booleanPointInPolygon(geom2, withoutBBox(geom1), {
+              ignoreBoundary: true,
+            })
+          );
         case "LineString":
           return isLineInPoly(geom1, geom2);
         case "Polygon":
@@ -103,11 +105,16 @@ function booleanContains(
     case "MultiPolygon":
       switch (type2) {
         case "Point":
-          return isPointInMultiPolygon(geom1, geom2);
+          return (
+            geom1.coordinates.length > 0 &&
+            booleanPointInPolygon(geom2, withoutBBox(geom1), {
+              ignoreBoundary: true,
+            })
+          );
         case "MultiPoint":
-          return isMultiPointInMultiPolygon(geom1, geom2);
+          return isMultiPointInPoly(geom1, geom2);
         case "LineString":
-          return isLineInMultiPolygon(geom1, geom2);
+          return lineInPolygonal(geom1, geom2) === "interior";
         case "MultiLineString":
           return isMultiLineStringInMultiPolygon(geom1, geom2);
         case "Polygon":
@@ -126,25 +133,17 @@ function unwrapGeometry(
   input: Feature<Geometry | null> | Geometry
 ): Geometry | null {
   if (!input) return null;
-  if (input.type === "Feature") {
-    return input.geometry ?? null;
-  }
-  return getGeom(input);
+  return input.type === "Feature" ? (input.geometry ?? null) : getGeom(input);
 }
 
 // Strips any Geometry-level `bbox` before passing polygonal geometries to
 // `@turf/boolean-point-in-polygon` or `@turf/bbox`, preventing 6-element 3D,
 // antimeridian, or stale bboxes from triggering false negatives in planar ops.
-function withoutBBox(geom: Polygon): Polygon;
-function withoutBBox(geom: MultiPolygon): MultiPolygon;
-function withoutBBox(geom: Polygon | MultiPolygon): Polygon | MultiPolygon;
-function withoutBBox(geom: Polygon | MultiPolygon): Polygon | MultiPolygon {
+function withoutBBox<T extends Polygon | MultiPolygon>(geom: T): T {
   if (geom.bbox === undefined) {
     return geom;
   }
-  return geom.type === "Polygon"
-    ? { type: "Polygon", coordinates: geom.coordinates }
-    : { type: "MultiPolygon", coordinates: geom.coordinates };
+  return { type: geom.type, coordinates: geom.coordinates } as T;
 }
 
 // Per OGC Simple Features, a closed non-degenerate LineString has an empty
@@ -202,85 +201,6 @@ function isPolygonInMultiPolygon(
   );
 }
 
-/**
- * Is Point inside MultiPolygon
- *
- * @private
- * @param {MultiPolygon} multiPolygon MultiPolygon geometry
- * @param {Point} point Point geometry
- * @returns {boolean} true if point is inside the interior of any polygon in the MultiPolygon
- */
-function isPointInMultiPolygon(
-  multiPolygon: MultiPolygon,
-  point: Point
-): boolean {
-  if (multiPolygon.coordinates.length === 0) return false;
-  // booleanPointInPolygon supports MultiPolygon natively - a single call is
-  // significantly cheaper than one wrapped call per member polygon
-  return booleanPointInPolygon(point, withoutBBox(multiPolygon), {
-    ignoreBoundary: true,
-  });
-}
-
-/**
- * Is MultiPoint inside MultiPolygon
- *
- * @private
- * @param {MultiPolygon} multiPolygon MultiPolygon geometry
- * @param {MultiPoint} multiPoint MultiPoint geometry
- * @returns {boolean} true if no point is outside the MultiPolygon and at least one point is in the interior of some polygon
- */
-function isMultiPointInMultiPolygon(
-  multiPolygon: MultiPolygon,
-  multiPoint: MultiPoint
-): boolean {
-  if (
-    multiPolygon.coordinates.length === 0 ||
-    multiPoint.coordinates.length === 0
-  ) {
-    return false;
-  }
-  const mp = withoutBBox(multiPolygon);
-  let oneInside = false;
-  for (const coord of multiPoint.coordinates) {
-    // All points must be inside the MultiPolygon (boundary OK)
-    if (!booleanPointInPolygon(coord, mp)) {
-      return false;
-    }
-    // Track if at least one point is strictly in the interior
-    if (!oneInside) {
-      oneInside = booleanPointInPolygon(coord, mp, {
-        ignoreBoundary: true,
-      });
-    }
-  }
-  // At least one point must be in the interior (not just on boundary)
-  return oneInside;
-}
-
-/**
- * Is LineString inside MultiPolygon
- *
- * @private
- * @param {MultiPolygon} multiPolygon MultiPolygon geometry
- * @param {LineString} lineString LineString geometry
- * @returns {boolean} true if the LineString lies within the MultiPolygon and intersects its interior
- */
-function isLineInMultiPolygon(
-  multiPolygon: MultiPolygon,
-  lineString: LineString
-): boolean {
-  return lineInMultiPolyStatus(multiPolygon, lineString) === "interior";
-}
-
-/**
- * Is MultiLineString inside MultiPolygon
- *
- * @private
- * @param {MultiPolygon} multiPolygon MultiPolygon geometry
- * @param {MultiLineString} multiLineString MultiLineString geometry
- * @returns {boolean} true if no LineString has any part in the MultiPolygon's exterior (boundary OK) and at least one LineString has a segment in the interior of some polygon
- */
 function isMultiLineStringInMultiPolygon(
   multiPolygon: MultiPolygon,
   multiLineString: MultiLineString
@@ -293,7 +213,7 @@ function isMultiLineStringInMultiPolygon(
   }
   const mp = withoutBBox(multiPolygon);
   const mpBbox = calcBbox(mp);
-  const allRings = collectMultiPolygonRings(mp);
+  const allRings = mp.coordinates.flat(1);
   let oneInterior = false;
   for (const lineCoords of multiLineString.coordinates) {
     if (lineCoords.length < 2) {
@@ -311,14 +231,6 @@ function isMultiLineStringInMultiPolygon(
   return oneInterior;
 }
 
-/**
- * Is MultiPolygon inside MultiPolygon
- *
- * @private
- * @param {MultiPolygon} multiPolygon1 MultiPolygon geometry (container)
- * @param {MultiPolygon} multiPolygon2 MultiPolygon geometry (contained)
- * @returns {boolean} true if every polygon of multiPolygon2 is fully contained within some single polygon of multiPolygon1
- */
 function isMultiPolygonInMultiPolygon(
   multiPolygon1: MultiPolygon,
   multiPolygon2: MultiPolygon
@@ -329,22 +241,12 @@ function isMultiPolygonInMultiPolygon(
   ) {
     return false;
   }
-  for (const poly2Coords of multiPolygon2.coordinates) {
-    const poly2: Polygon = { type: "Polygon", coordinates: poly2Coords };
-    // Compute the candidate polygon's bbox once instead of per member polygon
-    const poly2Bbox = calcBbox(poly2);
-    const polyInside = multiPolygon1.coordinates.some((poly1Coords) =>
-      isPolyInPoly(
-        { type: "Polygon", coordinates: poly1Coords },
-        poly2,
-        poly2Bbox
-      )
-    );
-    if (!polyInside) {
-      return false;
-    }
-  }
-  return true;
+  return multiPolygon2.coordinates.every((coords) =>
+    isPolygonInMultiPolygon(multiPolygon1, {
+      type: "Polygon",
+      coordinates: coords,
+    })
+  );
 }
 
 function isMultiPolyInPoly(
@@ -364,12 +266,7 @@ function isMultiPolyInPoly(
 }
 
 function isPointInMultiPoint(multiPoint: MultiPoint, pt: Point): boolean {
-  for (let i = 0; i < multiPoint.coordinates.length; i++) {
-    if (compareCoords(multiPoint.coordinates[i], pt.coordinates)) {
-      return true;
-    }
-  }
-  return false;
+  return multiPoint.coordinates.some((c) => compareCoords(c, pt.coordinates));
 }
 
 function isMultiPointInMultiPoint(
@@ -382,19 +279,9 @@ function isMultiPointInMultiPoint(
   ) {
     return false;
   }
-  for (const coord2 of multiPoint2.coordinates) {
-    let matchFound = false;
-    for (const coord1 of multiPoint1.coordinates) {
-      if (compareCoords(coord2, coord1)) {
-        matchFound = true;
-        break;
-      }
-    }
-    if (!matchFound) {
-      return false;
-    }
-  }
-  return true;
+  return multiPoint2.coordinates.every((c2) =>
+    multiPoint1.coordinates.some((c1) => compareCoords(c2, c1))
+  );
 }
 
 function isMultiPointOnLine(
@@ -421,14 +308,20 @@ function isMultiPointOnLine(
   return haveFoundInteriorPoint;
 }
 
-function isMultiPointInPoly(polygon: Polygon, multiPoint: MultiPoint): boolean {
-  if (polygon.coordinates.length === 0 || multiPoint.coordinates.length === 0) {
+function isMultiPointInPoly(
+  polygonal: Polygon | MultiPolygon,
+  multiPoint: MultiPoint
+): boolean {
+  if (
+    polygonal.coordinates.length === 0 ||
+    multiPoint.coordinates.length === 0
+  ) {
     return false;
   }
-  const poly = withoutBBox(polygon);
+  const poly = withoutBBox(polygonal);
   let oneInside = false;
   for (const coord of multiPoint.coordinates) {
-    // All points must be inside polygon (boundary OK)
+    // All points must be inside the polygonal geometry (boundary OK)
     if (!booleanPointInPolygon(coord, poly)) {
       return false;
     }
@@ -552,17 +445,6 @@ function isSegmentCoveredByLine(
     }
   }
   return covered >= 1 - ULP_TOLERANCE;
-}
-
-function collectMultiPolygonRings(multiPolygon: MultiPolygon): Position[][] {
-  const rings: Position[][] = [];
-  for (let i = 0; i < multiPolygon.coordinates.length; i++) {
-    const poly = multiPolygon.coordinates[i];
-    for (let j = 0; j < poly.length; j++) {
-      rings.push(poly[j]);
-    }
-  }
-  return rings;
 }
 
 // Splits segment a->b parametrically at every intersection with `rings` (and
@@ -714,53 +596,20 @@ function classifyEdgeInPolygonal(
 }
 
 function isLineInPoly(polygon: Polygon, linestring: LineString): boolean {
-  return lineInPolyStatus(polygon, linestring) === "interior";
+  return lineInPolygonal(polygon, linestring) === "interior";
 }
 
-function lineInMultiPolyStatus(
-  multiPolygon: MultiPolygon,
+function lineInPolygonal(
+  polygonal: Polygon | MultiPolygon,
   linestring: LineString
 ): "outside" | "boundary" | "interior" {
-  if (
-    multiPolygon.coordinates.length === 0 ||
-    linestring.coordinates.length < 2
-  ) {
+  if (polygonal.coordinates.length === 0 || linestring.coordinates.length < 2) {
     return "outside";
   }
-  const mp = withoutBBox(multiPolygon);
-  return lineInPolygonalStatus(
-    mp,
-    collectMultiPolygonRings(mp),
-    calcBbox(mp),
-    linestring
-  );
-}
-
-/**
- * Determines how a LineString relates to a Polygon:
- * - "outside" if any part of the line lies in the polygon's exterior
- * - "interior" if no part lies in the exterior and at least one segment lies in the interior
- * - "boundary" if the entire line lies on the polygon's boundary
- *
- * @private
- * @param {Polygon} polygon Polygon geometry
- * @param {LineString} linestring LineString geometry
- * @returns {"outside"|"boundary"|"interior"} the line's relation to the polygon
- */
-function lineInPolyStatus(
-  polygon: Polygon,
-  linestring: LineString
-): "outside" | "boundary" | "interior" {
-  if (polygon.coordinates.length === 0 || linestring.coordinates.length < 2) {
-    return "outside";
-  }
-  const poly = withoutBBox(polygon);
-  return lineInPolygonalStatus(
-    poly,
-    poly.coordinates,
-    calcBbox(poly),
-    linestring
-  );
+  const geom = withoutBBox(polygonal);
+  const rings =
+    geom.type === "Polygon" ? geom.coordinates : geom.coordinates.flat(1);
+  return lineInPolygonalStatus(geom, rings, calcBbox(geom), linestring);
 }
 
 function lineInPolygonalStatus(
@@ -885,14 +734,6 @@ function findPolygonInteriorPoint(polygon: Polygon): Position | null {
   return null;
 }
 
-/**
- * Is Polygon2 in Polygon1
- *
- * @private
- * @param {Geometry|Feature<Polygon>} feature1 Polygon1
- * @param {Geometry|Feature<Polygon>} feature2 Polygon2
- * @returns {boolean} true/false
- */
 function isPolyInPoly(
   feature1: Feature<Polygon> | Polygon,
   feature2: Feature<Polygon> | Polygon,
@@ -1151,14 +992,6 @@ function doBBoxOverlap(bbox1: BBox, bbox2: BBox): boolean {
   return minX1 <= -180 && maxX1 >= 180;
 }
 
-/**
- * compareCoords
- *
- * @private
- * @param {Position} pair1 point [x,y]
- * @param {Position} pair2 point [x,y]
- * @returns {boolean} true/false if coord pairs match
- */
 function compareCoords(pair1: number[], pair2: number[]): boolean {
   return (
     pair1.length >= 2 &&
