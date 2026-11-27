@@ -27,6 +27,8 @@ from oracles import (
     TURF_EARTH_RADIUS_M,
     EvalResult,
     Verdict,
+    check_winding_preserved,
+    count_interior_rings,
     has_non_finite,
     to_shapely,
     units_to_meters,
@@ -90,8 +92,16 @@ def _extract_point_coords(geom: BaseGeometry) -> tuple[list[tuple[float, float]]
     return pts, has_1d
 
 
+def _geometry_span(geom: BaseGeometry) -> float:
+    """True 2D bounding-box span of a geometry without clamping up to 1.0."""
+    if geom.is_empty:
+        return 0.0
+    minx, miny, maxx, maxy = geom.bounds
+    return max(abs(maxx - minx), abs(maxy - miny))
+
+
 def _dedup_points(
-    pts: list[tuple[float, float]], tol: float = 1e-8
+    pts: list[tuple[float, float]], tol: float = 1e-12
 ) -> list[tuple[float, float]]:
     unique: list[tuple[float, float]] = []
     tol2 = tol * tol
@@ -174,7 +184,18 @@ def evaluate_line_intersect(payload: dict[str, Any], turf_res: TurfResult) -> Ev
         coords = geom["coordinates"]
         turf_pts_raw.append((float(coords[0]), float(coords[1])))
 
-    turf_pts = _dedup_points(turf_pts_raw, tol=1e-7)
+    try:
+        lw1 = _to_linework(payload["line1"])
+        lw2 = _to_linework(payload["line2"])
+        inter = lw1.intersection(lw2)
+    except Exception as exc:
+        return EvalResult(Verdict.ORACLE_LIMITATION, f"GEOS linework intersection failed: {exc}")
+
+    span = _geometry_span(unary_union([lw1, lw2]))
+    dedup_tol = max(1e-12 * span, 1e-15)
+    match_tol = max(1e-9 * span, 1e-12)
+
+    turf_pts = _dedup_points(turf_pts_raw, tol=dedup_tol)
 
     if payload.get("removeDuplicates", True) and len(turf_pts_raw) != len(turf_pts):
         return EvalResult(
@@ -188,15 +209,8 @@ def evaluate_line_intersect(payload: dict[str, Any], turf_res: TurfResult) -> Ev
             rationale="removeDuplicates=true must eliminate duplicate intersection points.",
         )
 
-    try:
-        lw1 = _to_linework(payload["line1"])
-        lw2 = _to_linework(payload["line2"])
-        inter = lw1.intersection(lw2)
-    except Exception as exc:
-        return EvalResult(Verdict.ORACLE_LIMITATION, f"GEOS linework intersection failed: {exc}")
-
     expected_pts_raw, has_1d_overlap = _extract_point_coords(inter)
-    expected_pts = _dedup_points(expected_pts_raw, tol=1e-7)
+    expected_pts = _dedup_points(expected_pts_raw, tol=dedup_tol)
 
     if has_1d_overlap:
         # Sweepline intersection reports discrete crossing points rather than infinite collinear overlaps.
@@ -210,11 +224,7 @@ def evaluate_line_intersect(payload: dict[str, Any], turf_res: TurfResult) -> Ev
             rationale="Turf lineIntersect reports discrete 0D crossing points and omits infinite collinear overlaps.",
         )
 
-    bounds = unary_union([lw1, lw2]).bounds
-    span = max(abs(bounds[2] - bounds[0]), abs(bounds[3] - bounds[1]), 1.0) if bounds else 1.0
-    tol = 1e-6 * span
-
-    matched, max_dist = _match_point_sets(turf_pts, expected_pts, tol=tol)
+    matched, max_dist = _match_point_sets(turf_pts, expected_pts, tol=match_tol)
     if not matched:
         return EvalResult(
             verdict=Verdict.SUSPECTED_TURF_BUG,
@@ -388,11 +398,21 @@ def _extract_kink_lines(geojson: dict[str, Any]) -> list[list[list[float]]]:
     return []
 
 
+def _lines_span(lines: list[list[list[float]]]) -> float:
+    xs = [float(p[0]) for line in lines for p in line if len(p) >= 2]
+    ys = [float(p[1]) for line in lines for p in line if len(p) >= 2]
+    if not xs or not ys:
+        return 0.0
+    return max(max(xs) - min(xs), max(ys) - min(ys))
+
+
 def _reference_kinks(
     geojson: dict[str, Any],
 ) -> tuple[list[tuple[float, float]], bool]:
     """Exact pairwise non-adjacent segment intersection reference for turf.kinks."""
     lines = _extract_kink_lines(geojson)
+    span = _lines_span(lines)
+    dedup_tol = max(1e-12 * span, 1e-15)
     segs: list[tuple[int, int, tuple[float, float], tuple[float, float], bool, int]] = []
     for r_idx, ring in enumerate(lines):
         if len(ring) < 2:
@@ -423,7 +443,7 @@ def _reference_kinks(
                 pts.append((float(inter.x), float(inter.y)))
             else:
                 has_collinear = True
-    return _dedup_points(pts, tol=1e-7), has_collinear
+    return _dedup_points(pts, tol=dedup_tol), has_collinear
 
 
 def evaluate_kinks(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
@@ -447,13 +467,17 @@ def evaluate_kinks(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
             summary="Geometry has collinear overlapping segments (outside discrete 0D kinks definition)",
         )
 
+    span = _lines_span(_extract_kink_lines(payload["geom"]))
+    dedup_tol = max(1e-12 * span, 1e-15)
+    match_tol = max(1e-9 * span, 1e-12)
+
     turf_raw = [
         (float(f["geometry"]["coordinates"][0]), float(f["geometry"]["coordinates"][1]))
         for f in turf_res.result.get("features", [])
     ]
-    turf_unique = _dedup_points(turf_raw, tol=1e-7)
+    turf_unique = _dedup_points(turf_raw, tol=dedup_tol)
 
-    matched, max_err = _match_point_sets(turf_unique, expected_pts, tol=1e-6)
+    matched, max_err = _match_point_sets(turf_unique, expected_pts, tol=match_tol)
     if not matched:
         return EvalResult(
             verdict=Verdict.SUSPECTED_TURF_BUG,
@@ -534,11 +558,19 @@ def evaluate_unkink_polygon(payload: dict[str, Any], turf_res: TurfResult) -> Ev
     if orig.is_valid:
         sym = float(orig.symmetric_difference(out_union).area)
         rel = sym / max(float(orig.area), 1e-18)
-        if rel > 1e-5:
+        if rel > 1e-5 or union_area < float(orig.area) * 0.999 - 1e-9:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=f"unkinkPolygon altered already-valid polygon: rel_sym_diff={rel:.3e}",
                 metrics={"orig_area": float(orig.area), "out_area": union_area, "rel_sym_diff": rel},
+            )
+        exp_holes = count_interior_rings(orig)
+        out_holes = count_interior_rings(out_union)
+        if out_holes != exp_holes:
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=f"unkinkPolygon altered hole count on valid polygon: out={out_holes}, orig={exp_holes}",
+                metrics={"orig_holes": exp_holes, "out_holes": out_holes},
             )
         return EvalResult(Verdict.PASS, "Match", metrics={"out_count": len(out_polys), "out_area": union_area})
 
@@ -561,12 +593,23 @@ def evaluate_unkink_polygon(payload: dict[str, Any], turf_res: TurfResult) -> Ev
         )
 
     # Note: for pentagram (overlapping winding=2 interior), simplepolygon may keep or exclude inner face;
-    # flag only if output exceeds faces_area or drops > 50% of simple bowtie lobes.
+    # flag if output exceeds faces_area OR drops > 50% of polygonized area.
     if union_area > faces_area * 1.001 + 1e-9:
         return EvalResult(
             verdict=Verdict.SUSPECTED_TURF_BUG,
             summary=f"unkinkPolygon area {union_area:.6g} exceeds total polygonized area {faces_area:.6g}",
             metrics={"union_area": union_area, "faces_area": faces_area},
+        )
+
+    if faces_area > 1e-9 and union_area < faces_area * 0.5 - 1e-9:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"unkinkPolygon dropped >50% of polygonized area: "
+                f"union_area={union_area:.6g} < 0.5 * faces_area={faces_area:.6g}"
+            ),
+            metrics={"union_area": union_area, "faces_area": faces_area},
+            rationale="Simple decomposition of a self-intersecting polygon must not drop most of its lobes/area.",
         )
 
     return EvalResult(
@@ -643,16 +686,32 @@ def evaluate_clean_coords(payload: dict[str, Any], turf_res: TurfResult) -> Eval
                     summary=f"cleanCoords altered polygon shape: rel_sym_diff={rel:.3e}",
                     metrics={"orig_area": float(orig.area), "clean_area": float(cleaned.area), "rel_sym_diff": rel},
                 )
+            exp_holes = count_interior_rings(orig)
+            clean_holes = count_interior_rings(cleaned)
+            if clean_holes != exp_holes:
+                return EvalResult(
+                    verdict=Verdict.SUSPECTED_TURF_BUG,
+                    summary=f"cleanCoords altered polygon hole count: cleaned={clean_holes}, orig={exp_holes}",
+                    metrics={"orig_holes": exp_holes, "clean_holes": clean_holes},
+                )
+            winding_err = check_winding_preserved(orig_geojson, turf_res.result)
+            if winding_err:
+                return EvalResult(
+                    verdict=Verdict.SUSPECTED_TURF_BUG,
+                    summary=f"cleanCoords silently reversed ring winding: {winding_err}",
+                    rationale="cleanCoords must preserve ring winding orientation.",
+                )
     elif isinstance(orig, (LineString, MultiLineString)):
         hd = float(orig.hausdorff_distance(cleaned))
-        span = max(float(orig.length), 1.0)
+        span = max(float(orig.length), _geometry_span(orig), 1e-15)
         len_diff = abs(float(orig.length) - float(cleaned.length))
-        if hd > 1e-8 * span or len_diff > 1e-8 * span:
+        tol = max(1e-9 * span, 1e-15)
+        if hd > tol or len_diff > tol:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=(
                     f"cleanCoords altered line geometry: hausdorff={hd:.3e}, "
-                    f"len_diff={len_diff:.3e}"
+                    f"len_diff={len_diff:.3e} (tol={tol:.3e})"
                 ),
                 turf_summary=unwrap_geometry(turf_res.result),
                 oracle_summary=unwrap_geometry(orig_geojson),
@@ -736,7 +795,9 @@ def _point_to_geodesic_segment_min_m(
     d = lo + GOLDEN_RATIO_INV * (hi - lo)
     fc = dist_at(c)
     fd = dist_at(d)
-    for _ in range(36):
+    for _ in range(72):
+        if hi - lo <= 1e-9:
+            break
         if fc < fd:
             hi = d
             d = c
@@ -865,7 +926,7 @@ def evaluate_point_to_line_distance(
     metrics["rel_err_sphere"] = rel_err_sphere
     metrics["rel_err_wgs84"] = rel_err_wgs84
 
-    if abs_err_sphere > 5.0 and rel_err_sphere > 1e-3:
+    if abs_err_sphere > max(1e-3, sphere_m * 1e-5):
         return EvalResult(
             verdict=Verdict.SUSPECTED_TURF_BUG,
             summary=(
@@ -925,7 +986,8 @@ def evaluate_point_to_polygon_distance(
     turf_m = units_to_meters(float(val), units)
     sphere_abs_m, wgs84_abs_m = _min_distance_sphere_and_wgs84_m(plon, plat, rings)
 
-    on_boundary = bool(poly.boundary.distance(pt) < 1e-12)
+    planar_boundary_dist = float(poly.boundary.distance(pt))
+    on_boundary = planar_boundary_dist == 0.0
     strictly_inside = bool(poly.contains(pt))
     expected_sign = 0 if on_boundary else (-1 if strictly_inside else 1)
 
@@ -935,7 +997,31 @@ def evaluate_point_to_polygon_distance(
         "expected_sign": expected_sign,
         "sphere_signed_m": expected_sign * sphere_abs_m,
         "wgs84_signed_m": expected_sign * wgs84_abs_m,
+        "planar_boundary_dist_deg": planar_boundary_dist,
     }
+
+    # Spherical geodesic edge vs planar lon/lat PIP model boundary:
+    # Only exempt when the geodesic edge genuinely bows away from the planar edge (> 1e-9 deg)
+    # and Turf actually returned a near-zero distance (<= 1e-3 m).
+    if (
+        method == "geodesic"
+        and sphere_abs_m < 1e-6
+        and not on_boundary
+        and planar_boundary_dist > 1e-9
+        and abs(turf_m) <= 1e-3
+    ):
+        return EvalResult(
+            verdict=Verdict.EXPECTED_MODEL_DIFF,
+            summary=(
+                f"Point lies on bowed spherical geodesic edge (sphere_dist={sphere_abs_m:.3e}m) "
+                f"while planar boundary dist={planar_boundary_dist:.3e}° (turf={turf_m:.3e}m)"
+            ),
+            metrics=metrics,
+            rationale=(
+                "Spherical great-circle polygon edges bow away from straight planar lon/lat segments; "
+                "sign from planar PIP disagrees with zero geodesic edge distance."
+            ),
+        )
 
     # Sign & boundary verification
     if expected_sign == 0:
@@ -986,7 +1072,7 @@ def evaluate_point_to_polygon_distance(
     rel_err_sphere = abs_err / max(sphere_abs_m, 1.0)
     rel_err_wgs84 = abs(abs(turf_m) - wgs84_abs_m) / max(wgs84_abs_m, 1.0)
 
-    if abs_err > 5.0 and rel_err_sphere > 1e-3:
+    if abs_err > max(1e-3, sphere_abs_m * 1e-5):
         return EvalResult(
             verdict=Verdict.SUSPECTED_TURF_BUG,
             summary=(

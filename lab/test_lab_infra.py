@@ -38,11 +38,14 @@ from oracles import (
     GEO_SPHERE,
     TURF_EARTH_RADIUS_M,
     Verdict,
+    _chamberlain_duquette_geom_area,
     _geodesic_geom_area,
     _geodesic_ring_area,
     evaluate_area,
+    evaluate_buffer,
     evaluate_destination,
     evaluate_distance,
+    evaluate_overlay,
     evaluate_pip,
     evaluate_simplify,
     has_non_finite,
@@ -52,8 +55,12 @@ from oracles_ext import (
     _reference_kinks,
     _rhumb_distance_m,
     evaluate_boolean_valid,
+    evaluate_clean_coords,
+    evaluate_kinks,
     evaluate_line_intersect,
     evaluate_point_to_line_distance,
+    evaluate_point_to_polygon_distance,
+    evaluate_unkink_polygon,
 )
 from shrinker import shrink_payload
 
@@ -346,3 +353,415 @@ def test_bridge_persistent_and_extended_ops() -> None:
         assert batch[0].ok and math.isnan(float(batch[0].result))
         assert batch[1].ok and batch[1].result is True
         assert batch[2].ok and len(batch[2].result["features"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Hardening regression tests (10 red-team + self-audit oracle guarantees)
+# ---------------------------------------------------------------------------
+
+
+def test_hardening_1_area_spherical_polar_antimeridian_and_3d() -> None:
+    # Polar-enclosing triangle must NOT be misclassified as INVALID_INPUT_DIFF
+    polar_tri = polygon_geom(
+        [[[0.0, -89.9], [120.0, -89.9], [-120.0, -89.9], [0.0, -89.9]]]
+    )
+    ev_polar_bug = evaluate_area({"geojson": feature(polar_tri)}, TurfResult(ok=True, result=0.0))
+    assert ev_polar_bug.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    polar_exact = _geodesic_geom_area(GEO_SPHERE, polar_tri)
+    ev_polar_ok = evaluate_area({"geojson": feature(polar_tri)}, TurfResult(ok=True, result=polar_exact))
+    assert ev_polar_ok.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF)
+
+    # Degenerate ring with ALL vertices collapsed at exact South Pole (-90.0) -> INVALID_INPUT_DIFF
+    pole_collapsed = polygon_geom(
+        [[[0.0, -90.0], [120.0, -90.0], [-120.0, -90.0], [0.0, -90.0]]]
+    )
+    ev_collapsed = evaluate_area({"geojson": feature(pole_collapsed)}, TurfResult(ok=True, result=0.0))
+    assert ev_collapsed.verdict == Verdict.INVALID_INPUT_DIFF
+
+    # Antimeridian holed polygon (valid on [0, 360) sphere) must catch inflated area, not INVALID_INPUT_DIFF
+    am_holed = polygon_geom(
+        [
+            [[176.0, -5.0], [-176.0, -5.0], [-176.0, 5.0], [176.0, 5.0], [176.0, -5.0]],
+            [[177.0, -3.0], [177.0, 3.0], [179.0, 3.0], [179.0, -3.0], [177.0, -3.0]],
+        ]
+    )
+    ev_am_bug = evaluate_area({"geojson": feature(am_holed)}, TurfResult(ok=True, result=9.9e13))
+    assert ev_am_bug.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # 3D coordinates [lon, lat, z] must not crash _geodesic_ring_area or evaluate_area
+    poly_3d = polygon_geom(
+        [
+            [
+                [0.0, 0.0, 100.0],
+                [1.0, 0.0, 120.0],
+                [1.0, 1.0, 140.0],
+                [0.0, 1.0, 110.0],
+                [0.0, 0.0, 100.0],
+            ]
+        ]
+    )
+    a3d = _geodesic_ring_area(GEO_SPHERE, poly_3d["coordinates"][0])
+    assert a3d > 1.2e10
+    ev_3d = evaluate_area({"geojson": feature(poly_3d)}, TurfResult(ok=True, result=a3d))
+    assert ev_3d.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF)
+
+
+def test_hardening_2_area_tight_tolerance_catches_dropped_hole() -> None:
+    poly_small_hole = polygon_geom(
+        [
+            [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+            [[4.5, 4.5], [4.5, 5.4], [5.4, 5.4], [5.4, 4.5], [4.5, 4.5]],
+        ]
+    )
+    outer_only = polygon_geom([poly_small_hole["coordinates"][0]])
+    outer_only_cd = _chamberlain_duquette_geom_area(outer_only)
+    # Dropping a 0.81% (~10,000 km^2) hole MUST be caught as SUSPECTED_TURF_BUG
+    ev_dropped = evaluate_area(
+        {"geojson": feature(poly_small_hole)},
+        TurfResult(ok=True, result=outer_only_cd),
+    )
+    assert ev_dropped.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Exact Chamberlain-Duquette area WITH hole subtracted must remain PASS / EXPECTED_MODEL_DIFF
+    exact_cd = _chamberlain_duquette_geom_area(poly_small_hole)
+    ev_exact_cd = evaluate_area(
+        {"geojson": feature(poly_small_hole)},
+        TurfResult(ok=True, result=exact_cd),
+    )
+    assert ev_exact_cd.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF)
+
+
+def test_hardening_3_tight_single_bound_distance_and_buffer_tolerances() -> None:
+    # pointToLineDistance(geodesic): 4.45m true distance returning 0.0m -> SUSPECTED_TURF_BUG
+    pt_4m = point_geom(10.0, 45.0 + 4e-5)
+    seg = linestring_geom([[9.999, 45.0], [10.001, 45.0]])
+    ev_pt2line_short = evaluate_point_to_line_distance(
+        {"point": pt_4m, "line": seg, "method": "geodesic", "units": "meters"},
+        TurfResult(ok=True, result=0.0),
+    )
+    assert ev_pt2line_short.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # pointToLineDistance(geodesic): ~1000km true distance off by 900m -> SUSPECTED_TURF_BUG
+    pt_1000km = point_geom(0.0, 9.0)
+    eq_seg = linestring_geom([[-5.0, 0.0], [5.0, 0.0]])
+    true_1000km_m = _point_to_geodesic_segment_min_m(GEO_SPHERE, 0.0, 9.0, -5.0, 0.0, 5.0, 0.0)
+    ev_pt2line_long = evaluate_point_to_line_distance(
+        {"point": pt_1000km, "line": eq_seg, "method": "geodesic", "units": "meters"},
+        TurfResult(ok=True, result=true_1000km_m + 900.0),
+    )
+    assert ev_pt2line_long.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # pointToPolygonDistance(geodesic): 4.45m outside returning 0.001m -> SUSPECTED_TURF_BUG
+    sq_45 = polygon_geom([[[9.999, 44.999], [10.001, 44.999], [10.001, 45.0], [9.999, 45.0], [9.999, 44.999]]])
+    ev_pt2poly_short = evaluate_point_to_polygon_distance(
+        {"point": pt_4m, "polygon": sq_45, "method": "geodesic", "units": "meters"},
+        TurfResult(ok=True, result=0.001),
+    )
+    assert ev_pt2poly_short.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # distance: 1mm pair returning 0.0m -> SUSPECTED_TURF_BUG
+    ev_dist_1mm = evaluate_distance(
+        {"from": point_geom(10.0, 45.0), "to": point_geom(10.0 + 1e-8, 45.0), "units": "meters"},
+        TurfResult(ok=True, result=0.0),
+    )
+    assert ev_dist_1mm.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # destination: 1mm move returning unchanged origin -> SUSPECTED_TURF_BUG
+    ev_dest_1mm = evaluate_destination(
+        {"origin": point_geom(10.0, 45.0), "distance": 0.001, "bearing": 90.0, "units": "meters"},
+        TurfResult(ok=True, result=feature(point_geom(10.0, 45.0))),
+    )
+    assert ev_dest_1mm.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # buffer: 1cm point buffer (area ~3.14e-4 m^2) returning None -> SUSPECTED_TURF_BUG
+    ev_buf_1cm = evaluate_buffer(
+        {"geom": point_geom(0.0, 0.0), "radius": 0.01, "units": "meters", "steps": 16},
+        TurfResult(ok=True, result=None),
+    )
+    assert ev_buf_1cm.verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_hardening_4_pt2poly_geodesic_edge_vs_planar_sign_model_diff() -> None:
+    # Wide E-W polygon: geodesic edge (-30, 45) -> (30, 45) bows north to ~49.035 deg at lon=0
+    wide_poly = polygon_geom(
+        [[[-30.0, 40.0], [30.0, 40.0], [30.0, 45.0], [-30.0, 45.0], [-30.0, 40.0]]]
+    )
+    inv_line = GEO_SPHERE.InverseLine(45.0, -30.0, 45.0, 30.0)
+    mid = inv_line.Position(inv_line.s13 / 2.0)
+    # Point lies exactly on geodesic edge (sphere_abs_m ~= 0), yet strictly outside planar box (lat > 45)
+    ev_geod_edge = evaluate_point_to_polygon_distance(
+        {
+            "point": point_geom(float(mid["lon2"]), float(mid["lat2"])),
+            "polygon": wide_poly,
+            "method": "geodesic",
+            "units": "meters",
+        },
+        TurfResult(ok=True, result=0.0),
+    )
+    assert ev_geod_edge.verdict == Verdict.EXPECTED_MODEL_DIFF
+
+    # Point 5e-13 deg outside boundary is NOT strictly on boundary -> returning 0.0m is wrong sign (BUG)
+    sq = polygon_geom([[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]])
+    ev_near_edge = evaluate_point_to_polygon_distance(
+        {"point": point_geom(0.5, 1.0 + 5e-13), "polygon": sq, "method": "geodesic", "units": "meters"},
+        TurfResult(ok=True, result=0.0),
+    )
+    assert ev_near_edge.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Blocker #1a: Point 5e-13 deg south of equator edge (geodesic == planar straight edge!) returning 0.0 -> BUG
+    ev_eq_near = evaluate_point_to_polygon_distance(
+        {"point": point_geom(0.5, -5e-13), "polygon": sq, "method": "geodesic", "units": "meters"},
+        TurfResult(ok=True, result=0.0),
+    )
+    assert ev_eq_near.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Blocker #1b: Point on bowed wide_poly edge where Turf returns absurd 999999m -> MUST be BUG (not MODEL_DIFF!)
+    ev_geod_absurd = evaluate_point_to_polygon_distance(
+        {
+            "point": point_geom(float(mid["lon2"]), float(mid["lat2"])),
+            "polygon": wide_poly,
+            "method": "geodesic",
+            "units": "meters",
+        },
+        TurfResult(ok=True, result=999999.0),
+    )
+    assert ev_geod_absurd.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Blocker #2: Off-grid t=0.3 point on long ~4,700km geodesic edge must converge < 1e-6m (72 iters)
+    p30 = inv_line.Position(inv_line.s13 * 0.3)
+    p30_lon, p30_lat = float(p30["lon2"]), float(p30["lat2"])
+    d_p30 = _point_to_geodesic_segment_min_m(GEO_SPHERE, p30_lon, p30_lat, -30.0, 45.0, 30.0, 45.0)
+    assert d_p30 < 1e-6, f"Golden-section residual too large at t=0.3: {d_p30}m"
+    # On equator (sphere == WGS84 geodesic), off-grid t=0.3 on 6,670km line returns PASS
+    eq_line = GEO_SPHERE.InverseLine(0.0, -30.0, 0.0, 30.0)
+    eq_p30 = eq_line.Position(eq_line.s13 * 0.3)
+    ev_p30_eq_line = evaluate_point_to_line_distance(
+        {
+            "point": point_geom(float(eq_p30["lon2"]), float(eq_p30["lat2"])),
+            "line": linestring_geom([[-30.0, 0.0], [30.0, 0.0]]),
+            "method": "geodesic",
+            "units": "meters",
+        },
+        TurfResult(ok=True, result=0.0),
+    )
+    assert ev_p30_eq_line.verdict == Verdict.PASS
+    # On 45N wide arc, p30 matches spherical geodesic (NOT BUG) and reports WGS84 ellipsoid model diff
+    ev_p30_midlat_line = evaluate_point_to_line_distance(
+        {
+            "point": point_geom(p30_lon, p30_lat),
+            "line": linestring_geom([[-30.0, 45.0], [30.0, 45.0]]),
+            "method": "geodesic",
+            "units": "meters",
+        },
+        TurfResult(ok=True, result=0.0),
+    )
+    assert ev_p30_midlat_line.verdict == Verdict.EXPECTED_MODEL_DIFF
+    assert ev_p30_midlat_line.metrics["sphere_m"] < 1e-6
+    ev_p30_poly = evaluate_point_to_polygon_distance(
+        {"point": point_geom(p30_lon, p30_lat), "polygon": wide_poly, "method": "geodesic", "units": "meters"},
+        TurfResult(ok=True, result=0.0),
+    )
+    assert ev_p30_poly.verdict == Verdict.EXPECTED_MODEL_DIFF
+
+
+def test_hardening_5_scale_aware_dedup_line_intersect_kinks_simplify_clean() -> None:
+    # lineIntersect: two distinct intersections 1e-7 deg apart on micro-scale geometry -> PASS (not dup!)
+    l1 = linestring_geom([[0.0, 0.0], [1e-7, 1e-7], [2e-7, 0.0]])
+    l2 = linestring_geom([[0.0, 5e-8], [2e-7, 5e-8]])
+    two_pts = feature_collection([feature(point_geom(5e-8, 5e-8)), feature(point_geom(1.5e-7, 5e-8))])
+    ev_micro = evaluate_line_intersect(
+        {"line1": l1, "line2": l2, "removeDuplicates": True},
+        TurfResult(ok=True, result=two_pts),
+    )
+    assert ev_micro.verdict == Verdict.PASS
+
+    # lineIntersect: 100-deg lines shifted by 1e-4 deg (~11m) -> SUSPECTED_TURF_BUG
+    big1 = linestring_geom([[0.0, 0.0], [100.0, 100.0]])
+    big2 = linestring_geom([[0.0, 100.0], [100.0, 0.0]])
+    shifted = feature_collection([feature(point_geom(50.0 + 1e-4, 50.0))])
+    ev_big_shift = evaluate_line_intersect(
+        {"line1": big1, "line2": big2, "removeDuplicates": True},
+        TurfResult(ok=True, result=shifted),
+    )
+    assert ev_big_shift.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # kinks: two distinct self-intersections 5e-8 deg apart on micro-scale ribbon
+    ribbon = linestring_geom(
+        [[0.0, 0.0], [5e-8, 1e-7], [1e-7, 0.0], [1e-7, 1e-7], [5e-8, 0.0], [0.0, 1e-7]]
+    )
+    ref_kinks, _ = _reference_kinks(ribbon)
+    assert len(ref_kinks) == 2
+    ev_kinks_micro = evaluate_kinks(
+        {"geom": feature(ribbon)},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(x, y)) for x, y in ref_kinks])),
+    )
+    assert ev_kinks_micro.verdict == Verdict.PASS
+
+    # simplify: tiny 1e-11 tol line oversimplified by 5e-10 -> SUSPECTED_TURF_BUG (not hidden by 1e-9 floor)
+    tiny_line = linestring_geom([[0.0, 0.0], [1e-10, 5e-10], [2e-10, 0.0]])
+    flat_line = linestring_geom([[0.0, 0.0], [2e-10, 0.0]])
+    ev_simp_tiny = evaluate_simplify(
+        {"geom": tiny_line, "tolerance": 1e-11, "highQuality": True},
+        TurfResult(ok=True, result=flat_line),
+    )
+    assert ev_simp_tiny.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # cleanCoords: tiny 1e-8 bent line collapsed to diagonal -> SUSPECTED_TURF_BUG (not hidden by span=1.0)
+    tiny_bent = linestring_geom([[0.0, 0.0], [1e-8, 0.0], [1e-8, 1e-8]])
+    tiny_diag = linestring_geom([[0.0, 0.0], [1e-8, 1e-8]])
+    ev_clean_tiny = evaluate_clean_coords(
+        {"geom": feature(tiny_bent)},
+        TurfResult(ok=True, result=feature(tiny_diag)),
+    )
+    assert ev_clean_tiny.verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_hardening_6_overlay_no_ref_area_bleed_and_checks_hole_count() -> None:
+    # Tiny valid intersection inside huge 100x100 square dropped to None -> SUSPECTED_TURF_BUG
+    big_sq = polygon_geom([[[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0], [0.0, 0.0]]])
+    tiny_sq = polygon_geom(
+        [[[50.0, 50.0], [50.00002, 50.0], [50.00002, 50.00002], [50.0, 50.00002], [50.0, 50.0]]]
+    )
+    ev_null = evaluate_overlay("intersect", {"geom1": big_sq, "geom2": tiny_sq}, TurfResult(ok=True, result=None))
+    assert ev_null.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Dropping a small (<1e-5 area ratio) hole -> SUSPECTED_TURF_BUG via interior ring count check
+    holed_tiny = polygon_geom(
+        [
+            [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+            [[4.0, 4.0], [4.0, 4.03], [4.03, 4.03], [4.03, 4.0], [4.0, 4.0]],
+        ]
+    )
+    solid_no_hole = polygon_geom([holed_tiny["coordinates"][0]])
+    ev_dropped_hole = evaluate_overlay(
+        "intersect",
+        {"geom1": holed_tiny, "geom2": holed_tiny},
+        TurfResult(ok=True, result=solid_no_hole),
+    )
+    assert ev_dropped_hole.verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_hardening_7_unkink_polygon_area_lower_bound() -> None:
+    bowtie = polygon_geom([[[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0], [0.0, 0.0]]])
+    sliver_fc = feature_collection(
+        [feature(polygon_geom([[[0.0, 0.0], [0.01, 0.0], [0.0, 0.01], [0.0, 0.0]]]))]
+    )
+    ev_sliver = evaluate_unkink_polygon({"geom": feature(bowtie)}, TurfResult(ok=True, result=sliver_fc))
+    assert ev_sliver.verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_hardening_8_winding_order_preservation_and_buffer_strictness() -> None:
+    ccw_outer = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]
+    cw_outer = list(reversed(ccw_outer))
+    cw_hole = [[3.0, 3.0], [3.0, 7.0], [7.0, 7.0], [7.0, 3.0], [3.0, 3.0]]
+    ccw_hole = list(reversed(cw_hole))
+
+    # cleanCoords flipping outer winding CCW -> CW MUST be caught
+    ev_clean_flip_outer = evaluate_clean_coords(
+        {"geom": feature(polygon_geom([ccw_outer]))},
+        TurfResult(ok=True, result=feature(polygon_geom([cw_outer]))),
+    )
+    assert ev_clean_flip_outer.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # cleanCoords flipping hole winding CW -> CCW MUST be caught
+    ev_clean_flip_hole = evaluate_clean_coords(
+        {"geom": feature(polygon_geom([ccw_outer, cw_hole]))},
+        TurfResult(ok=True, result=feature(polygon_geom([ccw_outer, ccw_hole]))),
+    )
+    assert ev_clean_flip_hole.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # simplify flipping outer winding CCW -> CW MUST be caught (both Polygon and FeatureCollection)
+    ev_simp_flip = evaluate_simplify(
+        {"geom": polygon_geom([ccw_outer]), "tolerance": 0.01, "highQuality": True},
+        TurfResult(ok=True, result=polygon_geom([cw_outer])),
+    )
+    assert ev_simp_flip.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    ev_simp_fc_flip = evaluate_simplify(
+        {
+            "geom": feature_collection([feature(polygon_geom([ccw_outer]))]),
+            "tolerance": 0.01,
+            "highQuality": True,
+        },
+        TurfResult(ok=True, result=feature_collection([feature(polygon_geom([cw_outer]))])),
+    )
+    assert ev_simp_fc_flip.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Note: evaluate_area on malformed empty-position ring must return INVALID_INPUT_DIFF without IndexError
+    malformed_ring = polygon_geom([[[], [1.0, 0.0], [1.0, 1.0], []]])
+    ev_malformed_area = evaluate_area(
+        {"geojson": feature(malformed_ring)},
+        TurfResult(ok=True, result=0.0),
+    )
+    assert ev_malformed_area.verdict == Verdict.INVALID_INPUT_DIFF
+
+    # buffer dropping a small (<1%) surviving hole MUST be caught via interior ring count
+    holed_buf = polygon_geom(
+        [
+            [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]],
+            [[0.9, 0.9], [0.9, 1.1], [1.1, 1.1], [1.1, 0.9], [0.9, 0.9]],
+        ]
+    )
+    # 1 km positive buffer around [0..2]^2 with 0.2 deg (~22km) hole -> hole (~20km wide) MUST survive!
+    # Supply a valid outer-only buffer without the hole (area diff ~0.8% < old 1% tol!)
+    solid_outer_only = polygon_geom(
+        [[[-0.009, -0.009], [2.009, -0.009], [2.009, 2.009], [-0.009, 2.009], [-0.009, -0.009]]]
+    )
+    ev_buf_no_hole = evaluate_buffer(
+        {"geom": holed_buf, "radius": 1.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=feature(solid_outer_only)),
+    )
+    assert ev_buf_no_hole.verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_hardening_9_shrinker_preserves_ring_winding() -> None:
+    from oracles import _signed_ring_area_2d
+
+    # Exact red-team counterexample: CCW concave quad (+5 signed area).
+    # Dropping [5, 2] yields [[0,0],[3,1],[10,0],[0,0]] which is OGC-valid yet CW (area < 0)!
+    concave_ccw = [[0.0, 0.0], [3.0, 1.0], [10.0, 0.0], [5.0, 2.0], [0.0, 0.0]]
+    assert _signed_ring_area_2d(concave_ccw) > 0.0
+
+    # Predicate forces shrinker to only succeed if [0,0], [3,1], [10,0] stay (testing drop of [5,2])
+    payload = {"geom": polygon_geom([concave_ccw])}
+    shrunk, _ = shrink_payload(
+        payload,
+        lambda p: all(pt in p["geom"]["coordinates"][0] for pt in ([0.0, 0.0], [3.0, 1.0], [10.0, 0.0])),
+        max_checks=50,
+    )
+    shrunk_ring = shrunk["geom"]["coordinates"][0]
+    assert _signed_ring_area_2d(shrunk_ring) > 0.0, (
+        f"shrink_payload flipped CCW ring to CW: {shrunk_ring}"
+    )
+
+    # Same guarantee for CW hole inside CCW outer ring when dropping the notch vertex [7, 4]
+    outer = [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0], [0.0, 0.0]]
+    cw_concave_hole = list(reversed([[2.0, 2.0], [5.0, 3.0], [12.0, 2.0], [7.0, 4.0], [2.0, 2.0]]))
+    assert _signed_ring_area_2d(cw_concave_hole) < 0.0
+    holed_payload = {"geom": polygon_geom([outer, cw_concave_hole])}
+    shrunk_holed, _ = shrink_payload(
+        holed_payload,
+        lambda p: (
+            len(p["geom"]["coordinates"]) == 2
+            and all(pt in p["geom"]["coordinates"][1] for pt in ([2.0, 2.0], [5.0, 3.0], [12.0, 2.0]))
+        ),
+        max_checks=60,
+    )
+    assert _signed_ring_area_2d(shrunk_holed["geom"]["coordinates"][0]) > 0.0
+    assert _signed_ring_area_2d(shrunk_holed["geom"]["coordinates"][1]) < 0.0
+
+
+def test_hardening_10_shrinker_preserves_feature_properties() -> None:
+    feat = feature(
+        polygon_geom([[[0.123456, 0.123456], [4.123456, 0.123456], [4.123456, 4.123456], [0.123456, 0.123456]]]),
+        properties={"weight": 0.123456789, "nested": {"alpha": 3.14159265}},
+    )
+    feat["bbox"] = [0.123456, 0.123456, 4.123456, 4.123456]
+    shrunk, _ = shrink_payload({"geom": feat}, lambda p: True, max_checks=40)
+    assert shrunk["geom"]["properties"]["weight"] == 0.123456789
+    assert shrunk["geom"]["properties"]["nested"]["alpha"] == 3.14159265
+    # Coordinates and bbox should still be cleanly rounded
+    coords = shrunk["geom"]["coordinates"] if "coordinates" in shrunk["geom"] else shrunk["geom"]["geometry"]["coordinates"]
+    assert coords[0][0][0] == 0.0
+    assert shrunk["geom"]["bbox"] == [0.0, 0.0, 4.0, 4.0]

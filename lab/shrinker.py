@@ -6,7 +6,7 @@ import copy
 from collections.abc import Callable
 from typing import Any
 
-from oracles import to_shapely
+from oracles import _signed_ring_area_2d, check_winding_preserved, to_shapely
 
 GeoJSONObj = dict[str, Any]
 Predicate = Callable[[dict[str, Any]], bool]
@@ -26,13 +26,28 @@ def _all_geoms_valid(payload: dict[str, Any], geom_keys: list[str]) -> bool:
     return all(_geom_is_valid_if_checked(payload[k]) for k in geom_keys if k in payload)
 
 
-def _round_coords(obj: Any, decimals: int) -> Any:
+def _round_numeric_seq(obj: Any, decimals: int) -> Any:
     if isinstance(obj, float):
         return round(obj, decimals)
     if isinstance(obj, list):
+        return [_round_numeric_seq(x, decimals) for x in obj]
+    return obj
+
+
+def _round_coords(obj: Any, decimals: int) -> Any:
+    """Round floats ONLY in GeoJSON coordinates and bbox fields, preserving Feature.properties verbatim."""
+    if isinstance(obj, list):
         return [_round_coords(x, decimals) for x in obj]
     if isinstance(obj, dict):
-        return {k: _round_coords(v, decimals) for k, v in obj.items()}
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in ("coordinates", "bbox"):
+                out[k] = _round_numeric_seq(v, decimals)
+            elif k in ("geometry", "features", "geometries"):
+                out[k] = _round_coords(v, decimals)
+            else:
+                out[k] = copy.deepcopy(v)
+        return out
     return obj
 
 
@@ -121,13 +136,18 @@ def _shrink_geometry_candidates(geom: GeoJSONObj) -> list[GeoJSONObj]:
                 c = copy.deepcopy(geom)
                 c["coordinates"] = copy.deepcopy(rings[:h_idx] + rings[h_idx + 1 :])
                 candidates.append(c)
-        # 2. Try dropping vertices from rings (keep >= 4 positions = triangle + close)
+        # 2. Try dropping vertices from rings (keep >= 4 positions and preserve ring winding!)
         for r_idx, ring in enumerate(rings):
             if len(ring) > 4:
+                orig_area = _signed_ring_area_2d(ring)
                 n_unique = len(ring) - 1
                 for v_idx in range(n_unique):
                     new_pts = [copy.deepcopy(ring[i]) for i in range(n_unique) if i != v_idx]
                     new_pts.append(copy.deepcopy(new_pts[0]))
+                    if abs(orig_area) > 1e-18:
+                        new_area = _signed_ring_area_2d(new_pts)
+                        if abs(new_area) <= 1e-18 or (orig_area > 0.0) != (new_area > 0.0):
+                            continue
                     c = copy.deepcopy(geom)
                     c["coordinates"][r_idx] = new_pts
                     candidates.append(c)
@@ -232,6 +252,8 @@ def shrink_payload(
         if rounded == best:
             break
         if require_valid and not _all_geoms_valid(rounded, geom_keys):
+            continue
+        if any(check_winding_preserved(best[k], rounded[k]) is not None for k in geom_keys):
             continue
         checks += 1
         if still_fails(rounded):
