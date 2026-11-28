@@ -1508,7 +1508,7 @@ def _geodesic_polygon_area(geod: Geodesic, rings: list[list[list[float]]]) -> fl
         non_polar_holes = [h for h in holes if not _ring_is_polar_enclosing(h)]
         if len(polar_holes) == 1:
             outer_north, outer_net, area0 = _geodesic_ring_north_info(geod, outer)
-            hole_north, hole_net, _ = _geodesic_ring_north_info(geod, polar_holes[0])
+            hole_north, _, _ = _geodesic_ring_north_info(geod, polar_holes[0])
             half = 0.5 * area0
             outer_is_north = outer_north <= half
             hole_is_north = hole_north <= half
@@ -1521,7 +1521,7 @@ def _geodesic_polygon_area(geod: Geodesic, rings: list[list[list[float]]]) -> fl
                     (outer_is_north and outer_net < 0.0)
                     or ((not outer_is_north) and outer_net > 0.0)
                 )
-                if outer_encloses_complement and outer_net * hole_net < 0.0 and hole_cap > outer_cap:
+                if outer_encloses_complement and hole_cap > outer_cap:
                     base = hole_cap - outer_cap
                 else:
                     base = outer_cap - hole_cap
@@ -1545,20 +1545,41 @@ def _geodesic_geom_area(geod: Geodesic, geom: dict[str, Any]) -> float:
 
 
 def _wrap_dlon_deg(lon1: float, lon2: float) -> float:
-    """Shortest signed longitude delta in (-180, 180]."""
+    """Shortest signed longitude delta in [-180, 180], preserving +-180 edge signs."""
     d = lon2 - lon1
-    while d > 180.0:
-        d -= 360.0
-    while d <= -180.0:
-        d += 360.0
-    return d
+    if -180.0 <= d <= 180.0:
+        return d
+    if 180.0 < d <= 540.0:
+        return d - 360.0
+    if -540.0 <= d < -180.0:
+        return d + 360.0
+    if not math.isfinite(d):
+        return d
+    wrapped = ((d + 180.0) % 360.0) - 180.0
+    return 180.0 if wrapped == -180.0 and d > 0.0 else wrapped
 
 
 def _ring_is_polar_enclosing(ring: list[list[float]]) -> bool:
-    """True if a closed ring wraps +-360 deg around a geographic pole."""
+    """True if a geographic ring (|lon| <= 360, |lat| <= 90) wraps +-360 deg around a pole."""
     if len(ring) < 4:
         return False
-    net = sum(_wrap_dlon_deg(float(ring[i][0]), float(ring[i + 1][0])) for i in range(len(ring) - 1))
+    is_closed = (
+        len(ring[0]) >= 2
+        and len(ring[-1]) >= 2
+        and ring[0][0] == ring[-1][0]
+        and ring[0][1] == ring[-1][1]
+    )
+    pts = ring[:-1] if is_closed else ring
+    m = len(pts)
+    if m < 3:
+        return False
+    for p in pts:
+        if len(p) < 2:
+            return False
+        lon, lat = float(p[0]), float(p[1])
+        if not (math.isfinite(lon) and math.isfinite(lat)) or abs(lon) > 360.0 or abs(lat) > 90.0:
+            return False
+    net = sum(_wrap_dlon_deg(float(pts[i][0]), float(pts[(i + 1) % m][0])) for i in range(m))
     return abs(abs(net) - 360.0) <= 1.0
 
 

@@ -995,3 +995,76 @@ def test_geodesic_area_cross_equator_zonal_bands() -> None:
     assert cd_unclosed_am_4 == cd_closed_am_4
     assert abs(cd_unclosed_am_4 - cd_shifted_am_4) / cd_shifted_am_4 < 1e-12
     assert abs(cd_unclosed_am_4_closing - cd_shifted_am_4) / cd_shifted_am_4 < 1e-12
+
+
+def test_area_unwrapped_polar_rings_and_same_winding_complement_bands() -> None:
+    """Unwrapped [0..360] polar rings & same-winding complement zonal bands."""
+    from oracles import _ring_is_polar_enclosing
+
+    unwrap_30n = [[0.0, 30.0], [120.0, 30.0], [240.0, 30.0], [360.0, 30.0], [0.0, 30.0]]
+    unwrap_30n_cw = list(reversed(unwrap_30n))
+    unwrap_neg_30n_cw = [[0.0, 30.0], [-120.0, 30.0], [-240.0, 30.0], [-360.0, 30.0], [0.0, 30.0]]
+    unwrap_m30s = [[0.0, -30.0], [120.0, -30.0], [240.0, -30.0], [360.0, -30.0], [0.0, -30.0]]
+    wrap_m30s_cw = [[0.0, -30.0], [-120.0, -30.0], [120.0, -30.0], [0.0, -30.0]]
+    wrap_60n_cw = [[0.0, 60.0], [-120.0, 60.0], [120.0, 60.0], [0.0, 60.0]]
+    wrap_60n_ccw = list(reversed(wrap_60n_cw))
+    wrap_30n_ccw = [[0.0, 30.0], [120.0, 30.0], [-120.0, 30.0], [0.0, 30.0]]
+    wrap_30n_cw = list(reversed(wrap_30n_ccw))
+    unwrap_60n_cw = [[360.0, 60.0], [240.0, 60.0], [120.0, 60.0], [0.0, 60.0], [360.0, 60.0]]
+    half_hemi_rect = [[0.0, 0.0], [180.0, 0.0], [180.0, 10.0], [0.0, 10.0], [0.0, 0.0]]
+
+    # 1. _ring_is_polar_enclosing recognizes unwrapped polar rings & rejects non-polar +-180 rect
+    assert _ring_is_polar_enclosing(unwrap_30n)
+    assert _ring_is_polar_enclosing(unwrap_30n_cw)
+    assert _ring_is_polar_enclosing(unwrap_neg_30n_cw)
+    assert _ring_is_polar_enclosing(unwrap_60n_cw)
+    assert not _ring_is_polar_enclosing(half_hemi_rect)
+
+    # 2. Unwrapped 30N + -30S cross-equator band (~347.64e12 m^2)
+    expected_30n_30s = 347638756128004.56
+    for label, poly in [
+        ("unwrap30N+wrapM30S", {"type": "Polygon", "coordinates": [unwrap_30n, wrap_m30s_cw]}),
+        ("unwrap30N+unwrapM30S", {"type": "Polygon", "coordinates": [unwrap_30n, unwrap_m30s]}),
+    ]:
+        got = _geodesic_geom_area(GEO_SPHERE, poly)
+        assert abs(got - expected_30n_30s) / expected_30n_30s < 1e-9, f"{label}: got {got}"
+        ok, reason = _validate_area_input(poly, 360.0)
+        assert ok, f"{label} falsely rejected: {reason}"
+        ev_bug = evaluate_area({"geojson": poly}, TurfResult(ok=True, result=0.0))
+        assert ev_bug.verdict == Verdict.SUSPECTED_TURF_BUG
+        ev_ok = evaluate_area({"geojson": poly}, TurfResult(ok=True, result=got))
+        assert ev_ok.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF)
+
+    # 3. Same-winding & unwrapped northern/southern complement zonal bands (~65.53e12, 2.89e12, 151.18e12)
+    expected_30n_60n = 65528749560031.44
+    expected_p80_p85 = 2889739610473.1875
+    expected_m50_m10 = 151176196627964.75
+    for label, poly, expected in [
+        ("wrap [60N CW, 30N CCW]", {"type": "Polygon", "coordinates": [wrap_60n_cw, wrap_30n_ccw]}, expected_30n_60n),
+        ("wrap same-winding [60N CW, 30N CW]", {"type": "Polygon", "coordinates": [wrap_60n_cw, wrap_30n_cw]}, expected_30n_60n),
+        ("unwrap [60N CW, 30N CCW]", {"type": "Polygon", "coordinates": [unwrap_60n_cw, unwrap_30n]}, expected_30n_60n),
+        ("unwrap same-winding [60N CW, 30N CW]", {"type": "Polygon", "coordinates": [unwrap_60n_cw, unwrap_30n_cw]}, expected_30n_60n),
+        ("36pt same-winding [85N CW, 80N CW]", {"type": "Polygon", "coordinates": [_make_lat_ring_36(85.0, True), _make_lat_ring_36(80.0, True)]}, expected_p80_p85),
+        ("36pt same-winding [-50S CCW, -10S CCW]", {"type": "Polygon", "coordinates": [_make_lat_ring_36(-50.0, False), _make_lat_ring_36(-10.0, False)]}, expected_m50_m10),
+    ]:
+        got = _geodesic_geom_area(GEO_SPHERE, poly)
+        assert abs(got - expected) / expected < 1e-9, f"{label}: got {got} vs {expected}"
+        ok, reason = _validate_area_input(poly, 360.0)
+        assert ok, f"{label} falsely rejected: {reason}"
+        ev_bug = evaluate_area({"geojson": poly}, TurfResult(ok=True, result=0.0))
+        assert ev_bug.verdict == Verdict.SUSPECTED_TURF_BUG, f"{label}: 0.0 should be BUG, got {ev_bug.verdict}"
+        ev_ok = evaluate_area({"geojson": poly}, TurfResult(ok=True, result=got))
+        assert ev_ok.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF)
+
+    # 4. Same-hemisphere oversized polar holes remain < -1e6 and INVALID_INPUT_DIFF
+    for label, poly in [
+        ("[+60N CCW, +30N CW]", {"type": "Polygon", "coordinates": [wrap_60n_ccw, wrap_30n_cw]}),
+        ("[+60N CCW, +30N CCW]", {"type": "Polygon", "coordinates": [wrap_60n_ccw, wrap_30n_ccw]}),
+        ("[+85N CCW, +80N CW]", {"type": "Polygon", "coordinates": [_make_lat_ring_36(85.0, False), _make_lat_ring_36(80.0, True)]}),
+        ("[-85S CW, -80S CCW]", {"type": "Polygon", "coordinates": [_make_lat_ring_36(-85.0, True), _make_lat_ring_36(-80.0, False)]}),
+        ("[-50S CW, -10S CCW]", {"type": "Polygon", "coordinates": [_make_lat_ring_36(-50.0, True), _make_lat_ring_36(-10.0, False)]}),
+    ]:
+        assert _geodesic_geom_area(GEO_SPHERE, poly) < -1e6, f"{label} should be negative"
+        assert not _validate_area_input(poly, 350.0)[0], f"{label} should fail validation"
+        ev_inv = evaluate_area({"geojson": poly}, TurfResult(ok=True, result=0.0))
+        assert ev_inv.verdict == Verdict.INVALID_INPUT_DIFF, f"{label}: expected INVALID_INPUT_DIFF, got {ev_inv.verdict}"

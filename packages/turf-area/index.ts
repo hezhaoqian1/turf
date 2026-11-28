@@ -136,15 +136,9 @@ function analyzeRing(coords: Position[]): RingMeta {
     }
 
     const rawDelta = nextLon - currLon;
-    let delta = rawDelta;
-    if (Math.abs(currLon) <= 180 && Math.abs(nextLon) <= 180) {
-      if (rawDelta > 180) {
-        hasAntimeridianJump = true;
-        delta = rawDelta - 360;
-      } else if (rawDelta < -180) {
-        hasAntimeridianJump = true;
-        delta = rawDelta + 360;
-      }
+    const delta = wrapLonDeltaDeg(rawDelta);
+    if (delta !== rawDelta) {
+      hasAntimeridianJump = true;
     }
     netWrappedLon += delta;
     if (i + 1 < n) {
@@ -154,10 +148,12 @@ function analyzeRing(coords: Position[]): RingMeta {
     }
   }
 
-  const isPolar = allInGeoRange && Math.abs(netWrappedLon) > 180;
+  const isPolar = allGeo360 && Math.abs(netWrappedLon) > 180;
   const crossesAntimeridian =
     allGeo360 &&
-    ((minLon < 180 && maxLon > 180) || (minLon < -180 && maxLon > -180));
+    ((minLon < 180 && maxLon > 180) ||
+      (minLon < -180 && maxLon > -180) ||
+      (!allInGeoRange && hasAntimeridianJump));
 
   return {
     coords,
@@ -232,11 +228,7 @@ function polygonArea(coords: Position[][]): number {
         const outerEnclosesComplement =
           (outerCap.isNorth && outerCap.netWrappedLon < 0) ||
           (!outerCap.isNorth && outerCap.netWrappedLon > 0);
-        if (
-          outerEnclosesComplement &&
-          outerCap.netWrappedLon * holeCap.netWrappedLon < 0 &&
-          holeCap.cap > outerCap.cap
-        ) {
+        if (outerEnclosesComplement && holeCap.cap > outerCap.cap) {
           bandSolid = holeCap.cap - outerCap.cap;
         } else {
           bandSolid = outerCap.cap - holeCap.cap;
@@ -273,6 +265,24 @@ const TWO_PI = 2 * Math.PI;
 const FOUR_PI = 4 * Math.PI;
 const SPHERE_RADIUS_SQ = earthRadius * earthRadius;
 
+// Shortest signed longitude delta in [-180, 180], preserving +-180 edge signs.
+function wrapLonDeltaDeg(rawDelta: number): number {
+  if (rawDelta >= -180 && rawDelta <= 180) {
+    return rawDelta;
+  }
+  if (rawDelta > 180 && rawDelta <= 540) {
+    return rawDelta - 360;
+  }
+  if (rawDelta < -180 && rawDelta >= -540) {
+    return rawDelta + 360;
+  }
+  if (!Number.isFinite(rawDelta)) {
+    return rawDelta;
+  }
+  const wrapped = ((((rawDelta + 180) % 360) + 360) % 360) - 180;
+  return wrapped === -180 && rawDelta > 0 ? 180 : wrapped;
+}
+
 function ringFlip(coords: Position[], n: number): 1 | -1 {
   let latSum = 0;
   for (let i = 0; i < n; i++) {
@@ -288,12 +298,7 @@ function erikssonTotal(coords: Position[], n: number, flip: 1 | -1): number {
   for (let i = 0; i < n; i++) {
     const p1 = coords[i];
     const p2 = coords[i + 1 === n ? 0 : i + 1];
-    let dLonDeg = p2[0] - p1[0];
-    if (dLonDeg > 180) {
-      dLonDeg -= 360;
-    } else if (dLonDeg < -180) {
-      dLonDeg += 360;
-    }
+    const dLonDeg = wrapLonDeltaDeg(p2[0] - p1[0]);
     const dLon = dLonDeg * PI_OVER_180;
     const halfColat1 = ((90 - flip * p1[1]) * PI_OVER_180) / 2;
     const halfColat2 = ((90 - flip * p2[1]) * PI_OVER_180) / 2;

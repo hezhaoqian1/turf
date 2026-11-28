@@ -643,3 +643,388 @@ test("turf-area -- cross-equator zonal bands, south micro polar cap, and exact a
 
   t.end();
 });
+
+test("turf-area -- unwrapped polar rings and same-winding complement zonal bands", (t) => {
+  const makeLatRing = (lat: number, reverse = false): [number, number][] => {
+    const ring: [number, number][] = [];
+    for (let k = 0; k < 36; k++) {
+      ring.push([-180 + (360 * k) / 36, lat]);
+    }
+    ring.push([-180, lat]);
+    if (reverse) {
+      ring.reverse();
+    }
+    return ring;
+  };
+
+  // Exact GeographicLib Geodesic(earthRadius=6371008.8, f=0) areas for 3-vertex polar rings:
+  // 30N cap = 81,213,562,422,433.62 m^2; 60N cap = 15,684,812,862,402.188 m^2;
+  // Total sphere = 510,065,880,972,871.8 m^2.
+  const expectedBand30N30S = 347638756128004.6;
+  const expectedBand30N60N = 65528749560031.44;
+  const expectedCap30N = 81213562422433.625;
+
+  const unwrap30N: [number, number][] = [
+    [0, 30],
+    [120, 30],
+    [240, 30],
+    [360, 30],
+    [0, 30],
+  ];
+  const unwrap30NCw: [number, number][] = [...unwrap30N].reverse();
+  const unwrapNeg30NCw: [number, number][] = [
+    [0, 30],
+    [-120, 30],
+    [-240, 30],
+    [-360, 30],
+    [0, 30],
+  ];
+  const unwrapM30S: [number, number][] = [
+    [0, -30],
+    [120, -30],
+    [240, -30],
+    [360, -30],
+    [0, -30],
+  ];
+  const wrapM30SCw: [number, number][] = [
+    [0, -30],
+    [-120, -30],
+    [120, -30],
+    [0, -30],
+  ];
+  const wrap30NCcw: [number, number][] = [
+    [0, 30],
+    [120, 30],
+    [-120, 30],
+    [0, 30],
+  ];
+  const wrap30NCw: [number, number][] = [...wrap30NCcw].reverse();
+  const wrap60NCw: [number, number][] = [
+    [0, 60],
+    [-120, 60],
+    [120, 60],
+    [0, 60],
+  ];
+  const wrap60NCcw: [number, number][] = [...wrap60NCw].reverse();
+  const unwrap60NCw: [number, number][] = [
+    [360, 60],
+    [240, 60],
+    [120, 60],
+    [0, 60],
+    [360, 60],
+  ];
+
+  // 1. Unwrapped polar ring [0,30]..[360,30] paired with -30S hole (wrapped & unwrapped)
+  const areaUnwrapCrossWrapHole = area(polygon([unwrap30N, wrapM30SCw]));
+  const areaUnwrapCrossUnwrapHole = area(polygon([unwrap30N, unwrapM30S]));
+  t.true(
+    Math.abs(areaUnwrapCrossWrapHole - expectedBand30N30S) /
+      expectedBand30N30S <
+      1e-9,
+    `unwrapped 30N + wrapped -30S band matches sphere within 1e-9 (got ${areaUnwrapCrossWrapHole})`
+  );
+  t.true(
+    Math.abs(areaUnwrapCrossUnwrapHole - expectedBand30N30S) /
+      expectedBand30N30S <
+      1e-9,
+    `unwrapped 30N + unwrapped -30S band matches sphere within 1e-9 (got ${areaUnwrapCrossUnwrapHole})`
+  );
+
+  // 2. Negative unwrapped polar ring [0,30]..[-360,30] (+360 wrap in analyzeRing & erikssonTotal)
+  const areaNegUnwrap = area(polygon([unwrapNeg30NCw]));
+  const areaWrap30N = area(polygon([wrap30NCcw]));
+  t.true(
+    Math.abs(areaNegUnwrap - expectedCap30N) / expectedCap30N < 1e-9 &&
+      Math.abs(areaNegUnwrap - areaWrap30N) / areaWrap30N < 1e-12,
+    `negative unwrapped 30N cap matches wrapped 30N cap (${areaNegUnwrap} vs ${areaWrap30N})`
+  );
+
+  // 3. Unwrapped & wrapped complement northern band: 60N CW + 30N CCW and same-winding 60N CW + 30N CW
+  const area60Cw30CcwWrap = area(polygon([wrap60NCw, wrap30NCcw]));
+  const area60Cw30CwWrap = area(polygon([wrap60NCw, wrap30NCw]));
+  const area60Cw30CcwUnwrap = area(polygon([unwrap60NCw, unwrap30N]));
+  const area60Cw30CwUnwrap = area(polygon([unwrap60NCw, unwrap30NCw]));
+  const area60Cw30NegCwUnwrap = area(polygon([unwrap60NCw, unwrapNeg30NCw]));
+  for (const [label, got] of [
+    ["wrapped [60N CW, 30N CCW]", area60Cw30CcwWrap],
+    ["wrapped same-winding [60N CW, 30N CW]", area60Cw30CwWrap],
+    ["unwrapped [60N CW, 30N CCW]", area60Cw30CcwUnwrap],
+    ["unwrapped same-winding [60N CW, 30N CW]", area60Cw30CwUnwrap],
+    [
+      "unwrapped neg same-winding [60N CW, -360..0 30N CW]",
+      area60Cw30NegCwUnwrap,
+    ],
+  ] as const) {
+    t.true(
+      Math.abs(got - expectedBand30N60N) / expectedBand30N60N < 1e-9,
+      `${label} matches Geodesic sphere within 1e-9 (got ${got}, expected ${expectedBand30N60N})`
+    );
+  }
+  t.true(
+    Math.abs(area60Cw30CwWrap - area60Cw30CcwWrap) / expectedBand30N60N < 1e-12,
+    `same-winding [60N CW, 30N CW] matches opposite-winding [60N CW, 30N CCW] within 1e-12`
+  );
+
+  // 4. Same-winding 36-vertex northern & southern complement zonal bands
+  const expectedBandP80P85 = 2889739610473.1875;
+  const expectedBandM50M10 = 151176196627964.75;
+  const areaNorthSameCw = area(
+    polygon([makeLatRing(85, true), makeLatRing(80, true)])
+  );
+  const areaSouthSameCcw = area(
+    polygon([makeLatRing(-50, false), makeLatRing(-10, false)])
+  );
+  t.true(
+    Math.abs(areaNorthSameCw - expectedBandP80P85) / expectedBandP80P85 < 1e-9,
+    `same-winding 36-pt northern complement [85N CW, 80N CW] matches sphere within 1e-9 (got ${areaNorthSameCw})`
+  );
+  t.true(
+    Math.abs(areaSouthSameCcw - expectedBandM50M10) / expectedBandM50M10 < 1e-9,
+    `same-winding 36-pt southern complement [-50S CCW, -10S CCW] matches sphere within 1e-9 (got ${areaSouthSameCcw})`
+  );
+
+  // 5. Same-hemisphere oversized polar holes MUST still return 0 (never complement!)
+  const oversizedCases: Array<
+    [string, [number, number][], [number, number][]]
+  > = [
+    ["[+85N CCW, +80N CW]", makeLatRing(85, false), makeLatRing(80, true)],
+    ["[+85N CCW, +80N CCW]", makeLatRing(85, false), makeLatRing(80, false)],
+    ["[+60N CCW, +30N CW]", wrap60NCcw, wrap30NCw],
+    ["[+60N CCW, +30N CCW]", wrap60NCcw, wrap30NCcw],
+    ["[-85S CW, -80S CCW]", makeLatRing(-85, true), makeLatRing(-80, false)],
+    ["[-85S CW, -80S CW]", makeLatRing(-85, true), makeLatRing(-80, true)],
+    ["[-50S CW, -10S CCW]", makeLatRing(-50, true), makeLatRing(-10, false)],
+    ["[-50S CW, -10S CW]", makeLatRing(-50, true), makeLatRing(-10, true)],
+  ];
+  for (const [label, outerRing, holeRing] of oversizedCases) {
+    t.equal(
+      area(polygon([outerRing, holeRing])),
+      0,
+      `oversized same-hemisphere polar hole ${label} returns 0`
+    );
+  }
+
+  // 6. Half-hemisphere non-polar rectangle [0..180, 0..10] must NOT be misclassified as polar
+  const halfHemiRect = polygon([
+    [
+      [0, 0],
+      [180, 0],
+      [180, 10],
+      [0, 10],
+      [0, 0],
+    ],
+  ]);
+  const expectedHalfHemi =
+    Math.PI * earthRadius * earthRadius * Math.sin((10 * Math.PI) / 180);
+  const gotHalfHemi = area(halfHemiRect);
+  t.true(
+    Math.abs(gotHalfHemi - expectedHalfHemi) / expectedHalfHemi < 1e-6,
+    `half-hemisphere [0..180, 0..10] rect is not misclassified as polar (got ${gotHalfHemi}, expected ${expectedHalfHemi})`
+  );
+
+  // 7. Non-polar [0,360] / [-360,0] / mixed-alias polygons with |rawDelta| > 180
+  // Exact GeographicLib Geodesic(earthRadius=6371008.8, f=0) areas and [-180,180] equivalents
+  const aliasCases: Array<{
+    name: string;
+    poly: Feature<Polygon>;
+    equivPoly: Feature<Polygon>;
+    expectedSphere: number;
+    equivTol: number;
+  }> = [
+    {
+      name: "pmBox",
+      poly: polygon([
+        [
+          [359, 0],
+          [1, 0],
+          [1, 1],
+          [359, 1],
+          [359, 0],
+        ],
+      ]),
+      equivPoly: polygon([
+        [
+          [-1, 0],
+          [1, 0],
+          [1, 1],
+          [-1, 1],
+          [-1, 0],
+        ],
+      ]),
+      expectedSphere: 24729946633.95555,
+      equivTol: 2e-4,
+    },
+    {
+      name: "polyD",
+      poly: polygon([
+        [
+          [10, 0],
+          [350, 0],
+          [350, 10],
+          [10, 10],
+          [10, 0],
+        ],
+      ]),
+      equivPoly: polygon([
+        [
+          [10, 0],
+          [-10, 0],
+          [-10, 10],
+          [10, 10],
+          [10, 0],
+        ],
+      ]),
+      expectedSphere: 2484847512744.7085,
+      equivTol: 1e-2,
+    },
+    {
+      name: "negPmBox",
+      poly: polygon([
+        [
+          [-359, 0],
+          [-1, 0],
+          [-1, 1],
+          [-359, 1],
+          [-359, 0],
+        ],
+      ]),
+      equivPoly: polygon([
+        [
+          [1, 0],
+          [-1, 0],
+          [-1, 1],
+          [1, 1],
+          [1, 0],
+        ],
+      ]),
+      expectedSphere: 24729946633.95555,
+      equivTol: 2e-4,
+    },
+    {
+      name: "mixedAlias",
+      poly: polygon([
+        [
+          [185, 0],
+          [-174, 0],
+          [-174, 1],
+          [185, 1],
+          [185, 0],
+        ],
+      ]),
+      equivPoly: polygon([
+        [
+          [-175, 0],
+          [-174, 0],
+          [-174, 1],
+          [-175, 1],
+          [-175, 0],
+        ],
+      ]),
+      expectedSphere: 12364031909.465616,
+      equivTol: 2e-4,
+    },
+    {
+      name: "holedPmBox",
+      poly: polygon([
+        [
+          [-5, -5],
+          [5, -5],
+          [5, 5],
+          [-5, 5],
+          [-5, -5],
+        ],
+        [
+          [359, 0],
+          [1, 0],
+          [1, 1],
+          [359, 1],
+          [359, 0],
+        ],
+      ]),
+      equivPoly: polygon([
+        [
+          [-5, -5],
+          [5, -5],
+          [5, 5],
+          [-5, 5],
+          [-5, -5],
+        ],
+        [
+          [-1, 0],
+          [1, 0],
+          [1, 1],
+          [-1, 1],
+          [-1, 0],
+        ],
+      ]),
+      expectedSphere: 1213256172111.0908,
+      equivTol: 5e-3,
+    },
+    {
+      name: "wide250",
+      poly: polygon([
+        [
+          [0, 0],
+          [250, 0],
+          [250, 10],
+          [0, 10],
+          [0, 0],
+        ],
+      ]),
+      equivPoly: polygon([
+        [
+          [125, 0],
+          [-125, 0],
+          [-125, 10],
+          [125, 10],
+          [125, 0],
+        ],
+      ]),
+      expectedSphere: 19734007143030.535,
+      equivTol: 1e-12,
+    },
+    {
+      name: "rawDelta718",
+      poly: polygon([
+        [
+          [-359, 0],
+          [359, 0],
+          [359, 1],
+          [-359, 1],
+          [-359, 0],
+        ],
+      ]),
+      equivPoly: polygon([
+        [
+          [1, 0],
+          [-1, 0],
+          [-1, 1],
+          [1, 1],
+          [1, 0],
+        ],
+      ]),
+      expectedSphere: 24729946633.95555,
+      equivTol: 2e-4,
+    },
+  ];
+  for (const {
+    name,
+    poly,
+    equivPoly,
+    expectedSphere,
+    equivTol,
+  } of aliasCases) {
+    const got = area(poly);
+    const equiv = area(equivPoly);
+    t.true(
+      Math.abs(got - expectedSphere) / expectedSphere < 1e-9,
+      `${name} matches GeographicLib sphere within 1e-9 (got ${got}, expected ${expectedSphere})`
+    );
+    t.true(
+      Math.abs(got - equiv) / equiv < equivTol,
+      `${name} matches [-180,180] equivalent within ${equivTol} (got ${got}, equiv ${equiv})`
+    );
+  }
+
+  t.end();
+});
