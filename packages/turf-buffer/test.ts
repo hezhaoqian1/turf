@@ -192,3 +192,566 @@ function colorize(feature, color) {
   }
   return feature;
 }
+
+test("turf-buffer -- entry validation for null, empty, and non-finite params", (t) => {
+  const pt = point([0, 0]);
+  const expectedPtBuffer = buffer(pt, 10);
+  t.assert(expectedPtBuffer, "baseline point buffer succeeds");
+  const validPoly = polygon([
+    [
+      [0, 0],
+      [1, 0],
+      [1, 1],
+      [0, 1],
+      [0, 0],
+    ],
+  ]);
+
+  // 1. Feature(null), null collection members, and empty geometries return cleanly
+  const nullFeat: GeoJSON.Feature<null> = {
+    type: "Feature",
+    properties: {},
+    geometry: null,
+  };
+  t.equal(
+    buffer(nullFeat as unknown as GeoJSON.Feature, 10),
+    undefined,
+    "Feature(null) returns undefined without crashing"
+  );
+
+  const fcWithNull = featureCollection([
+    nullFeat as unknown as GeoJSON.Feature,
+    pt,
+  ]);
+  const bufferedFc = buffer(fcWithNull, 10);
+  t.equal(
+    bufferedFc?.features.length,
+    1,
+    "FeatureCollection containing Feature(null) buffers valid sibling cleanly"
+  );
+  t.deepEqual(
+    bufferedFc?.features[0],
+    expectedPtBuffer,
+    "FeatureCollection containing Feature(null) preserves valid sibling output"
+  );
+
+  const fcWithNullMember = featureCollection([
+    null as unknown as GeoJSON.Feature,
+    pt,
+  ]);
+  const bufferedFcNullMember = buffer(fcWithNullMember, 10);
+  t.equal(
+    bufferedFcNullMember?.features.length,
+    1,
+    "FeatureCollection containing null feature skips null member"
+  );
+  t.deepEqual(
+    bufferedFcNullMember?.features[0],
+    expectedPtBuffer,
+    "FeatureCollection containing null feature preserves valid sibling output"
+  );
+
+  t.deepEqual(
+    buffer(featureCollection([nullFeat as unknown as GeoJSON.Feature]), 10),
+    featureCollection([]),
+    "FeatureCollection of only Feature(null) returns empty FeatureCollection"
+  );
+
+  const gcWithNull = geometryCollection([
+    null as unknown as GeoJSON.Geometry,
+    pt.geometry,
+  ]);
+  const bufferedGc = buffer(gcWithNull, 10);
+  t.equal(
+    bufferedGc?.features.length,
+    1,
+    "GeometryCollection containing null geometry buffers valid sibling cleanly"
+  );
+  t.deepEqual(
+    bufferedGc?.features[0],
+    expectedPtBuffer,
+    "GeometryCollection containing null geometry preserves valid sibling output"
+  );
+  t.deepEqual(
+    buffer(geometryCollection([null as unknown as GeoJSON.Geometry]), 10),
+    featureCollection([]),
+    "GeometryCollection of only null returns empty FeatureCollection"
+  );
+  t.deepEqual(
+    buffer(geometryCollection([]), 10),
+    featureCollection([]),
+    "empty GeometryCollection returns empty FeatureCollection"
+  );
+
+  const bareGcWithNull: GeoJSON.GeometryCollection = {
+    type: "GeometryCollection",
+    geometries: [
+      null as unknown as GeoJSON.Geometry,
+      { type: "Polygon", coordinates: [] },
+      pt.geometry,
+    ],
+  };
+  const bufferedBareGc = buffer(bareGcWithNull, 10);
+  t.equal(
+    bufferedBareGc?.features.length,
+    1,
+    "bare GeometryCollection with null and empty geometry buffers valid sibling"
+  );
+  t.deepEqual(
+    bufferedBareGc?.features[0],
+    expectedPtBuffer,
+    "bare GeometryCollection preserves valid sibling output"
+  );
+  const bareGcAllEmpty: GeoJSON.GeometryCollection = {
+    type: "GeometryCollection",
+    geometries: [
+      null as unknown as GeoJSON.Geometry,
+      { type: "Polygon", coordinates: [[]] },
+    ],
+  };
+  t.deepEqual(
+    buffer(bareGcAllEmpty, 10),
+    featureCollection([]),
+    "bare GeometryCollection with only null/empty returns empty FeatureCollection"
+  );
+
+  const emptyPt: GeoJSON.Point = { type: "Point", coordinates: [] };
+  const emptyMpPt: GeoJSON.MultiPoint = { type: "MultiPoint", coordinates: [] };
+  const emptyLine: GeoJSON.LineString = { type: "LineString", coordinates: [] };
+  const emptyMls: GeoJSON.MultiLineString = {
+    type: "MultiLineString",
+    coordinates: [],
+  };
+  const emptyPoly: GeoJSON.Polygon = { type: "Polygon", coordinates: [] };
+  const emptyRingPoly: GeoJSON.Polygon = { type: "Polygon", coordinates: [[]] };
+  const emptyMp: GeoJSON.MultiPolygon = {
+    type: "MultiPolygon",
+    coordinates: [],
+  };
+
+  t.equal(buffer(emptyPt, 10), undefined, "empty Point returns undefined");
+  t.equal(
+    buffer(emptyMpPt, 10),
+    undefined,
+    "empty MultiPoint returns undefined"
+  );
+  t.equal(
+    buffer(emptyLine, 10),
+    undefined,
+    "empty LineString returns undefined"
+  );
+  t.equal(
+    buffer(emptyMls, 10),
+    undefined,
+    "empty MultiLineString returns undefined"
+  );
+  t.equal(buffer(emptyPoly, 10), undefined, "empty Polygon returns undefined");
+  t.equal(
+    buffer(emptyRingPoly, 10),
+    undefined,
+    "Polygon with empty ring returns undefined"
+  );
+  t.equal(
+    buffer(emptyMp, 10),
+    undefined,
+    "empty MultiPolygon returns undefined"
+  );
+
+  // 2. Empty hole ring, empty multi member, and non-finite/short vertices
+  const polyWithEmptyHole: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [1, 0],
+        [1, 1],
+        [0, 1],
+        [0, 0],
+      ],
+      [],
+    ],
+  };
+  t.equal(
+    buffer(polyWithEmptyHole, 10),
+    undefined,
+    "Polygon with empty hole ring returns undefined without crashing"
+  );
+
+  const mpWithEmptyMember: GeoJSON.MultiPolygon = {
+    type: "MultiPolygon",
+    coordinates: [
+      [
+        [
+          [0, 0],
+          [1, 0],
+          [1, 1],
+          [0, 1],
+          [0, 0],
+        ],
+      ],
+      [],
+    ],
+  };
+  t.equal(
+    buffer(mpWithEmptyMember, 10),
+    undefined,
+    "MultiPolygon with empty member returns undefined without crashing"
+  );
+
+  const polyWithNanVertex: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [1, 0],
+        [Number.NaN, 1],
+        [0, 1],
+        [0, 0],
+      ],
+    ],
+  };
+  t.equal(
+    buffer(polyWithNanVertex, 10),
+    undefined,
+    "Polygon with NaN vertex returns undefined"
+  );
+
+  const lineWithNanVertex: GeoJSON.LineString = {
+    type: "LineString",
+    coordinates: [
+      [0, 0],
+      [1, Number.NaN],
+    ],
+  };
+  t.equal(
+    buffer(lineWithNanVertex, 10),
+    undefined,
+    "LineString with NaN vertex returns undefined"
+  );
+
+  const shortPt: GeoJSON.Point = { type: "Point", coordinates: [1] };
+  t.equal(
+    buffer(shortPt, 10),
+    undefined,
+    "Point with <2 coordinates returns undefined"
+  );
+
+  const infPt: GeoJSON.Point = {
+    type: "Point",
+    coordinates: [0, Number.POSITIVE_INFINITY],
+  };
+  t.equal(
+    buffer(infPt, 10),
+    undefined,
+    "Point with Infinity coordinate returns undefined"
+  );
+
+  // 3. Explicit steps: undefined and radius=0 preserve compatibility
+  t.deepEqual(
+    buffer(pt, 10, { steps: undefined }),
+    buffer(pt, 10),
+    "explicit { steps: undefined } falls back to default steps=8"
+  );
+  t.assert(buffer(validPoly, 0), "radius=0 remains allowed for polygons");
+  t.equal(buffer(pt, 0), undefined, "radius=0 on point returns undefined");
+
+  // 4. options validation (null, primitive, array)
+  t.throws(
+    () => buffer(pt, 10, null as unknown as Parameters<typeof buffer>[2]),
+    /options must be an object/i,
+    "options=null throws options validation error"
+  );
+  t.throws(
+    () => buffer(pt, 10, "miles" as unknown as Parameters<typeof buffer>[2]),
+    /options must be an object/i,
+    "non-object options throws options validation error"
+  );
+  t.throws(
+    () => buffer(pt, 10, [] as unknown as Parameters<typeof buffer>[2]),
+    /options must be an object/i,
+    "array options throws options validation error"
+  );
+
+  // 5. Non-finite radius and invalid steps throw clean domain errors
+  const radiusErr = /radius must be a finite number/;
+  const stepsErr = /steps must be a positive integer between 1 and 100000/;
+
+  t.throws(
+    () => buffer(pt, undefined),
+    /radius is required/,
+    "undefined radius throws radius is required"
+  );
+  t.throws(
+    () => buffer(pt, Number.NaN),
+    radiusErr,
+    "NaN radius throws radius validation error"
+  );
+  t.throws(
+    () => buffer(pt, Number.POSITIVE_INFINITY),
+    radiusErr,
+    "Infinity radius throws radius validation error"
+  );
+  t.throws(
+    () => buffer(pt, Number.NEGATIVE_INFINITY),
+    radiusErr,
+    "-Infinity radius throws radius validation error"
+  );
+  t.throws(
+    () => buffer(pt, "10" as unknown as number),
+    radiusErr,
+    "non-number radius throws radius validation error"
+  );
+  t.throws(
+    () => buffer(pt, 10, { steps: 0 }),
+    stepsErr,
+    "steps=0 throws steps validation error (does not fall back to 8)"
+  );
+  t.throws(
+    () => buffer(pt, 10, { steps: -1 }),
+    stepsErr,
+    "negative steps throws steps validation error"
+  );
+  t.throws(
+    () => buffer(pt, 10, { steps: Number.NaN }),
+    stepsErr,
+    "steps=NaN throws steps validation error"
+  );
+  t.throws(
+    () => buffer(pt, 10, { steps: Number.POSITIVE_INFINITY }),
+    stepsErr,
+    "steps=Infinity throws steps validation error"
+  );
+  t.throws(
+    () => buffer(pt, 10, { steps: Number.NEGATIVE_INFINITY }),
+    stepsErr,
+    "steps=-Infinity throws steps validation error"
+  );
+  t.throws(
+    () => buffer(pt, 10, { steps: "8" as unknown as number }),
+    stepsErr,
+    "non-number steps throws steps validation error"
+  );
+  t.throws(
+    () => buffer(pt, 10, { steps: 0.5 }),
+    stepsErr,
+    "fractional steps=0.5 throws steps validation error"
+  );
+  t.throws(
+    () => buffer(pt, 10, { steps: 1.5 }),
+    stepsErr,
+    "fractional steps=1.5 throws steps validation error"
+  );
+  t.throws(
+    () => buffer(pt, 10, { steps: 1e-9 }),
+    stepsErr,
+    "tiny fractional steps=1e-9 throws steps validation error"
+  );
+  t.throws(
+    () => buffer(pt, 10, { steps: 100001 }),
+    stepsErr,
+    "steps=100001 above cap throws steps validation error"
+  );
+  t.throws(
+    () => buffer(pt, 10, { steps: 1e9 }),
+    stepsErr,
+    "steps=1e9 above cap throws steps validation error instantaneously"
+  );
+  t.throws(
+    () => buffer(pt, 10, { steps: 1e308 }),
+    stepsErr,
+    "steps=1e308 above cap throws steps validation error instantaneously"
+  );
+  t.assert(buffer(pt, 10, { steps: 1 }), "steps=1 minimum integer stays valid");
+
+  // 6. Huge finite radius causing proj.invert NaN or JSTS overflow returns undefined
+  t.equal(
+    buffer(pt, 1e200),
+    undefined,
+    "huge radius causing proj.invert NaN returns undefined instead of [NaN, NaN]"
+  );
+  t.equal(
+    buffer(pt, 1e308),
+    undefined,
+    "huge radius overflowing meter distance returns undefined without crashing"
+  );
+  t.equal(
+    buffer(pt, -1e308),
+    undefined,
+    "huge negative radius overflowing meter distance returns undefined"
+  );
+  t.equal(
+    buffer(point([1e308, 0]), 10),
+    undefined,
+    "coordinate overflowing center projection returns undefined"
+  );
+
+  const lineGeom: GeoJSON.LineString = {
+    type: "LineString",
+    coordinates: [
+      [0, 0],
+      [1, 1],
+    ],
+  };
+  const multiLineGeom: GeoJSON.MultiLineString = {
+    type: "MultiLineString",
+    coordinates: [
+      [
+        [0, 0],
+        [1, 1],
+      ],
+      [
+        [2, 2],
+        [3, 3],
+      ],
+    ],
+  };
+  const multiPolyGeom: GeoJSON.MultiPolygon = {
+    type: "MultiPolygon",
+    coordinates: [
+      [
+        [
+          [0, 0],
+          [1, 0],
+          [1, 1],
+          [0, 1],
+          [0, 0],
+        ],
+      ],
+    ],
+  };
+  const hugeRadiusGeoms: Array<[string, GeoJSON.GeoJSON]> = [
+    ["Polygon", validPoly],
+    ["LineString", lineGeom],
+    ["MultiLineString", multiLineGeom],
+    ["MultiPolygon", multiPolyGeom],
+  ];
+  const hugeRadii: Array<
+    [string, number, { units?: "kilometers" | "meters" | "miles" } | undefined]
+  > = [
+    ["1e305 km", 1e305, undefined],
+    ["1e301 km", 1e301, undefined],
+    ["1e308 m", 1e308, { units: "meters" }],
+    ["1e305 miles", 1e305, { units: "miles" }],
+  ];
+  for (const [geomName, geom] of hugeRadiusGeoms) {
+    for (const [radiusLabel, radiusVal, opts] of hugeRadii) {
+      t.equal(
+        buffer(geom, radiusVal, opts),
+        undefined,
+        `${geomName} with ${radiusLabel} returns undefined without crashing JSTS`
+      );
+    }
+  }
+
+  // 7. Sparse coordinate arrays (holes) return undefined cleanly
+  const sparseMultiPointCoords: GeoJSON.Position[] = new Array(2);
+  sparseMultiPointCoords[1] = [0, 0];
+  const sparseMultiPoint: GeoJSON.MultiPoint = {
+    type: "MultiPoint",
+    coordinates: sparseMultiPointCoords,
+  };
+  t.equal(
+    buffer(sparseMultiPoint, 10),
+    undefined,
+    "MultiPoint with sparse hole [, [0, 0]] returns undefined"
+  );
+  const allHoleMultiPoint: GeoJSON.MultiPoint = {
+    type: "MultiPoint",
+    coordinates: new Array(2),
+  };
+  t.equal(
+    buffer(allHoleMultiPoint, 10),
+    undefined,
+    "MultiPoint with new Array(2) returns undefined"
+  );
+  const allHolePoint: GeoJSON.Point = {
+    type: "Point",
+    coordinates: new Array(2),
+  };
+  t.equal(
+    buffer(allHolePoint, 10),
+    undefined,
+    "Point with new Array(2) returns undefined"
+  );
+
+  t.end();
+});
+
+test("turf-buffer -- huge buffer distance cap prevents JSTS absorption/overflow crashes", (t) => {
+  const makeLineFeature = (
+    coordinates: GeoJSON.Position[]
+  ): GeoJSON.Feature<GeoJSON.LineString> => ({
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "LineString",
+      coordinates,
+    },
+  });
+
+  const squareLine = makeLineFeature([
+    [0, 0],
+    [1, 0],
+    [1, 1],
+    [0, 1],
+  ]);
+  const diamondLine = makeLineFeature([
+    [0, 0],
+    [1, 1],
+    [2, 0],
+    [1, -1],
+  ]);
+  const microDiamondLine = makeLineFeature([
+    [0, 0],
+    [1e-6, 1e-6],
+    [2e-6, 0],
+    [1e-6, -1e-6],
+  ]);
+
+  // Former unit-mismatch escape band ([1.34e154, 8.54e160] m)
+  t.equal(
+    buffer(squareLine, 3e152),
+    undefined,
+    "LineString with 3e152 km returns undefined without JSTS getEdge crash"
+  );
+  t.equal(
+    buffer(diamondLine, 2e152),
+    undefined,
+    "diamond LineString with 2e152 km returns undefined without JSTS getEdge crash"
+  );
+
+  // IEEE-754 coordinate absorption band
+  t.equal(
+    buffer(diamondLine, 4.5e23, { units: "meters", steps: 2 }),
+    undefined,
+    "diamond LineString with 4.5e23 m (steps=2) returns undefined without JSTS crash"
+  );
+  t.equal(
+    buffer(diamondLine, 1e58, { units: "meters", steps: 2 }),
+    undefined,
+    "diamond LineString with 1e58 m (steps=2) returns undefined without JSTS crash"
+  );
+  t.equal(
+    buffer(microDiamondLine, 4.5e17, { units: "meters", steps: 2 }),
+    undefined,
+    "micro LineString with 4.5e17 m (steps=2) returns undefined without JSTS crash"
+  );
+
+  // Distance cap boundary and valid large geographic distance
+  t.equal(
+    buffer(diamondLine, 1e12 + 1, { units: "meters" }),
+    undefined,
+    "distance just above 1e12 m cap returns undefined"
+  );
+  t.equal(
+    buffer(diamondLine, -(1e12 + 1), { units: "meters" }),
+    undefined,
+    "negative distance beyond -1e12 m cap returns undefined"
+  );
+  t.assert(
+    buffer(point([0, 0]), 25000),
+    "valid large geographic distance (25000 km = 2.5e7 m) still buffers"
+  );
+
+  t.end();
+});

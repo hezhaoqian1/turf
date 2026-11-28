@@ -21,6 +21,29 @@ import {
 
 const { BufferOp, GeoJSONReader, GeoJSONWriter } = jsts;
 
+// Cap quadrant segments (100,000 = 400,000 vertices/circle, beyond JSTS vertex snapping limits)
+const MAX_STEPS = 100000;
+
+// Cap buffer distance at 1e12 m (25,000x Earth circumference) to prevent JSTS float absorption/overflow crashes
+const MAX_BUFFER_DISTANCE_METERS = 1e12;
+
+// Recursively verifies every coordinate array is non-empty and all positions have finite [x, y]
+function hasValidCoordinates(coords: unknown): boolean {
+  if (!Array.isArray(coords) || coords.length === 0) return false;
+  if (typeof coords[0] === "number") {
+    return (
+      coords.length >= 2 &&
+      Number.isFinite(coords[0]) &&
+      typeof coords[1] === "number" &&
+      Number.isFinite(coords[1])
+    );
+  }
+  for (let i = 0; i < coords.length; i++) {
+    if (!hasValidCoordinates(coords[i])) return false;
+  }
+  return true;
+}
+
 /**
  * Calculates a buffer for input features for a given radius.
  *
@@ -52,20 +75,38 @@ function buffer<T extends GeoJSON.GeoJSON>(
   ? FeatureCollection<Polygon | MultiPolygon> | undefined
   : Feature<Polygon | MultiPolygon> | undefined {
   // Optional params
-  options = options || {};
-
-  // use user supplied options or default values
-  var units = options.units || "kilometers";
-  var steps = options.steps || 8;
+  options = options === undefined ? {} : options;
 
   // validation
   if (!geojson) throw new Error("geojson is required");
-  if (typeof options !== "object") throw new Error("options must be an object");
-  if (typeof steps !== "number") throw new Error("steps must be an number");
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    Array.isArray(options)
+  ) {
+    throw new Error("options must be an object");
+  }
+
+  // use user supplied options or default values
+  var units = options.units || "kilometers";
+  var steps = options.steps === undefined ? 8 : options.steps;
+
+  if (
+    typeof steps !== "number" ||
+    !Number.isInteger(steps) ||
+    steps <= 0 ||
+    steps > MAX_STEPS
+  ) {
+    throw new Error(
+      `steps must be a positive integer between 1 and ${MAX_STEPS}`
+    );
+  }
 
   // Allow negative buffers ("erosion") or zero-sized buffers ("repair geometry")
   if (radius === undefined) throw new Error("radius is required");
-  if (steps <= 0) throw new Error("steps must be greater than 0");
+  if (typeof radius !== "number" || !Number.isFinite(radius)) {
+    throw new Error("radius must be a finite number");
+  }
 
   var results: any[] = [];
   switch (geojson.type) {
@@ -105,8 +146,10 @@ function bufferFeature(
   units: Units,
   steps: number
 ) {
+  if (!geojson) return undefined;
   var properties = geojson.properties || {};
   var geometry = geojson.type === "Feature" ? geojson.geometry : geojson;
+  if (!geometry) return undefined;
 
   // Geometry Types faster than jsts
   if (geometry.type === "GeometryCollection") {
@@ -118,29 +161,42 @@ function bufferFeature(
     return featureCollection(results);
   }
 
+  if (!hasValidCoordinates(geometry.coordinates)) return undefined;
+
   // Project GeoJSON to Azimuthal Equidistant projection (convert to Meters)
   var projection = defineProjection(geometry);
+  if (!projection) return undefined;
   var projected = {
     type: geometry.type,
     coordinates: projectCoords(geometry.coordinates, projection),
   };
+  if (coordsIsNaN(projected.coordinates)) return undefined;
 
   // JSTS buffer operation
+  var distance = radiansToLength(lengthToRadians(radius, units), "meters");
+  if (
+    !Number.isFinite(distance) ||
+    Math.abs(distance) > MAX_BUFFER_DISTANCE_METERS
+  ) {
+    return undefined;
+  }
   var reader = new GeoJSONReader();
   var geom = reader.read(projected);
-  var distance = radiansToLength(lengthToRadians(radius, units), "meters");
   var buffered = BufferOp.bufferOp(geom, distance, steps);
+  if (!buffered) return undefined;
   var writer = new GeoJSONWriter();
   buffered = writer.write(buffered);
 
-  // Detect if empty geometries
-  if (coordsIsNaN(buffered.coordinates)) return undefined;
+  // Detect if empty or non-finite geometries
+  if (!buffered || coordsIsNaN(buffered.coordinates)) return undefined;
 
   // Unproject coordinates (convert to Degrees)
   var result = {
     type: buffered.type,
     coordinates: unprojectCoords(buffered.coordinates, projection),
   };
+
+  if (coordsIsNaN(result.coordinates)) return undefined;
 
   return feature(result, properties);
 }
@@ -153,8 +209,7 @@ function bufferFeature(
  * @returns {boolean} if NaN exists
  */
 function coordsIsNaN(coords: any[]) {
-  if (Array.isArray(coords[0])) return coordsIsNaN(coords[0]);
-  return isNaN(coords[0]);
+  return !hasValidCoordinates(coords);
 }
 
 /**
@@ -166,7 +221,8 @@ function coordsIsNaN(coords: any[]) {
  * @returns {Array<any>} projected coordinates
  */
 function projectCoords(coords: any[], proj: GeoProjection): any[] {
-  if (typeof coords[0] !== "object") {
+  if (coords.length === 0) return [];
+  if (!Array.isArray(coords[0])) {
     return proj(coords as [number, number])!;
   }
   return coords.map(function (coord) {
@@ -183,7 +239,8 @@ function projectCoords(coords: any[], proj: GeoProjection): any[] {
  * @returns {Array<any>} un-projected coordinates
  */
 function unprojectCoords(coords: any[], proj: GeoProjection): any[] {
-  if (typeof coords[0] !== "object") {
+  if (coords.length === 0) return [];
+  if (!Array.isArray(coords[0])) {
     return proj.invert!(coords as [number, number])!;
   }
   return coords.map(function (coord) {
@@ -200,6 +257,9 @@ function unprojectCoords(coords: any[], proj: GeoProjection): any[] {
  */
 function defineProjection(geojson: GeoJSON.GeoJSON) {
   var coords = center(geojson).geometry.coordinates;
+  if (!Number.isFinite(coords[0]) || !Number.isFinite(coords[1])) {
+    return undefined;
+  }
   var rotation: [number, number] = [-coords[0], -coords[1]];
   return geoAzimuthalEquidistant().rotate(rotation).scale(earthRadius);
 }
