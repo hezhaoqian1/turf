@@ -748,9 +748,142 @@ test("turf-buffer -- huge buffer distance cap prevents JSTS absorption/overflow 
     undefined,
     "negative distance beyond -1e12 m cap returns undefined"
   );
+  const validLarge = buffer(point([0, 0]), 19000);
   t.assert(
+    validLarge,
+    "valid large geographic distance below half-circumference (19000 km) still buffers"
+  );
+  if (validLarge && validLarge.geometry.type === "Polygon") {
+    const ring = validLarge.geometry.coordinates[0];
+    let signedArea = 0;
+    for (let i = 0; i < ring.length - 1; i++) {
+      signedArea += ring[i][0] * ring[i + 1][1] - ring[i + 1][0] * ring[i][1];
+    }
+    t.true(
+      signedArea > 0,
+      `19000 km point buffer keeps positive CCW winding (signedArea=${signedArea / 2})`
+    );
+  }
+  t.equal(
     buffer(point([0, 0]), 25000),
-    "valid large geographic distance (25000 km = 2.5e7 m) still buffers"
+    undefined,
+    "25000 km (> pi * R) returns undefined instead of antipodal fold-over"
+  );
+  t.equal(
+    buffer(point([0, 0]), 40030.22888407185),
+    undefined,
+    "2 * pi * R (~40030.228 km) returns undefined instead of collapsing to [0, 0]"
+  );
+  t.equal(
+    buffer(point([0, 0]), 1e8),
+    undefined,
+    "1e8 km returns undefined instead of periodic fold-over"
+  );
+
+  t.end();
+});
+
+test("turf-buffer -- AEQD antipodal domain guard and empty units validation", (t) => {
+  const pt = point([0, 0]);
+  const halfCircumferenceKm = (Math.PI * 6371008.8) / 1000;
+
+  // 1. Just inside AEQD open disk (< pi * R) succeeds (accounts for d3-geo translate [480, 250])
+  const nearLimit = buffer(pt, 20015);
+  t.assert(
+    nearLimit && nearLimit.geometry.type === "Polygon",
+    "20015 km (~114 m shy of pi * R) still buffers cleanly within open disk"
+  );
+
+  // 2. At or beyond pi * R returns undefined (and empty FeatureCollection for FC input)
+  t.equal(
+    buffer(pt, halfCircumferenceKm),
+    undefined,
+    "exact pi * R (~20015.114 km) returns undefined"
+  );
+  t.equal(
+    buffer(pt, 25000),
+    undefined,
+    "25000 km returns undefined instead of inverted ring"
+  );
+  t.equal(
+    buffer(pt, halfCircumferenceKm * 2),
+    undefined,
+    "2 * pi * R (~40030.228 km) returns undefined instead of [0, 0] collapse"
+  );
+  t.equal(
+    buffer(pt, 1e8),
+    undefined,
+    "1e8 km returns undefined instead of periodic wrap"
+  );
+  t.deepEqual(
+    buffer(featureCollection([pt]), 25000),
+    featureCollection([]),
+    "FeatureCollection exceeding pi * R returns empty FeatureCollection"
+  );
+
+  // 3. Large polygon + positive distance < pi * R whose buffered vertices cross pi * R -> undefined
+  const hugePoly = polygon([
+    [
+      [-80, -40],
+      [80, -40],
+      [80, 40],
+      [-80, 40],
+      [-80, -40],
+    ],
+  ]);
+  t.equal(
+    buffer(hugePoly, 15000),
+    undefined,
+    "large polygon + 15000 km crossing AEQD antipodal disk returns undefined"
+  );
+  const mixedFc = buffer(featureCollection([pt, hugePoly]), 15000);
+  t.equal(
+    mixedFc?.features.length,
+    1,
+    "FeatureCollection keeps in-disk member and drops member whose buffer crosses pi * R"
+  );
+
+  // 4. Empty string / invalid units throw domain Error (no silent fallback to kilometers)
+  t.throws(
+    () => buffer(pt, 10, { units: "" as unknown as "kilometers" }),
+    /units is invalid/i,
+    'options.units="" throws units is invalid instead of falling back to kilometers'
+  );
+  t.throws(
+    () =>
+      buffer(featureCollection([]), 10, {
+        units: "" as unknown as "kilometers",
+      }),
+    /units is invalid/i,
+    'options.units="" on empty FeatureCollection throws units is invalid'
+  );
+  const nullFeat: GeoJSON.Feature<null> = {
+    type: "Feature",
+    properties: {},
+    geometry: null,
+  };
+  t.throws(
+    () =>
+      buffer(nullFeat as unknown as GeoJSON.Feature, 10, {
+        units: "" as unknown as "kilometers",
+      }),
+    /units is invalid/i,
+    'options.units="" on Feature(null) throws units is invalid'
+  );
+  t.throws(
+    () => buffer(pt, 10, { units: "bogus" as unknown as "kilometers" }),
+    /units is invalid/i,
+    "unknown units string throws units is invalid"
+  );
+  t.throws(
+    () => buffer(pt, 10, { units: null as unknown as "kilometers" }),
+    /units is invalid/i,
+    "options.units=null throws units is invalid"
+  );
+  t.deepEqual(
+    buffer(pt, 10, { units: undefined }),
+    buffer(pt, 10),
+    "explicit { units: undefined } still defaults to kilometers"
   );
 
   t.end();

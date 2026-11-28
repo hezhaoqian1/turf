@@ -27,6 +27,9 @@ const MAX_STEPS = 100000;
 // Cap buffer distance at 1e12 m (25,000x Earth circumference) to prevent JSTS float absorption/overflow crashes
 const MAX_BUFFER_DISTANCE_METERS = 1e12;
 
+// Open-disk domain limit of spherical Azimuthal Equidistant projection (half Earth circumference ~20,015.114 km)
+const MAX_AZIMUTHAL_RADIUS_METERS = Math.PI * earthRadius;
+
 // Recursively verifies every coordinate array is non-empty and all positions have finite [x, y]
 function hasValidCoordinates(coords: unknown): boolean {
   if (!Array.isArray(coords) || coords.length === 0) return false;
@@ -40,6 +43,32 @@ function hasValidCoordinates(coords: unknown): boolean {
   }
   for (let i = 0; i < coords.length; i++) {
     if (!hasValidCoordinates(coords[i])) return false;
+  }
+  return true;
+}
+
+// Recursively verifies every projected coordinate lies strictly inside the AEQD open disk (< pi * earthRadius)
+function isWithinAzimuthalDisk(
+  coords: unknown,
+  tx: number,
+  ty: number
+): boolean {
+  if (!Array.isArray(coords) || coords.length === 0) return false;
+  if (typeof coords[0] === "number") {
+    if (
+      coords.length < 2 ||
+      !Number.isFinite(coords[0]) ||
+      typeof coords[1] !== "number" ||
+      !Number.isFinite(coords[1])
+    ) {
+      return false;
+    }
+    const rx = (coords[0] - tx) / earthRadius;
+    const ry = (ty - coords[1]) / earthRadius;
+    return Math.hypot(rx, ry) < Math.PI;
+  }
+  for (let i = 0; i < coords.length; i++) {
+    if (!isWithinAzimuthalDisk(coords[i], tx, ty)) return false;
   }
   return true;
 }
@@ -88,7 +117,7 @@ function buffer<T extends GeoJSON.GeoJSON>(
   }
 
   // use user supplied options or default values
-  var units = options.units || "kilometers";
+  var units = options.units === undefined ? "kilometers" : options.units;
   var steps = options.steps === undefined ? 8 : options.steps;
 
   if (
@@ -107,6 +136,7 @@ function buffer<T extends GeoJSON.GeoJSON>(
   if (typeof radius !== "number" || !Number.isFinite(radius)) {
     throw new Error("radius must be a finite number");
   }
+  lengthToRadians(0, units);
 
   var results: any[] = [];
   switch (geojson.type) {
@@ -176,7 +206,8 @@ function bufferFeature(
   var distance = radiansToLength(lengthToRadians(radius, units), "meters");
   if (
     !Number.isFinite(distance) ||
-    Math.abs(distance) > MAX_BUFFER_DISTANCE_METERS
+    Math.abs(distance) > MAX_BUFFER_DISTANCE_METERS ||
+    distance >= MAX_AZIMUTHAL_RADIUS_METERS
   ) {
     return undefined;
   }
@@ -189,6 +220,15 @@ function bufferFeature(
 
   // Detect if empty or non-finite geometries
   if (!buffered || coordsIsNaN(buffered.coordinates)) return undefined;
+
+  // Guard Azimuthal Equidistant open-disk domain (< pi * earthRadius) to prevent
+  // antipodal fold-over (winding reversal or zero-area collapse at 2*pi*R)
+  var translate = projection.translate();
+  if (
+    !isWithinAzimuthalDisk(buffered.coordinates, translate[0], translate[1])
+  ) {
+    return undefined;
+  }
 
   // Unproject coordinates (convert to Degrees)
   var result = {
