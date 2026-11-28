@@ -1068,3 +1068,175 @@ def test_area_unwrapped_polar_rings_and_same_winding_complement_bands() -> None:
         assert not _validate_area_input(poly, 350.0)[0], f"{label} should fail validation"
         ev_inv = evaluate_area({"geojson": poly}, TurfResult(ok=True, result=0.0))
         assert ev_inv.verdict == Verdict.INVALID_INPUT_DIFF, f"{label}: expected INVALID_INPUT_DIFF, got {ev_inv.verdict}"
+
+
+def test_area_large_nonpolar_commutativity_equator_and_360_holes() -> None:
+    """Findings #3 & #5: >2*pi non-polar rings, commutative multi-polar holes, equator symmetry, [0,360] holes."""
+    # 1. >2*pi non-polar ring (both non-AM and rotated across +-180) with hole
+    huge_no_am = [
+        [-170.0, -80.0], [-60.0, -80.0], [60.0, -80.0], [170.0, -80.0],
+        [170.0, 80.0], [60.0, 80.0], [-60.0, 80.0], [-170.0, 80.0], [-170.0, -80.0],
+    ]
+    huge_cross_am = [
+        [-150.0, -80.0], [-40.0, -80.0], [80.0, -80.0], [-170.0, -80.0],
+        [-170.0, 80.0], [80.0, 80.0], [-40.0, 80.0], [-150.0, 80.0], [-150.0, -80.0],
+    ]
+    center_hole = [[-40.0, -20.0], [-40.0, 20.0], [40.0, 20.0], [40.0, -20.0], [-40.0, -20.0]]
+
+    a_no_am = _geodesic_ring_area(GEO_SPHERE, huge_no_am)
+    a_no_am_cw = _geodesic_ring_area(GEO_SPHERE, list(reversed(huge_no_am)))
+    a_cross_am = _geodesic_ring_area(GEO_SPHERE, huge_cross_am)
+    assert a_no_am > 4.7e14
+    assert abs(a_no_am - a_no_am_cw) / a_no_am < 1e-12
+    assert abs(a_no_am - a_cross_am) / a_no_am < 1e-12
+
+    for label, poly, jump in [
+        ("hugeNoAM_withHole", {"type": "Polygon", "coordinates": [huge_no_am, center_hole]}, 120.0),
+        ("hugeCrossAM_withHole", {"type": "Polygon", "coordinates": [huge_cross_am, center_hole]}, 250.0),
+    ]:
+        got = _geodesic_geom_area(GEO_SPHERE, poly)
+        assert got > 4.3e14, f"{label} expected > 4.3e14, got {got}"
+        ok, reason = _validate_area_input(poly, jump)
+        assert ok, f"{label} falsely rejected: {reason}"
+        ev_bug = evaluate_area({"geojson": poly}, TurfResult(ok=True, result=0.0))
+        assert ev_bug.verdict == Verdict.SUSPECTED_TURF_BUG
+        ev_ok = evaluate_area({"geojson": poly}, TurfResult(ok=True, result=got))
+        assert ev_ok.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF)
+
+    # 2. Multi-polar-hole commutativity & equator mirror symmetry
+    r30n_ccw = [[0.0, 30.0], [120.0, 30.0], [-120.0, 30.0], [0.0, 30.0]]
+    r30n_cw = list(reversed(r30n_ccw))
+    r30s_cw = [[0.0, -30.0], [-120.0, -30.0], [120.0, -30.0], [0.0, -30.0]]
+    r30s_ccw = list(reversed(r30s_cw))
+    r60n_cw = [[0.0, 60.0], [-120.0, 60.0], [120.0, 60.0], [0.0, 60.0]]
+    r60s_ccw = [[0.0, -60.0], [120.0, -60.0], [-120.0, -60.0], [0.0, -60.0]]
+    req_cw = [[0.0, 0.0], [-120.0, 0.0], [120.0, 0.0], [0.0, 0.0]]
+    req_ccw = list(reversed(req_cw))
+
+    a_order1 = _geodesic_geom_area(GEO_SPHERE, {"type": "Polygon", "coordinates": [r30n_ccw, r60n_cw, r60s_ccw]})
+    a_order2 = _geodesic_geom_area(GEO_SPHERE, {"type": "Polygon", "coordinates": [r30n_ccw, r60s_ccw, r60n_cw]})
+    assert abs(a_order1 - a_order2) < 1e-6
+
+    assert _geodesic_geom_area(GEO_SPHERE, {"type": "Polygon", "coordinates": [r30n_ccw, req_cw]}) < -1e6
+    assert _geodesic_geom_area(GEO_SPHERE, {"type": "Polygon", "coordinates": [r30s_cw, req_ccw]}) < -1e6
+    assert not _validate_area_input({"type": "Polygon", "coordinates": [r30n_ccw, req_cw]}, 240.0)[0]
+    assert not _validate_area_input({"type": "Polygon", "coordinates": [r30s_cw, req_ccw]}, 240.0)[0]
+
+    comp_n = _geodesic_geom_area(GEO_SPHERE, {"type": "Polygon", "coordinates": [r30n_cw, req_ccw]})
+    comp_s = _geodesic_geom_area(GEO_SPHERE, {"type": "Polygon", "coordinates": [r30s_ccw, req_cw]})
+    assert comp_n > 1.7e14 and abs(comp_n - comp_s) / comp_n < 1e-12
+
+    # 3. [0, 360] holed polygon validation (valid accepted, outside hole still rejected)
+    poly_360_holed = {
+        "type": "Polygon",
+        "coordinates": [
+            [[350.0, 0.0], [10.0, 0.0], [10.0, 10.0], [350.0, 10.0], [350.0, 0.0]],
+            [[355.0, 2.0], [355.0, 8.0], [5.0, 8.0], [5.0, 2.0], [355.0, 2.0]],
+        ],
+    }
+    ok_360, reason_360 = _validate_area_input(poly_360_holed, 340.0)
+    assert ok_360, f"[0,360] holed polygon falsely rejected: {reason_360}"
+    a_360 = _geodesic_geom_area(GEO_SPHERE, poly_360_holed)
+    assert evaluate_area({"geojson": poly_360_holed}, TurfResult(ok=True, result=0.0)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_area({"geojson": poly_360_holed}, TurfResult(ok=True, result=a_360)).verdict in (
+        Verdict.PASS,
+        Verdict.EXPECTED_MODEL_DIFF,
+    )
+
+    poly_360_bad_hole = {
+        "type": "Polygon",
+        "coordinates": [
+            [[350.0, 0.0], [10.0, 0.0], [10.0, 10.0], [350.0, 10.0], [350.0, 0.0]],
+            [[330.0, 2.0], [330.0, 8.0], [340.0, 8.0], [340.0, 2.0], [330.0, 2.0]],
+        ],
+    }
+    assert not _validate_area_input(poly_360_bad_hole, 340.0)[0]
+
+
+def test_area_full_globe_unclosed_polar_and_equator_deadband() -> None:
+    """Blocker 1 (4*pi wrap guard), Blocker 2 (unclosed 3-pt polar ring), & lat=-5e-11 equator deadband."""
+    from oracles import GEO_WGS84
+
+    def _make_rect_ring(lons: list[float], lat: float) -> list[list[float]]:
+        ring = [[x, -lat] for x in lons] + [[x, lat] for x in reversed(lons)]
+        ring.append([ring[0][0], ring[0][1]])
+        return ring
+
+    # 1. Strictly interior near-full-globe antimeridian polygons + full-globe masks (GEO_SPHERE & GEO_WGS84)
+    near_full_9 = _make_rect_ring(
+        [-159.99999999999997, -120.0, -80.0, -40.0, 0.0, 40.0, 80.0, 120.0, 160.0, -160.00000000000003],
+        89.99999999999999,
+    )
+    lons_16 = [-159.99999999999997]
+    for i in range(1, 16):
+        lon = -160.0 + (i * 360.0) / 16.0
+        if lon > 180.0:
+            lon -= 360.0
+        lons_16.append(lon)
+    lons_16.append(-160.00000000000003)
+    near_full_16 = _make_rect_ring(lons_16, 89.99999999999999)
+
+    world_360_4seg = _make_rect_ring([0.0, 90.0, 180.0, 270.0, 360.0], 90.0)
+    world_360_6seg = _make_rect_ring([0.0, 60.0, 120.0, 180.0, 240.0, 300.0, 360.0], 90.0)
+    world_180_4seg = _make_rect_ring([-180.0, -90.0, 0.0, 90.0, 180.0], 90.0)
+    hole_10x20 = [[10.0, -10.0], [10.0, 10.0], [20.0, 10.0], [20.0, -10.0], [10.0, -10.0]]
+
+    for model_name, geod in [("GEO_SPHERE", GEO_SPHERE), ("GEO_WGS84", GEO_WGS84)]:
+        area0 = float(geod.Polygon(False).area0)
+        hole_area = _geodesic_ring_area(geod, hole_10x20)
+        expected_with_hole = area0 - hole_area
+
+        for label, ring in [
+            ("near_full_9", near_full_9),
+            ("near_full_16", near_full_16),
+            ("world_360_4seg", world_360_4seg),
+            ("world_360_6seg", world_360_6seg),
+            ("world_180_4seg", world_180_4seg),
+        ]:
+            got_ring = _geodesic_ring_area(geod, ring)
+            assert abs(got_ring - area0) / area0 < 1e-12, (
+                f"{model_name} {label}: got {got_ring}, expected {area0}"
+            )
+            got_with_hole = _geodesic_geom_area(geod, {"type": "Polygon", "coordinates": [ring, hole_10x20]})
+            assert got_with_hole > 5.07e14 and abs(got_with_hole - expected_with_hole) / expected_with_hole < 1e-12, (
+                f"{model_name} {label}+hole: got {got_with_hole}, expected {expected_with_hole}"
+            )
+
+    # Full-globe with hole evaluate_area checks
+    for label, ring in [("world_360_4seg", world_360_4seg), ("world_360_6seg", world_360_6seg)]:
+        poly = {"type": "Polygon", "coordinates": [ring, hole_10x20]}
+        got_sphere = _geodesic_geom_area(GEO_SPHERE, poly)
+        assert evaluate_area({"geojson": poly}, TurfResult(ok=True, result=0.0)).verdict == Verdict.SUSPECTED_TURF_BUG
+        assert evaluate_area({"geojson": poly}, TurfResult(ok=True, result=got_sphere)).verdict in (
+            Verdict.PASS,
+            Verdict.EXPECTED_MODEL_DIFF,
+        )
+
+    # 2. Unclosed 3-point polar ring matches closed ring (~1.305131e12 m^2, never inflated by area0/2)
+    unclosed_polar_3 = [[0.0, 80.0], [120.0, 81.0], [-120.0, 82.0]]
+    closed_polar_3 = [*unclosed_polar_3, unclosed_polar_3[0]]
+    for model_name, geod in [("GEO_SPHERE", GEO_SPHERE), ("GEO_WGS84", GEO_WGS84)]:
+        got_unclosed = _geodesic_ring_area(geod, unclosed_polar_3)
+        got_closed = _geodesic_ring_area(geod, closed_polar_3)
+        got_unclosed_cw = _geodesic_ring_area(geod, list(reversed(unclosed_polar_3)))
+        assert abs(got_closed - 1.305131e12) / 1.305131e12 < 1e-2
+        assert abs(got_unclosed - got_closed) / got_closed < 1e-12, (
+            f"{model_name} unclosed 3-pt polar ring mismatch: {got_unclosed} vs {got_closed}"
+        )
+        assert abs(got_unclosed_cw - got_closed) / got_closed < 1e-12, (
+            f"{model_name} unclosed 3-pt CW polar ring mismatch: {got_unclosed_cw} vs {got_closed}"
+        )
+
+    # 3. lat = -5e-11 near-equator hole aligns with Turf EQUATOR_CAP_EPS = 1e-12 * FOUR_PI (hemi = 0)
+    r30n_ccw = [[0.0, 30.0], [120.0, 30.0], [-120.0, 30.0], [0.0, 30.0]]
+    r30s_cw = [[0.0, -30.0], [-120.0, -30.0], [120.0, -30.0], [0.0, -30.0]]
+    req_neg_cw = [[0.0, -5e-11], [-120.0, -5e-11], [120.0, -5e-11], [0.0, -5e-11]]
+    req_pos_ccw = [[0.0, 5e-11], [120.0, 5e-11], [-120.0, 5e-11], [0.0, 5e-11]]
+    for label, poly in [
+        ("[30N CCW, -5e-11 CW]", {"type": "Polygon", "coordinates": [r30n_ccw, req_neg_cw]}),
+        ("[30S CW, +5e-11 CCW]", {"type": "Polygon", "coordinates": [r30s_cw, req_pos_ccw]}),
+    ]:
+        area_val = _geodesic_geom_area(GEO_SPHERE, poly)
+        assert area_val < -1e6, f"{label} expected negative oversized equator hole, got {area_val}"
+        ev = evaluate_area({"geojson": poly}, TurfResult(ok=True, result=0.0))
+        assert ev.verdict == Verdict.INVALID_INPUT_DIFF, f"{label} expected INVALID_INPUT_DIFF, got {ev.verdict}"

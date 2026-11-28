@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from geographiclib.accumulator import Accumulator
 from geographiclib.geodesic import Geodesic
 from shapely import unary_union
 from shapely.geometry import (
@@ -1465,13 +1466,29 @@ def evaluate_destination(payload: dict[str, Any], turf_res: TurfResult) -> EvalR
 
 
 def _geodesic_ring_area(geod: Geodesic, ring: list[list[float]]) -> float:
-    poly = geod.Polygon(False)
     # Exclude closing duplicate vertex (supports 2D and 3D positions)
     pts = (
         ring[:-1]
         if len(ring) > 1 and ring[0][0] == ring[-1][0] and ring[0][1] == ring[-1][1]
         else ring
     )
+    n = len(pts)
+    if n < 3:
+        return 0.0
+    if not _ring_is_polar_enclosing([*pts, pts[0]]):
+        # Non-polar rings avoid both poles; summing signed S12 via Stokes' theorem on
+        # E \ {N, S} preserves exact area in [0, area0] without folding > 2*pi to complement.
+        acc = Accumulator()
+        for i in range(n):
+            p1 = pts[i]
+            p2 = pts[(i + 1) % n]
+            res = geod.Inverse(
+                float(p1[1]), float(p1[0]), float(p2[1]), float(p2[0]), Geodesic.AREA
+            )
+            acc.Add(res["S12"])
+        area0 = float(geod.Polygon(False).area0)
+        return min(abs(float(acc.Sum())), area0)
+    poly = geod.Polygon(False)
     for pos in pts:
         poly.AddPoint(float(pos[1]), float(pos[0]))
     _, _, area_signed = poly.Compute(False, True)
@@ -1510,16 +1527,21 @@ def _geodesic_polygon_area(geod: Geodesic, rings: list[list[list[float]]]) -> fl
             outer_north, outer_net, area0 = _geodesic_ring_north_info(geod, outer)
             hole_north, _, _ = _geodesic_ring_north_info(geod, polar_holes[0])
             half = 0.5 * area0
-            outer_is_north = outer_north <= half
-            hole_is_north = hole_north <= half
-            if outer_is_north != hole_is_north:
-                base = abs(outer_north - hole_north)
+            eq_eps = 1e-12 * area0
+            outer_hemi = (
+                0 if abs(outer_north - half) <= eq_eps else (1 if outer_north < half else -1)
+            )
+            hole_hemi = (
+                0 if abs(hole_north - half) <= eq_eps else (1 if hole_north < half else -1)
+            )
+            outer_cap = min(outer_north, area0 - outer_north)
+            hole_cap = min(hole_north, area0 - hole_north)
+            if outer_hemi != 0 and hole_hemi != 0 and outer_hemi != hole_hemi:
+                base = area0 - outer_cap - hole_cap
             else:
-                outer_cap = outer_north if outer_is_north else area0 - outer_north
-                hole_cap = hole_north if hole_is_north else area0 - hole_north
                 outer_encloses_complement = (
-                    (outer_is_north and outer_net < 0.0)
-                    or ((not outer_is_north) and outer_net > 0.0)
+                    (outer_hemi == 1 and outer_net < 0.0)
+                    or (outer_hemi == -1 and outer_net > 0.0)
                 )
                 if outer_encloses_complement and hole_cap > outer_cap:
                     base = hole_cap - outer_cap
@@ -1592,18 +1614,54 @@ def _geom_has_polar_ring(geom: dict[str, Any]) -> bool:
     return False
 
 
-def _shift_geom_360(geom: dict[str, Any]) -> dict[str, Any]:
-    """Shift negative longitudes by +360 to validate antimeridian patches in [0, 360)."""
-    def shift_coords(obj: Any) -> Any:
-        if isinstance(obj, list) and obj and isinstance(obj[0], (int, float)):
-            lon = float(obj[0])
-            shifted = lon + 360.0 if lon < 0.0 else lon
-            return [shifted, float(obj[1]), *obj[2:]]
-        if isinstance(obj, list):
-            return [shift_coords(x) for x in obj]
-        return obj
+def _unwrap_ring_continuous(ring: list[list[float]]) -> list[list[float]]:
+    if not ring:
+        return ring
+    cur_lon = float(ring[0][0])
+    out: list[list[float]] = [[cur_lon, float(ring[0][1]), *ring[0][2:]]]
+    for i in range(1, len(ring)):
+        cur_lon += _wrap_dlon_deg(float(ring[i - 1][0]), float(ring[i][0]))
+        out.append([cur_lon, float(ring[i][1]), *ring[i][2:]])
+    return out
 
-    return {"type": geom["type"], "coordinates": shift_coords(geom.get("coordinates", []))}
+
+def _unwrap_poly_continuous(rings: list[list[list[float]]]) -> list[list[list[float]]]:
+    if not rings:
+        return rings
+    unwrapped_outer = _unwrap_ring_continuous(rings[0])
+    outer_lons = [p[0] for p in unwrapped_outer]
+    outer_mid = 0.5 * (min(outer_lons) + max(outer_lons))
+    out = [unwrapped_outer]
+    for hole in rings[1:]:
+        uh = _unwrap_ring_continuous(hole)
+        if uh:
+            hlons = [p[0] for p in uh]
+            hmid = 0.5 * (min(hlons) + max(hlons))
+            shift = 360.0 * round((outer_mid - hmid) / 360.0)
+            if shift != 0.0:
+                uh = [[p[0] + shift, p[1], *p[2:]] for p in uh]
+        out.append(uh)
+    return out
+
+
+def _unwrap_geom_continuous(geom: dict[str, Any]) -> dict[str, Any]:
+    """Continuously unwrap non-polar antimeridian or [0, 360] rings and align holes to outer."""
+    t = geom.get("type")
+    if t == "Polygon":
+        return {"type": "Polygon", "coordinates": _unwrap_poly_continuous(geom.get("coordinates", []))}
+    if t == "MultiPolygon":
+        aligned: list[list[list[list[float]]]] = []
+        for poly in geom.get("coordinates", []):
+            up = _unwrap_poly_continuous(poly)
+            if up and up[0]:
+                olons = [p[0] for p in up[0]]
+                omid = 0.5 * (min(olons) + max(olons))
+                shift = -360.0 * math.floor(omid / 360.0)
+                if shift != 0.0:
+                    up = [[[p[0] + shift, p[1], *p[2:]] for p in r] for r in up]
+            aligned.append(up)
+        return {"type": "MultiPolygon", "coordinates": aligned}
+    return geom
 
 
 def _validate_area_input(geom: dict[str, Any], max_lon_jump: float) -> tuple[bool, str]:
@@ -1635,11 +1693,11 @@ def _validate_area_input(geom: dict[str, Any], max_lon_jump: float) -> tuple[boo
             if not holes_fit_spherical(geom):
                 return False, "Polar polygon hole area exceeds outer ring area"
             return True, ""
-        # Non-polar antimeridian-crossing polygon: unwrap to [0, 360) for planar topological check
+        # Non-polar antimeridian or [0, 360] crossing polygon: unwrap continuously for planar check
         try:
-            shifted = to_shapely(_shift_geom_360(geom))
-            if not shifted.is_valid:
-                return False, f"Invalid on [0,360) antimeridian patch ({explain_validity(shifted)})"
+            unwrapped = to_shapely(_unwrap_geom_continuous(geom))
+            if not unwrapped.is_valid:
+                return False, f"Invalid on unwrapped antimeridian patch ({explain_validity(unwrapped)})"
         except Exception as exc:
             return False, f"Antimeridian parse error: {exc}"
         if not holes_fit_spherical(geom):

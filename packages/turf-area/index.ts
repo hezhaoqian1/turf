@@ -208,38 +208,49 @@ function polygonArea(coords: Position[][]): number {
   }
 
   const outerCap = polarCapInfo(outer.coords, outer.n, outer.netWrappedLon);
-  let bandSolid = outerCap.cap;
-  let extraHolesSolid = 0;
-  let combinedPolarHole = false;
+  let polarHoleCount = 0;
+  let singlePolarHole: PolarCapInfo | null = null;
+  let polarHolesSolid = 0;
+  let nonPolarHolesSolid = 0;
 
   for (let i = 1; i < rings.length; i++) {
     const hole = rings[i];
     if (hole.n === 0) continue;
     if (!hole.isPolar) {
-      extraHolesSolid += nonPolarSphereSolidAngle(hole.coords, hole.n);
+      nonPolarHolesSolid += nonPolarSphereSolidAngle(hole.coords, hole.n);
       continue;
     }
     const holeCap = polarCapInfo(hole.coords, hole.n, hole.netWrappedLon);
-    if (!combinedPolarHole) {
-      combinedPolarHole = true;
-      if (outerCap.isNorth !== holeCap.isNorth) {
-        bandSolid = FOUR_PI - outerCap.cap - holeCap.cap;
-      } else {
-        const outerEnclosesComplement =
-          (outerCap.isNorth && outerCap.netWrappedLon < 0) ||
-          (!outerCap.isNorth && outerCap.netWrappedLon > 0);
-        if (outerEnclosesComplement && holeCap.cap > outerCap.cap) {
-          bandSolid = holeCap.cap - outerCap.cap;
-        } else {
-          bandSolid = outerCap.cap - holeCap.cap;
-        }
-      }
-    } else {
-      extraHolesSolid += holeCap.cap;
+    polarHoleCount++;
+    if (polarHoleCount === 1) {
+      singlePolarHole = holeCap;
     }
+    polarHolesSolid += holeCap.cap;
   }
 
-  const total = bandSolid - extraHolesSolid;
+  let bandSolid: number;
+  if (polarHoleCount === 1 && singlePolarHole !== null) {
+    if (
+      outerCap.hemi !== 0 &&
+      singlePolarHole.hemi !== 0 &&
+      outerCap.hemi !== singlePolarHole.hemi
+    ) {
+      bandSolid = FOUR_PI - outerCap.cap - singlePolarHole.cap;
+    } else {
+      const outerEnclosesComplement =
+        (outerCap.hemi === 1 && outerCap.netWrappedLon < 0) ||
+        (outerCap.hemi === -1 && outerCap.netWrappedLon > 0);
+      if (outerEnclosesComplement && singlePolarHole.cap > outerCap.cap) {
+        bandSolid = singlePolarHole.cap - outerCap.cap;
+      } else {
+        bandSolid = outerCap.cap - singlePolarHole.cap;
+      }
+    }
+  } else {
+    bandSolid = outerCap.cap - polarHolesSolid;
+  }
+
+  const total = bandSolid - nonPolarHolesSolid;
   return total <= 0 ? 0 : total * SPHERE_RADIUS_SQ;
 }
 
@@ -263,7 +274,14 @@ const PI_OVER_180 = Math.PI / 180;
 
 const TWO_PI = 2 * Math.PI;
 const FOUR_PI = 4 * Math.PI;
+const EQUATOR_CAP_EPS = 1e-12 * FOUR_PI;
 const SPHERE_RADIUS_SQ = earthRadius * earthRadius;
+
+interface PolarCapInfo {
+  cap: number;
+  hemi: 1 | -1 | 0;
+  netWrappedLon: number;
+}
 
 // Shortest signed longitude delta in [-180, 180], preserving +-180 edge signs.
 function wrapLonDeltaDeg(rawDelta: number): number {
@@ -313,28 +331,34 @@ function erikssonTotal(coords: Position[], n: number, flip: 1 | -1): number {
   return total;
 }
 
-// Unique smaller polar cap solid angle in [0, 2*pi] and which pole it encloses.
+// Unique smaller polar cap solid angle in [0, 2*pi] and hemisphere (+1 north, -1 south, 0 equator).
 function polarCapInfo(
   coords: Position[],
   n: number,
   netWrappedLon: number
-): { cap: number; isNorth: boolean; netWrappedLon: number } {
+): PolarCapInfo {
   const flip = ringFlip(coords, n);
   let raw = (netWrappedLon > 0 ? 1 : -1) * erikssonTotal(coords, n, flip);
   raw = raw < 0 ? ((raw % FOUR_PI) + FOUR_PI) % FOUR_PI : raw % FOUR_PI;
+  let cap: number;
+  let isNorth: boolean;
   if (raw > TWO_PI) {
-    return { cap: FOUR_PI - raw, isNorth: flip !== 1, netWrappedLon };
+    cap = FOUR_PI - raw;
+    isNorth = flip !== 1;
+  } else {
+    cap = raw;
+    isNorth = flip === 1;
   }
-  return { cap: raw, isNorth: flip === 1, netWrappedLon };
+  const hemi: 1 | -1 | 0 =
+    Math.abs(cap - TWO_PI) <= EQUATOR_CAP_EPS ? 0 : isNorth ? 1 : -1;
+  return { cap, hemi, netWrappedLon };
 }
 
+// Non-polar rings have winding number 0 around both poles, so Stokes' theorem on S^2 \ {N, S}
+// yields the exact solid angle in [0, 4*pi] directly without folding > 2*pi to the complement.
 function nonPolarSphereSolidAngle(coords: Position[], n: number): number {
   const flip = ringFlip(coords, n);
-  let wrapped = Math.abs(erikssonTotal(coords, n, flip)) % FOUR_PI;
-  if (wrapped > TWO_PI) {
-    wrapped = FOUR_PI - wrapped;
-  }
-  return wrapped;
+  return Math.min(Math.abs(erikssonTotal(coords, n, flip)), FOUR_PI);
 }
 
 /**

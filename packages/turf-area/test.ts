@@ -1028,3 +1028,286 @@ test("turf-area -- unwrapped polar rings and same-winding complement zonal bands
 
   t.end();
 });
+
+test("turf-area -- >2*pi non-polar antimeridian rings, commutative multi-polar holes, and equator mirror symmetry", (t) => {
+  // 1. >2*pi non-polar ring [-170..170]x[-80..80] (edges <= 110 deg) rotated +20 deg across +-180
+  const makeHugeRing = (
+    shiftDeg: number,
+    wrapTo180: boolean,
+    reverse = false
+  ): [number, number][] => {
+    const botLons = [-170, -60, 60, 170];
+    const topLons = [170, 60, -60, -170];
+    const norm = (x: number): number => {
+      if (!wrapTo180) return x;
+      const w = ((((x + 180) % 360) + 360) % 360) - 180;
+      return w === -180 && x > 0 ? 180 : w;
+    };
+    const ring: [number, number][] = [
+      ...botLons.map((x): [number, number] => [norm(x + shiftDeg), -80]),
+      ...topLons.map((x): [number, number] => [norm(x + shiftDeg), 80]),
+    ];
+    ring.push([ring[0][0], ring[0][1]]);
+    if (reverse) ring.reverse();
+    return ring;
+  };
+  // Exact GeographicLib Geodesic(6371008.8, 0) areas:
+  // huge3Seg = 478,306,849,783,635.6 m^2; hole [-40..40, -20..20] = 45,375,731,371,386.32 m^2
+  const expectedHugeSphere = 478306849783635.6;
+  const expectedHoleSphere = 45375731371386.32;
+  const expectedHugeWithHole = expectedHugeSphere - expectedHoleSphere;
+  const centerHole: [number, number][] = [
+    [-40, -20],
+    [-40, 20],
+    [40, 20],
+    [40, -20],
+    [-40, -20],
+  ];
+
+  const hugeCrossAmCcw = polygon([makeHugeRing(20, true, false)]);
+  const hugeCrossAmCw = polygon([makeHugeRing(20, true, true)]);
+  const hugeUnwrapCcw = polygon([makeHugeRing(180, false, false)]);
+  const hugeUnwrapCw = polygon([makeHugeRing(180, false, true)]);
+  const hugeCrossAmHoled = polygon([makeHugeRing(20, true, false), centerHole]);
+
+  for (const [label, feat, expected] of [
+    ["hugeCrossAM CCW", hugeCrossAmCcw, expectedHugeSphere],
+    ["hugeCrossAM CW", hugeCrossAmCw, expectedHugeSphere],
+    ["hugeUnwrap [10..350] CCW", hugeUnwrapCcw, expectedHugeSphere],
+    ["hugeUnwrap [10..350] CW", hugeUnwrapCw, expectedHugeSphere],
+    ["hugeCrossAM with hole", hugeCrossAmHoled, expectedHugeWithHole],
+  ] as const) {
+    const got = area(feat);
+    t.true(
+      Math.abs(got - expected) / expected < 1e-9,
+      `${label} preserves >2*pi non-polar area within 1e-9 (got ${got}, expected ${expected})`
+    );
+  }
+
+  // 2. Multi-polar-hole combination must be strictly order-independent and N-S symmetric
+  const ring30NCcw: [number, number][] = [
+    [0, 30],
+    [120, 30],
+    [-120, 30],
+    [0, 30],
+  ];
+  const ring30NCw: [number, number][] = [...ring30NCcw].reverse();
+  const ring30SCw: [number, number][] = [
+    [0, -30],
+    [-120, -30],
+    [120, -30],
+    [0, -30],
+  ];
+  const ring30SCcw: [number, number][] = [...ring30SCw].reverse();
+  const ring60NCw: [number, number][] = [
+    [0, 60],
+    [-120, 60],
+    [120, 60],
+    [0, 60],
+  ];
+  const ring60SCcw: [number, number][] = [
+    [0, -60],
+    [120, -60],
+    [-120, -60],
+    [0, -60],
+  ];
+  const ringEqCw: [number, number][] = [
+    [0, 0],
+    [-120, 0],
+    [120, 0],
+    [0, 0],
+  ];
+  const ringEqCcw: [number, number][] = [...ringEqCw].reverse();
+
+  const orderA = area(polygon([ring30NCcw, ring60NCw, ring60SCcw]));
+  const orderB = area(polygon([ring30NCcw, ring60SCcw, ring60NCw]));
+  t.equal(
+    orderA,
+    orderB,
+    `multi-polar-hole [30N, 60N, 60S] is strictly order-independent (${orderA} vs ${orderB})`
+  );
+  const mirrorOrderA = area(polygon([ring30SCw, ring60SCcw, ring60NCw]));
+  const mirrorOrderB = area(polygon([ring30SCw, ring60NCw, ring60SCcw]));
+  t.equal(
+    mirrorOrderA,
+    mirrorOrderB,
+    `south multi-polar-hole [30S, 60S, 60N] is strictly order-independent (${mirrorOrderA} vs ${mirrorOrderB})`
+  );
+  t.true(
+    Math.abs(orderA - mirrorOrderA) / orderA < 1e-12,
+    `north and south multi-polar-hole mirrors match within 1e-12 (${orderA} vs ${mirrorOrderA})`
+  );
+
+  // 3. Equator holes must be strictly N-S mirror symmetric
+  const expectedBandEq30 =
+    2 * Math.PI * earthRadius * earthRadius - 81213562422433.625;
+  t.equal(
+    area(polygon([ring30NCcw, ringEqCw])),
+    0,
+    "[30N CCW, 0 deg CW] oversized equator hole returns 0"
+  );
+  t.equal(
+    area(polygon([ring30SCw, ringEqCcw])),
+    0,
+    "exact N-S mirror [30S CW, 0 deg CCW] oversized equator hole also returns 0"
+  );
+  const compNorthEq = area(polygon([ring30NCw, ringEqCcw]));
+  const compSouthEq = area(polygon([ring30SCcw, ringEqCw]));
+  t.true(
+    Math.abs(compNorthEq - expectedBandEq30) / expectedBandEq30 < 1e-9 &&
+      Math.abs(compSouthEq - expectedBandEq30) / expectedBandEq30 < 1e-9 &&
+      Math.abs(compNorthEq - compSouthEq) / expectedBandEq30 < 1e-12,
+    `complement equator bands [30N CW, 0 CCW] and [30S CCW, 0 CW] are symmetric (${compNorthEq} vs ${compSouthEq})`
+  );
+  const eqOuterN = area(polygon([ringEqCcw, ring30NCw]));
+  const eqOuterS = area(polygon([ringEqCw, ring30SCcw]));
+  t.true(
+    Math.abs(eqOuterN - expectedBandEq30) / expectedBandEq30 < 1e-9 &&
+      Math.abs(eqOuterS - expectedBandEq30) / expectedBandEq30 < 1e-9 &&
+      Math.abs(eqOuterN - eqOuterS) / expectedBandEq30 < 1e-12,
+    `equator-outer bands [0 CCW, 30N CW] and [0 CW, 30S CCW] are symmetric (${eqOuterN} vs ${eqOuterS})`
+  );
+
+  t.end();
+});
+
+test("turf-area -- near-full-globe / full-globe 4*pi wrap guard and near-equator deadband alignment", (t) => {
+  const fullSphereArea = 4 * Math.PI * earthRadius * earthRadius;
+  const makeNearFullRing = (
+    lons: number[],
+    lat: number,
+    reverse = false
+  ): [number, number][] => {
+    const ring: [number, number][] = [
+      ...lons.map((x): [number, number] => [x, -lat]),
+      ...[...lons].reverse().map((x): [number, number] => [x, lat]),
+    ];
+    ring.push([ring[0][0], ring[0][1]]);
+    if (reverse) ring.reverse();
+    return ring;
+  };
+
+  // 1. Strictly interior near-full-globe antimeridian polygons (4*pi and 4*pi + ULP must not wrap via % FOUR_PI)
+  const nearFullLons9 = [
+    -159.99999999999997, -120, -80, -40, 0, 40, 80, 120, 160,
+    -160.00000000000003,
+  ];
+  const nearFullLons16: number[] = [-159.99999999999997];
+  for (let i = 1; i < 16; i++) {
+    let lon = -160 + (i * 360) / 16;
+    if (lon > 180) lon -= 360;
+    nearFullLons16.push(lon);
+  }
+  nearFullLons16.push(-160.00000000000003);
+
+  for (const [label, lons] of [
+    [
+      "near-full-globe 9-seg [-159.99999999999997..80..-160.00000000000003]",
+      nearFullLons9,
+    ],
+    ["near-full-globe 16-seg (4*pi + ULP)", nearFullLons16],
+  ] as const) {
+    const ccwArea = area(
+      polygon([makeNearFullRing([...lons], 89.99999999999999, false)])
+    );
+    const cwArea = area(
+      polygon([makeNearFullRing([...lons], 89.99999999999999, true)])
+    );
+    t.true(
+      Math.abs(ccwArea - fullSphereArea) / fullSphereArea < 1e-12,
+      `${label} CCW matches ~5.100659e14 m^2 (got ${ccwArea})`
+    );
+    t.true(
+      Math.abs(cwArea - fullSphereArea) / fullSphereArea < 1e-12,
+      `${label} CW matches ~5.100659e14 m^2 (got ${cwArea})`
+    );
+  }
+
+  // 2. Full-globe [0..360] masks (4-seg & 6-seg) and full-globe-with-hole masks
+  const world360_4seg = makeNearFullRing([0, 90, 180, 270, 360], 90, false);
+  const world360_6seg = makeNearFullRing(
+    [0, 60, 120, 180, 240, 300, 360],
+    90,
+    false
+  );
+  const world180_4seg = makeNearFullRing([-180, -90, 0, 90, 180], 90, false);
+  const hole10x20: [number, number][] = [
+    [10, -10],
+    [10, 10],
+    [20, 10],
+    [20, -10],
+    [10, -10],
+  ];
+  // Exact GeographicLib Geodesic(6371008.8, 0) area of full sphere minus [10..20]x[-10..10] hole
+  const expectedWorldWithHole = 507599472494933.2;
+
+  for (const [label, ring] of [
+    ["world_360_4seg", world360_4seg],
+    ["world_360_4seg CW", [...world360_4seg].reverse()],
+    ["world_360_6seg", world360_6seg],
+    ["world_180_4seg", world180_4seg],
+  ] as const) {
+    const got = area(polygon([ring]));
+    t.true(
+      Math.abs(got - fullSphereArea) / fullSphereArea < 1e-12,
+      `${label} equals full sphere area (got ${got})`
+    );
+  }
+
+  for (const [label, ring] of [
+    ["world_360_4seg + hole", world360_4seg],
+    ["world_360_6seg + hole", world360_6seg],
+  ] as const) {
+    const got = area(polygon([ring, hole10x20]));
+    t.true(
+      Math.abs(got - expectedWorldWithHole) / expectedWorldWithHole < 1e-9,
+      `${label} equals ~5.076e14 m^2 within 1e-9 (got ${got}, expected ${expectedWorldWithHole})`
+    );
+  }
+
+  // 3. Near-equator lat = -5e-11 hole must align with oracle eq_eps = 1e-12 * area0 (EQUATOR_CAP_EPS = 1e-12 * FOUR_PI)
+  const ring30NCcw: [number, number][] = [
+    [0, 30],
+    [120, 30],
+    [-120, 30],
+    [0, 30],
+  ];
+  const ring30NCw: [number, number][] = [...ring30NCcw].reverse();
+  const ring30SCw: [number, number][] = [
+    [0, -30],
+    [-120, -30],
+    [120, -30],
+    [0, -30],
+  ];
+  const ringNearEqNegCw: [number, number][] = [
+    [0, -5e-11],
+    [-120, -5e-11],
+    [120, -5e-11],
+    [0, -5e-11],
+  ];
+  const ringNearEqPosCcw: [number, number][] = [
+    [0, 5e-11],
+    [120, 5e-11],
+    [-120, 5e-11],
+    [0, 5e-11],
+  ];
+  t.equal(
+    area(polygon([ring30NCcw, ringNearEqNegCw])),
+    0,
+    "[30N CCW, -5e-11 CW] near-equator hole returns 0 (aligned with oracle hemi=0)"
+  );
+  t.equal(
+    area(polygon([ring30SCw, ringNearEqPosCcw])),
+    0,
+    "[30S CW, +5e-11 CCW] N-S mirror near-equator hole also returns 0"
+  );
+  const expectedBandEq30 =
+    2 * Math.PI * earthRadius * earthRadius - 81213562422433.625;
+  const compNearEq = area(polygon([ring30NCw, [...ringNearEqNegCw].reverse()]));
+  t.true(
+    Math.abs(compNearEq - expectedBandEq30) / expectedBandEq30 < 1e-9,
+    `[30N CW, -5e-11 CCW] complement band stays accurate (${compNearEq})`
+  );
+
+  t.end();
+});
