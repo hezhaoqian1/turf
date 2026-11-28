@@ -20,6 +20,9 @@ type GeoJSONInput =
 
 type Inspection = { hasValidCoord: boolean; needsSanitize: boolean };
 
+// Higham floating-point rounding bound for shoelace collinearity and zero-area checks (~1.42e-14).
+const COLLINEAR_EPS = 64 * Number.EPSILON;
+
 function isValidPos(c: unknown): c is Position {
   return (
     Array.isArray(c) && typeof c[0] === "number" && typeof c[1] === "number"
@@ -50,6 +53,7 @@ function ringMoments(
   let sixMx = 0;
   let sixMy = 0;
   let absAreaSum = 0;
+  let coordErrScale = 0;
 
   for (let i = 0; i < edgeCount; i++) {
     const pi = ring[i];
@@ -64,15 +68,25 @@ function ringMoments(
     const a = xi * yj - xj * yi;
     twoArea += a;
     absAreaSum += Math.abs(xi * yj) + Math.abs(xj * yi);
+    coordErrScale +=
+      (Math.abs(pi[0]) + Math.abs(pj[0])) * Math.abs(yj - yi) +
+      (Math.abs(pi[1]) + Math.abs(pj[1])) * Math.abs(xj - xi);
     sixMx += (xi + xj) * a;
     sixMy += (yi + yj) * a;
   }
 
-  return { twoArea, sixMx, sixMy, absAreaSum };
+  return {
+    twoArea,
+    sixMx,
+    sixMy,
+    absAreaSum: Math.max(absAreaSum, coordErrScale),
+  };
 }
 
 // Computes winding-invariant net (2*area, 6*Mx, 6*My) of a polygon with holes
 // (exterior ring added as positive mass; all holes subtracted regardless of winding).
+// Each hole is integrated around its own first vertex and shifted via the parallel-axis
+// identity so small eccentric holes keep full precision and are never dropped as noise.
 function polygonMoments(
   rings: Position[][],
   tx: number,
@@ -89,14 +103,26 @@ function polygonMoments(
   let absAreaSum = Math.max(netTwoArea, outer.absAreaSum);
 
   for (let r = 1; r < rings.length; r++) {
-    const hole = ringMoments(rings[r], tx, ty);
-    if (!(Math.abs(hole.twoArea) > hole.absAreaSum * 1e-12)) continue;
+    const holeRing = rings[r];
+    if (
+      !Array.isArray(holeRing) ||
+      holeRing.length < 3 ||
+      !isValidPos(holeRing[0])
+    ) {
+      continue;
+    }
+    const [htx, hty] = holeRing[0];
+    if (!Number.isFinite(htx) || !Number.isFinite(hty)) continue;
+    const hole = ringMoments(holeRing, htx, hty);
+    if (!(Math.abs(hole.twoArea) > hole.absAreaSum * COLLINEAR_EPS)) continue;
     const holeSign = hole.twoArea < 0 ? -1 : 1;
     const holeAbsTwoArea = holeSign * hole.twoArea;
+    const holeSixMxRel = hole.sixMx + 3 * hole.twoArea * (htx - tx);
+    const holeSixMyRel = hole.sixMy + 3 * hole.twoArea * (hty - ty);
     absAreaSum += hole.absAreaSum;
     netTwoArea -= holeAbsTwoArea;
-    netSixMx -= holeSign * hole.sixMx;
-    netSixMy -= holeSign * hole.sixMy;
+    netSixMx -= holeSign * holeSixMxRel;
+    netSixMy -= holeSign * holeSixMyRel;
   }
 
   return { twoArea: netTwoArea, sixMx: netSixMx, sixMy: netSixMy, absAreaSum };
@@ -267,7 +293,8 @@ function centerOfMass<P extends GeoJsonProperties = GeoJsonProperties>(
 
       if (rings.length === 1) {
         const m = ringMoments(rings[0], tx, ty);
-        if (!(Math.abs(m.twoArea) > m.absAreaSum * 1e-12)) return centre;
+        if (!(Math.abs(m.twoArea) > m.absAreaSum * COLLINEAR_EPS))
+          return centre;
         const areaFactor = 1 / (6 * (m.twoArea * 0.5));
         const cx = tx + areaFactor * m.sixMx;
         const cy = ty + areaFactor * m.sixMy;
@@ -279,7 +306,7 @@ function centerOfMass<P extends GeoJsonProperties = GeoJsonProperties>(
       // Multi-ring polygon with holes: integrate each ring independently and
       // subtract all hole moments regardless of hole winding order.
       const m = polygonMoments(rings, tx, ty);
-      if (!(m.twoArea > m.absAreaSum * 1e-12)) return centre;
+      if (!(m.twoArea > m.absAreaSum * COLLINEAR_EPS)) return centre;
       const invThreeArea = 1 / (3 * m.twoArea);
       const cx = tx + m.sixMx * invThreeArea;
       const cy = ty + m.sixMy * invThreeArea;
@@ -312,7 +339,7 @@ function centerOfMass<P extends GeoJsonProperties = GeoJsonProperties>(
         const [ltx, lty] = poly[0][0];
         if (!Number.isFinite(ltx) || !Number.isFinite(lty)) continue;
         const m = polygonMoments(poly, ltx, lty);
-        if (!(m.twoArea > m.absAreaSum * 1e-12)) continue;
+        if (!(m.twoArea > m.absAreaSum * COLLINEAR_EPS)) continue;
         const polyArea = m.twoArea * 0.5;
         const invThreeArea = 1 / (3 * m.twoArea);
         const pcx = ltx + m.sixMx * invThreeArea;
@@ -324,7 +351,7 @@ function centerOfMass<P extends GeoJsonProperties = GeoJsonProperties>(
         weightedY += polyArea * (pcy - ty);
       }
 
-      if (!(totalArea > totalAbsArea * 1e-12)) return centre;
+      if (!(totalArea > totalAbsArea * COLLINEAR_EPS)) return centre;
       const cx = tx + weightedX / totalArea;
       const cy = ty + weightedY / totalArea;
       return Number.isFinite(cx) && Number.isFinite(cy)

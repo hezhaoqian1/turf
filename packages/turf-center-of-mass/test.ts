@@ -774,3 +774,254 @@ test("center-of-mass -- #5B empty collections/geometries and collinear single-ri
 
   t.end();
 });
+
+test("center-of-mass -- eccentric micro-hole precision and thin 45-degree wedge non-collinearity", (t) => {
+  const outer100 = [
+    [0, 0],
+    [100, 0],
+    [100, 100],
+    [0, 100],
+    [0, 0],
+  ];
+  const regularRing = (
+    cx: number,
+    cy: number,
+    r: number,
+    n: number,
+    cw: boolean
+  ): number[][] => {
+    const ring: number[][] = [];
+    for (let i = 0; i < n; i++) {
+      const angle = (cw ? -1 : 1) * ((2 * Math.PI * i) / n);
+      ring.push([cx + r * Math.cos(angle), cy + r * Math.sin(angle)]);
+    }
+    ring.push([ring[0][0], ring[0][1]]);
+    return ring;
+  };
+
+  // 1. [0,100]^2 MultiPolygon & Polygon with eccentric 128-gon lake hole at (90, 90), r = 0.0005 deg
+  const lakeRadius = 0.0005;
+  const lakeSides = 128;
+  const lakeHoleCw = regularRing(90, 90, lakeRadius, lakeSides, true);
+  const lakeHoleCcw = regularRing(90, 90, lakeRadius, lakeSides, false);
+  const lakeArea =
+    0.5 *
+    lakeSides *
+    lakeRadius *
+    lakeRadius *
+    Math.sin((2 * Math.PI) / lakeSides);
+  const expectedLakeCoord = (10000 * 50 - lakeArea * 90) / (10000 - lakeArea);
+
+  const mpLakeCw = multiPolygon([[outer100, lakeHoleCw]]);
+  const [mpLx, mpLy] = centerOfMass(mpLakeCw).geometry.coordinates;
+  t.true(
+    Math.abs(mpLx - 50) > 1e-9 &&
+      Math.abs(mpLy - 50) > 1e-9 &&
+      Math.abs(mpLx - expectedLakeCoord) < 1e-12 &&
+      Math.abs(mpLy - expectedLakeCoord) < 1e-12,
+    `MultiPolygon with eccentric (90,90) r=0.0005 128-gon lake hole shifts precisely from [50,50] to [${expectedLakeCoord}, ${expectedLakeCoord}] (got [${mpLx}, ${mpLy}])`
+  );
+
+  const polyLakeCw = polygon([outer100, lakeHoleCw]);
+  const [pLx, pLy] = centerOfMass(polyLakeCw).geometry.coordinates;
+  t.true(
+    Math.abs(pLx - 50) > 1e-9 &&
+      Math.abs(pLy - 50) > 1e-9 &&
+      Math.abs(pLx - expectedLakeCoord) < 1e-12 &&
+      Math.abs(pLy - expectedLakeCoord) < 1e-12,
+    `Polygon with eccentric (90,90) r=0.0005 128-gon lake hole shifts precisely from [50,50] to [${expectedLakeCoord}, ${expectedLakeCoord}] (got [${pLx}, ${pLy}])`
+  );
+
+  // 2. Polygon with 2 holes: dense large hole at (10,10) + eccentric small lake hole at (90,90)
+  //    Dense large hole pulls vertex centroid near (11,11), ~79 deg from the (90,90) hole,
+  //    reproducing the silent-drop bug on Polygon as well as MultiPolygon without local hole origin.
+  const largeHoleRadius = 5;
+  const largeHoleSides = 8192;
+  const largeHoleAt10 = regularRing(
+    10,
+    10,
+    largeHoleRadius,
+    largeHoleSides,
+    true
+  );
+  const largeHoleArea =
+    0.5 *
+    largeHoleSides *
+    largeHoleRadius *
+    largeHoleRadius *
+    Math.sin((2 * Math.PI) / largeHoleSides);
+  const noSmallCoord =
+    (10000 * 50 - largeHoleArea * 10) / (10000 - largeHoleArea);
+  const expectedTwoHoleCoord =
+    (10000 * 50 - largeHoleArea * 10 - lakeArea * 90) /
+    (10000 - largeHoleArea - lakeArea);
+  const twoHolePoly = polygon([outer100, largeHoleAt10, lakeHoleCw]);
+  const [thx, thy] = centerOfMass(twoHolePoly).geometry.coordinates;
+  t.true(
+    Math.abs(thx - noSmallCoord) > 1e-9 &&
+      Math.abs(thy - noSmallCoord) > 1e-9 &&
+      Math.abs(thx - expectedTwoHoleCoord) < 1e-12 &&
+      Math.abs(thy - expectedTwoHoleCoord) < 1e-12,
+    `Polygon with large hole at (10,10) + eccentric small hole at (90,90) preserves exact small-hole contribution [${expectedTwoHoleCoord}, ${expectedTwoHoleCoord}] (got [${thx}, ${thy}])`
+  );
+
+  // 3. Valid 4-vertex 45-degree thin wedge (h = 1e-11) must compute area COM near [200/3, 200/3], never fall back to [74.75, 74.75]
+  const h = 1e-11;
+  const thinWedge = polygon([
+    [
+      [0, 0],
+      [99 - h, 99 + h],
+      [100 - h, 100 + h],
+      [100 + h, 100 - h],
+      [0, 0],
+    ],
+  ]);
+  const [wx, wy] = centerOfMass(thinWedge).geometry.coordinates;
+  t.true(
+    Math.abs(wx - 200 / 3) < 1e-2 && Math.abs(wy - 200 / 3) < 1e-2,
+    `4-vertex 45-degree thin wedge (h=1e-11) computes area COM near [200/3, 200/3] (got [${wx}, ${wy}])`
+  );
+
+  // 4. Non-regression locks: collinear slanted polygon & reversed-winding (CW vs CCW) eccentric hole parity
+  const slantedCollinear = polygon([
+    [
+      [0.3, 0.7],
+      [30.3, 10.7],
+      [90.3, 30.7],
+      [60.3, 20.7],
+      [0.3, 0.7],
+    ],
+  ]);
+  const [scx, scy] = centerOfMass(slantedCollinear).geometry.coordinates;
+  const [expScx, expScy] = centroid(slantedCollinear).geometry.coordinates;
+  t.true(
+    Math.abs(scx - expScx) < 1e-12 && Math.abs(scy - expScy) < 1e-12,
+    `non-regression lock: slanted collinear polygon falls back cleanly to centroid [${expScx}, ${expScy}] (got [${scx}, ${scy}])`
+  );
+
+  const [mpCcwX, mpCcwY] = centerOfMass(multiPolygon([[outer100, lakeHoleCcw]]))
+    .geometry.coordinates;
+  t.true(
+    Math.abs(mpCcwX - mpLx) < 1e-12 &&
+      Math.abs(mpCcwY - mpLy) < 1e-12 &&
+      Math.abs(mpCcwX - expectedLakeCoord) < 1e-12 &&
+      Math.abs(mpCcwY - expectedLakeCoord) < 1e-12,
+    `non-regression lock: MultiPolygon CW vs CCW eccentric lake hole agree (CW=[${mpLx}, ${mpLy}], CCW=[${mpCcwX}, ${mpCcwY}])`
+  );
+
+  const [pCcwX, pCcwY] = centerOfMass(polygon([outer100, lakeHoleCcw])).geometry
+    .coordinates;
+  t.true(
+    Math.abs(pCcwX - pLx) < 1e-12 &&
+      Math.abs(pCcwY - pLy) < 1e-12 &&
+      Math.abs(pCcwX - expectedLakeCoord) < 1e-12 &&
+      Math.abs(pCcwY - expectedLakeCoord) < 1e-12,
+    `non-regression lock: Polygon CW vs CCW eccentric lake hole agree (CW=[${pLx}, ${pLy}], CCW=[${pCcwX}, ${pCcwY}])`
+  );
+
+  t.end();
+});
+
+test("center-of-mass -- WGS84 decimal collinear polygons and holes", (t) => {
+  const sf5Ring = [
+    [-122.44, 37.75],
+    [-122.43, 37.76],
+    [-122.42, 37.77],
+    [-122.41, 37.78],
+    [-122.4, 37.79],
+    [-122.44, 37.75],
+  ];
+  const sf5 = polygon([sf5Ring]);
+  const sfRes = centerOfMass(sf5);
+  const [sfx, sfy] = sfRes.geometry.coordinates;
+  t.true(
+    sfx >= -122.44 &&
+      sfx <= -122.4 &&
+      sfy >= 37.75 &&
+      sfy <= 37.79 &&
+      Math.abs(sfx - -122.42) < 1e-12 &&
+      Math.abs(sfy - 37.77) < 1e-12,
+    `SF 5-vertex 45-degree collinear polygon falls back to [-122.42, 37.77] within BBox (got [${sfx}, ${sfy}])`
+  );
+  t.deepEqual(
+    sfRes,
+    centroid(sf5),
+    "SF 5-vertex collinear polygon matches centroid exactly"
+  );
+
+  const tokyo8Ring: number[][] = [];
+  for (let k = 0; k <= 7; k++) {
+    tokyo8Ring.push([139.69 + 0.001 * k, 35.68 + 0.007 * k]);
+  }
+  tokyo8Ring.push([tokyo8Ring[0][0], tokyo8Ring[0][1]]);
+  const tokyo8 = polygon([tokyo8Ring]);
+  const tokyoRes = centerOfMass(tokyo8);
+  const [tkx, tky] = tokyoRes.geometry.coordinates;
+  t.true(
+    tkx >= 139.69 &&
+      tkx <= 139.697 &&
+      tky >= 35.68 &&
+      tky <= 35.729 &&
+      Math.abs(tkx - 139.6935) < 1e-12 &&
+      Math.abs(tky - 35.7045) < 1e-12,
+    `Tokyo 8-vertex 1:7 collinear polygon falls back to [139.6935, 35.7045] within BBox (got [${tkx}, ${tky}])`
+  );
+  t.deepEqual(
+    tokyoRes,
+    centroid(tokyo8),
+    "Tokyo 8-vertex collinear polygon matches centroid exactly"
+  );
+
+  const translatedRing = [
+    [100.1, 40.2],
+    [100.4, 40.3],
+    [100.7, 40.4],
+    [101.0, 40.5],
+    [100.1, 40.2],
+  ];
+  const translated = polygon([translatedRing]);
+  const transRes = centerOfMass(translated);
+  const [trx, tryCoord] = transRes.geometry.coordinates;
+  t.true(
+    trx >= 100.1 &&
+      trx <= 101.0 &&
+      tryCoord >= 40.2 &&
+      tryCoord <= 40.5 &&
+      Math.abs(trx - 100.55) < 1e-12 &&
+      Math.abs(tryCoord - 40.35) < 1e-12,
+    `Translated [100.1,40.2]..[101.0,40.5] collinear polygon falls back to [100.55, 40.35] (got [${trx}, ${tryCoord}])`
+  );
+  t.deepEqual(
+    transRes,
+    centroid(translated),
+    "Translated collinear polygon matches centroid exactly"
+  );
+
+  const outerSfRect = [
+    [-123, 37],
+    [-122, 37],
+    [-122, 38],
+    [-123, 38],
+    [-123, 37],
+  ];
+  const outerOnly = centerOfMass(polygon([outerSfRect]));
+  const [ox, oy] = outerOnly.geometry.coordinates;
+  const [hx, hy] = centerOfMass(polygon([outerSfRect, sf5Ring])).geometry
+    .coordinates;
+  t.true(
+    Math.abs(hx - -122.5) < 1e-12 &&
+      Math.abs(hy - 37.5) < 1e-12 &&
+      Math.abs(hx - ox) < 1e-12 &&
+      Math.abs(hy - oy) < 1e-12,
+    `SF collinear hole inside large rectangle is ignored with unchanged COM [-122.5, 37.5] (got [${hx}, ${hy}])`
+  );
+
+  const allCollinearMp = multiPolygon([[tokyo8Ring], [sf5Ring]]);
+  t.deepEqual(
+    centerOfMass(allCollinearMp),
+    centroid(allCollinearMp),
+    "All-collinear multiPolygon([[tokyo8], [sf5]]) falls back to centroid"
+  );
+
+  t.end();
+});
