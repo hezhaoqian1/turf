@@ -495,3 +495,151 @@ test("turf-area -- polar caps, concentric polar annulus, and antimeridian seam/r
 
   t.end();
 });
+
+test("turf-area -- cross-equator zonal bands, south micro polar cap, and exact antimeridian geodesics", (t) => {
+  const makeLatRing = (lat: number, reverse = false): [number, number][] => {
+    const ring: [number, number][] = [];
+    for (let k = 0; k < 36; k++) {
+      ring.push([-180 + (360 * k) / 36, lat]);
+    }
+    ring.push([-180, lat]);
+    if (reverse) {
+      ring.reverse();
+    }
+    return ring;
+  };
+
+  // Exact GeographicLib Geodesic(earthRadius=6371008.8, f=0) areas for 36-vertex geodesic rings:
+  // #1a Symmetric cross-equator zonal band [-10, +10] (CCW -10 outer + CW +10 hole)
+  const expectedBandM10P10 = 88790705205789.25;
+  const bandM10P10 = polygon([makeLatRing(-10, false), makeLatRing(10, true)]);
+  const areaBandM10P10 = area(bandM10P10);
+  t.true(
+    Math.abs(areaBandM10P10 - expectedBandM10P10) / expectedBandM10P10 < 1e-9,
+    `#1a symmetric cross-equator band [-10,+10] matches Geodesic sphere within 1e-9 (got ${areaBandM10P10}, expected ${expectedBandM10P10})`
+  );
+
+  // #1b Asymmetric cross-equator zonal bands [-10, +20] and [-20, +10]
+  const expectedBandAsym = 131817768545645.84;
+  const bandM10P20 = polygon([makeLatRing(-10, false), makeLatRing(20, true)]);
+  const bandM20P10 = polygon([makeLatRing(-20, false), makeLatRing(10, true)]);
+  const areaBandM10P20 = area(bandM10P20);
+  const areaBandM20P10 = area(bandM20P10);
+  t.true(
+    Math.abs(areaBandM10P20 - expectedBandAsym) / expectedBandAsym < 1e-9,
+    `#1b asymmetric cross-equator band [-10,+20] matches Geodesic sphere within 1e-9 (got ${areaBandM10P20}, expected ${expectedBandAsym})`
+  );
+  t.true(
+    Math.abs(areaBandM20P10 - expectedBandAsym) / expectedBandAsym < 1e-9,
+    `#1b asymmetric cross-equator band [-20,+10] matches Geodesic sphere within 1e-9 (got ${areaBandM20P10}, expected ${expectedBandAsym})`
+  );
+
+  // #1c Reversed-winding (CW +10 outer + CCW -10 hole) and same-winding (CCW -10 outer + CCW +10 hole)
+  const bandRev = polygon([makeLatRing(10, true), makeLatRing(-10, false)]);
+  const bandSameWinding = polygon([
+    makeLatRing(-10, false),
+    makeLatRing(10, false),
+  ]);
+  const areaBandRev = area(bandRev);
+  const areaBandSameWinding = area(bandSameWinding);
+  t.true(
+    Math.abs(areaBandRev - expectedBandM10P10) / expectedBandM10P10 < 1e-9,
+    `#1c reversed-winding band [+10 CW, -10 CCW] matches Geodesic sphere within 1e-9 (got ${areaBandRev}, expected ${expectedBandM10P10})`
+  );
+  t.true(
+    Math.abs(areaBandSameWinding - expectedBandM10P10) / expectedBandM10P10 <
+      1e-9,
+    `#1c same-winding band [-10 CCW, +10 CCW] matches Geodesic sphere within 1e-9 (got ${areaBandSameWinding}, expected ${expectedBandM10P10})`
+  );
+
+  // #1d Southern hemisphere complementary zonal band [-50, -10]
+  const expectedBandM50M10 = 151176196627964.75;
+  const bandSouthComp = polygon([
+    makeLatRing(-50, false),
+    makeLatRing(-10, true),
+  ]);
+  const bandSouthStd = polygon([
+    makeLatRing(-10, true),
+    makeLatRing(-50, false),
+  ]);
+  const areaSouthComp = area(bandSouthComp);
+  const areaSouthStd = area(bandSouthStd);
+  t.true(
+    Math.abs(areaSouthComp - expectedBandM50M10) / expectedBandM50M10 < 1e-9,
+    `#1d south complementary band [-50 CCW, -10 CW] matches Geodesic sphere within 1e-9 (got ${areaSouthComp}, expected ${expectedBandM50M10})`
+  );
+  t.true(
+    Math.abs(areaSouthStd - expectedBandM50M10) / expectedBandM50M10 < 1e-9,
+    `#1d south standard band [-10 CW, -50 CCW] matches Geodesic sphere within 1e-9 (got ${areaSouthStd}, expected ${expectedBandM50M10})`
+  );
+  t.true(
+    Math.abs(areaSouthComp - areaSouthStd) / expectedBandM50M10 < 1e-12,
+    `#1d south complementary and standard bands agree within 1e-12 (${areaSouthComp} vs ${areaSouthStd})`
+  );
+
+  // #1e South pole 11cm micro polar cap (-89.999999S) CW & CCW without +4*pi cancellation
+  const southNanoCcw = polygon([
+    [
+      [0, -89.999999],
+      [120, -89.999999],
+      [-120, -89.999999],
+      [0, -89.999999],
+    ],
+  ]);
+  const southNanoCw = polygon([
+    [
+      [0, -89.999999],
+      [-120, -89.999999],
+      [120, -89.999999],
+      [0, -89.999999],
+    ],
+  ]);
+  const expectedSouthNano = 0.0160617564;
+  const southNanoAreaCcw = area(southNanoCcw);
+  const southNanoAreaCw = area(southNanoCw);
+  t.true(
+    Number.isFinite(southNanoAreaCcw) &&
+      Math.abs(southNanoAreaCcw - expectedSouthNano) / expectedSouthNano < 1e-4,
+    `#1e -89.999999S 11cm south polar cap stays accurate without +4*pi cancellation (got ${southNanoAreaCcw})`
+  );
+  t.true(
+    Number.isFinite(southNanoAreaCw) &&
+      Math.abs(southNanoAreaCcw - southNanoAreaCw) / expectedSouthNano < 1e-12,
+    `#1e -89.999999S south polar cap CW and CCW match within 1e-12 (${southNanoAreaCcw} vs ${southNanoAreaCw})`
+  );
+
+  // #4A High-latitude wide-span antimeridian triangle (exact geodesic vs CD +63% overshoot)
+  const highLatAmTri = polygon([
+    [
+      [100, 80],
+      [-100, 80],
+      [180, 85],
+      [100, 80],
+    ],
+  ]);
+  const expectedHighLatTri = 396295244069.56;
+  const areaHighLatTri = area(highLatAmTri);
+  t.true(
+    Math.abs(areaHighLatTri - expectedHighLatTri) / expectedHighLatTri < 1e-9,
+    `#4A high-lat wide antimeridian triangle matches Geodesic sphere within 1e-9 (got ${areaHighLatTri}, expected ${expectedHighLatTri})`
+  );
+
+  // #4B Mid-latitude antimeridian rectangle (exact geodesic < 1e-6 vs CD ~2e-4 error)
+  const midLatAmRect = polygon([
+    [
+      [178, 40],
+      [-178, 40],
+      [-178, 45],
+      [178, 45],
+      [178, 40],
+    ],
+  ]);
+  const expectedMidLatRect = 182233943633.07;
+  const areaMidLatRect = area(midLatAmRect);
+  t.true(
+    Math.abs(areaMidLatRect - expectedMidLatRect) / expectedMidLatRect < 1e-6,
+    `#4B mid-lat antimeridian rect matches Geodesic sphere within 1e-6 (got ${areaMidLatRect}, expected ${expectedMidLatRect})`
+  );
+
+  t.end();
+});

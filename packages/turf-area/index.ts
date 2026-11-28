@@ -75,15 +75,180 @@ function calculateArea(geom: Geometry | null): number {
   return 0;
 }
 
-function polygonArea(coords: Position[][]): number {
-  let total = 0;
-  if (coords && coords.length > 0) {
-    total += Math.abs(ringArea(coords[0]));
-    for (let i = 1; i < coords.length; i++) {
-      total -= Math.abs(ringArea(coords[i]));
+interface RingMeta {
+  coords: Position[];
+  n: number;
+  allInGeoRange: boolean;
+  hasAntimeridianJump: boolean;
+  isPolar: boolean;
+  crossesAntimeridian: boolean;
+  netWrappedLon: number;
+}
+
+function analyzeRing(coords: Position[]): RingMeta {
+  if (!coords || coords.length < 4) {
+    return {
+      coords,
+      n: 0,
+      allInGeoRange: false,
+      hasAntimeridianJump: false,
+      isPolar: false,
+      crossesAntimeridian: false,
+      netWrappedLon: 0,
+    };
+  }
+  const last = coords.length - 1;
+  const isClosed =
+    coords[0][0] === coords[last][0] && coords[0][1] === coords[last][1];
+  const n = isClosed ? last : coords.length;
+
+  let allGeo360 = true;
+  let allInGeoRange = true;
+  let hasAntimeridianJump = false;
+  let netWrappedLon = 0;
+  let unwrappedLon = coords[0][0];
+  let minLon = unwrappedLon;
+  let maxLon = unwrappedLon;
+
+  for (let i = 0; i < n; i++) {
+    const curr = coords[i];
+    const currLon = curr[0];
+    const currLat = curr[1];
+    if (
+      !Number.isFinite(currLon) ||
+      !Number.isFinite(currLat) ||
+      Math.abs(currLon) > 360 ||
+      Math.abs(currLat) > 90
+    ) {
+      allGeo360 = false;
+      allInGeoRange = false;
+      break;
+    }
+    const next = coords[i + 1 === n ? 0 : i + 1];
+    const nextLon = next[0];
+    if (!Number.isFinite(nextLon) || Math.abs(nextLon) > 360) {
+      allGeo360 = false;
+      allInGeoRange = false;
+      break;
+    }
+    if (Math.abs(currLon) > 180 || Math.abs(nextLon) > 180) {
+      allInGeoRange = false;
+    }
+
+    const rawDelta = nextLon - currLon;
+    let delta = rawDelta;
+    if (Math.abs(currLon) <= 180 && Math.abs(nextLon) <= 180) {
+      if (rawDelta > 180) {
+        hasAntimeridianJump = true;
+        delta = rawDelta - 360;
+      } else if (rawDelta < -180) {
+        hasAntimeridianJump = true;
+        delta = rawDelta + 360;
+      }
+    }
+    netWrappedLon += delta;
+    if (i + 1 < n) {
+      unwrappedLon += delta;
+      if (unwrappedLon < minLon) minLon = unwrappedLon;
+      if (unwrappedLon > maxLon) maxLon = unwrappedLon;
     }
   }
-  return total < 0 ? 0 : total;
+
+  const isPolar = allInGeoRange && Math.abs(netWrappedLon) > 180;
+  const crossesAntimeridian =
+    allGeo360 &&
+    ((minLon < 180 && maxLon > 180) || (minLon < -180 && maxLon > -180));
+
+  return {
+    coords,
+    n,
+    allInGeoRange,
+    hasAntimeridianJump,
+    isPolar,
+    crossesAntimeridian,
+    netWrappedLon,
+  };
+}
+
+function polygonArea(coords: Position[][]): number {
+  if (!coords || coords.length === 0) {
+    return 0;
+  }
+  const outer = analyzeRing(coords[0]);
+  if (outer.n === 0) {
+    return 0;
+  }
+
+  const rings: RingMeta[] = [outer];
+  let needsExactSphere = outer.isPolar || outer.crossesAntimeridian;
+  for (let i = 1; i < coords.length; i++) {
+    const hole = analyzeRing(coords[i]);
+    rings.push(hole);
+    if (hole.isPolar || hole.crossesAntimeridian) {
+      needsExactSphere = true;
+    }
+  }
+
+  if (!needsExactSphere) {
+    let total = Math.abs(chamberlainDuquetteRingArea(outer));
+    for (let i = 1; i < rings.length; i++) {
+      if (rings[i].n > 0) {
+        total -= Math.abs(chamberlainDuquetteRingArea(rings[i]));
+      }
+    }
+    return total < 0 ? 0 : total;
+  }
+
+  if (!outer.isPolar) {
+    let total = nonPolarSphereSolidAngle(outer.coords, outer.n);
+    for (let i = 1; i < rings.length; i++) {
+      const hole = rings[i];
+      if (hole.n === 0) continue;
+      total -= hole.isPolar
+        ? polarCapInfo(hole.coords, hole.n, hole.netWrappedLon).cap
+        : nonPolarSphereSolidAngle(hole.coords, hole.n);
+    }
+    return total <= 0 ? 0 : total * SPHERE_RADIUS_SQ;
+  }
+
+  const outerCap = polarCapInfo(outer.coords, outer.n, outer.netWrappedLon);
+  let bandSolid = outerCap.cap;
+  let extraHolesSolid = 0;
+  let combinedPolarHole = false;
+
+  for (let i = 1; i < rings.length; i++) {
+    const hole = rings[i];
+    if (hole.n === 0) continue;
+    if (!hole.isPolar) {
+      extraHolesSolid += nonPolarSphereSolidAngle(hole.coords, hole.n);
+      continue;
+    }
+    const holeCap = polarCapInfo(hole.coords, hole.n, hole.netWrappedLon);
+    if (!combinedPolarHole) {
+      combinedPolarHole = true;
+      if (outerCap.isNorth !== holeCap.isNorth) {
+        bandSolid = FOUR_PI - outerCap.cap - holeCap.cap;
+      } else {
+        const outerEnclosesComplement =
+          (outerCap.isNorth && outerCap.netWrappedLon < 0) ||
+          (!outerCap.isNorth && outerCap.netWrappedLon > 0);
+        if (
+          outerEnclosesComplement &&
+          outerCap.netWrappedLon * holeCap.netWrappedLon < 0 &&
+          holeCap.cap > outerCap.cap
+        ) {
+          bandSolid = holeCap.cap - outerCap.cap;
+        } else {
+          bandSolid = outerCap.cap - holeCap.cap;
+        }
+      }
+    } else {
+      extraHolesSolid += holeCap.cap;
+    }
+  }
+
+  const total = bandSolid - extraHolesSolid;
+  return total <= 0 ? 0 : total * SPHERE_RADIUS_SQ;
 }
 
 /**
@@ -108,15 +273,17 @@ const TWO_PI = 2 * Math.PI;
 const FOUR_PI = 4 * Math.PI;
 const SPHERE_RADIUS_SQ = earthRadius * earthRadius;
 
-// Exact spherical excess area (Eriksson / D3-geo colatitude half-angle formula)
-// anchored at the nearest pole for pole-enclosing geographic rings.
-function polarRingArea(coords: Position[], n: number): number {
+function ringFlip(coords: Position[], n: number): 1 | -1 {
   let latSum = 0;
   for (let i = 0; i < n; i++) {
     latSum += coords[i][1];
   }
-  const flip = latSum < 0 ? -1 : 1;
+  return latSum < 0 ? -1 : 1;
+}
 
+// Exact spherical excess (Eriksson / D3-geo colatitude half-angle formula)
+// anchored at the pole selected by `flip` (+1 north, -1 south).
+function erikssonTotal(coords: Position[], n: number, flip: 1 | -1): number {
   let total = 0;
   for (let i = 0; i < n; i++) {
     const p1 = coords[i];
@@ -138,40 +305,31 @@ function polarRingArea(coords: Position[], n: number): number {
     total +=
       2 * Math.atan2(prod * Math.sin(dLon), c1 * c2 + prod * Math.cos(dLon));
   }
+  return total;
+}
 
-  let wrapped = Math.abs(total) % FOUR_PI;
+// Unique smaller polar cap solid angle in [0, 2*pi] and which pole it encloses.
+function polarCapInfo(
+  coords: Position[],
+  n: number,
+  netWrappedLon: number
+): { cap: number; isNorth: boolean; netWrappedLon: number } {
+  const flip = ringFlip(coords, n);
+  let raw = (netWrappedLon > 0 ? 1 : -1) * erikssonTotal(coords, n, flip);
+  raw = raw < 0 ? ((raw % FOUR_PI) + FOUR_PI) % FOUR_PI : raw % FOUR_PI;
+  if (raw > TWO_PI) {
+    return { cap: FOUR_PI - raw, isNorth: flip !== 1, netWrappedLon };
+  }
+  return { cap: raw, isNorth: flip === 1, netWrappedLon };
+}
+
+function nonPolarSphereSolidAngle(coords: Position[], n: number): number {
+  const flip = ringFlip(coords, n);
+  let wrapped = Math.abs(erikssonTotal(coords, n, flip)) % FOUR_PI;
   if (wrapped > TWO_PI) {
     wrapped = FOUR_PI - wrapped;
   }
-  return wrapped * SPHERE_RADIUS_SQ;
-}
-
-// Chamberlain-Duquette area on continuously unwrapped longitudes for geographic
-// rings that cross the antimeridian without enclosing a pole.
-function unwrappedRingArea(coords: Position[], n: number): number {
-  const unwrappedLons = new Array<number>(n);
-  let lon = coords[0][0];
-  unwrappedLons[0] = lon;
-  for (let i = 1; i < n; i++) {
-    let delta = coords[i][0] - coords[i - 1][0];
-    if (delta > 180) {
-      delta -= 360;
-    } else if (delta < -180) {
-      delta += 360;
-    }
-    lon += delta;
-    unwrappedLons[i] = lon;
-  }
-
-  let total = 0;
-  for (let i = 0; i < n; i++) {
-    const lowerX = unwrappedLons[i] * PI_OVER_180;
-    const middleY = coords[i + 1 === n ? 0 : i + 1][1] * PI_OVER_180;
-    const upperX =
-      unwrappedLons[i + 2 >= n ? (i + 2) % n : i + 2] * PI_OVER_180;
-    total += (upperX - lowerX) * Math.sin(middleY);
-  }
-  return total * FACTOR;
+  return wrapped;
 }
 
 /**
@@ -184,69 +342,43 @@ function unwrappedRingArea(coords: Position[], n: number): number {
  * JPL Publication 07-03, Jet Propulsion
  * Laboratory, Pasadena, CA, June 2007 https://trs.jpl.nasa.gov/handle/2014/40409
  *
- * @param {Array<Array<number>>} coords Ring Coordinates
+ * @param {RingMeta} ring Analyzed ring metadata
  * @returns {number} The approximate signed geodesic area of the polygon in square meters.
  */
-function ringArea(coords: number[][]): number {
-  if (!coords || coords.length < 4) return 0;
-
-  const last = coords.length - 1;
-  const isClosed =
-    coords[0][0] === coords[last][0] && coords[0][1] === coords[last][1];
-  const coordsLength = isClosed ? last : coords.length;
-
-  let allInGeoRange = true;
-  let hasAntimeridianJump = false;
-  let netWrappedLon = 0;
-
-  for (let i = 0; i < coordsLength; i++) {
-    const curr = coords[i];
-    const currLon = curr[0];
-    const currLat = curr[1];
-    if (
-      !Number.isFinite(currLon) ||
-      !Number.isFinite(currLat) ||
-      Math.abs(currLon) > 180 ||
-      Math.abs(currLat) > 90
-    ) {
-      allInGeoRange = false;
-      break;
-    }
-    const next = coords[i + 1 === coordsLength ? 0 : i + 1];
-    const nextLon = next[0];
-    if (!Number.isFinite(nextLon) || Math.abs(nextLon) > 180) {
-      allInGeoRange = false;
-      break;
-    }
-    const rawDelta = nextLon - currLon;
-    if (rawDelta > 180) {
-      hasAntimeridianJump = true;
-      netWrappedLon += rawDelta - 360;
-    } else if (rawDelta < -180) {
-      hasAntimeridianJump = true;
-      netWrappedLon += rawDelta + 360;
-    } else {
-      netWrappedLon += rawDelta;
-    }
-  }
-
-  if (allInGeoRange) {
-    if (Math.abs(netWrappedLon) > 180) {
-      return polarRingArea(coords, coordsLength);
-    }
-    if (hasAntimeridianJump) {
-      return unwrappedRingArea(coords, coordsLength);
-    }
-  }
-
+function chamberlainDuquetteRingArea(ring: RingMeta): number {
+  const { coords, n } = ring;
   let total = 0;
 
+  // Normalize pure +-180 seam aliases (without crossing +-180) so e.g.
+  // [180, 0] -> [-180, 1] stays continuous with [180, 0] -> [180, 1].
+  if (ring.allInGeoRange && ring.hasAntimeridianJump) {
+    const lons = new Array<number>(n);
+    let lon = coords[0][0];
+    lons[0] = lon;
+    for (let i = 1; i < n; i++) {
+      let delta = coords[i][0] - coords[i - 1][0];
+      if (delta > 180) {
+        delta -= 360;
+      } else if (delta < -180) {
+        delta += 360;
+      }
+      lon += delta;
+      lons[i] = lon;
+    }
+    for (let i = 0; i < n; i++) {
+      const lowerX = lons[i] * PI_OVER_180;
+      const middleY = coords[i + 1 === n ? 0 : i + 1][1] * PI_OVER_180;
+      const upperX = lons[i + 2 >= n ? (i + 2) % n : i + 2] * PI_OVER_180;
+      total += (upperX - lowerX) * Math.sin(middleY);
+    }
+    return total * FACTOR;
+  }
+
   let i = 0;
-  while (i < coordsLength) {
+  while (i < n) {
     const lower = coords[i];
-    const middle = coords[i + 1 === coordsLength ? 0 : i + 1];
-    const upper =
-      coords[i + 2 >= coordsLength ? (i + 2) % coordsLength : i + 2];
+    const middle = coords[i + 1 === n ? 0 : i + 1];
+    const upper = coords[i + 2 >= n ? (i + 2) % n : i + 2];
 
     const lowerX = lower[0] * PI_OVER_180;
     const middleY = middle[1] * PI_OVER_180;
