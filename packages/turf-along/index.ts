@@ -1,9 +1,23 @@
-import { Feature, LineString, Point } from "geojson";
+import { Feature, LineString, Point, Position } from "geojson";
 import { bearing } from "@turf/bearing";
 import { destination } from "@turf/destination";
 import { distance as measureDistance } from "@turf/distance";
-import { point, Units } from "@turf/helpers";
-import { getGeom } from "@turf/invariant";
+import { lengthToRadians, point, Units } from "@turf/helpers";
+
+// Validate a coordinate position and return a cloned Point feature without aliasing input.
+function clonePoint(coord: Position): Feature<Point> {
+  if (
+    !Array.isArray(coord) ||
+    coord.length < 2 ||
+    typeof coord[0] !== "number" ||
+    typeof coord[1] !== "number" ||
+    !Number.isFinite(coord[0]) ||
+    !Number.isFinite(coord[1])
+  ) {
+    throw new Error("line coordinates must contain finite numbers");
+  }
+  return point(coord.slice());
+}
 
 /**
  * Takes a {@link LineString} and returns a {@link Point} at a specified distance along the line.
@@ -28,32 +42,53 @@ function along(
   distance: number,
   options: { units?: Units } = {}
 ): Feature<Point> {
-  // Get Coords
-  const geom = getGeom(line);
+  if (!line) {
+    throw new Error("line is required");
+  }
+  const geom = line.type === "Feature" ? line.geometry : line;
+  if (!geom || geom.type !== "LineString") {
+    throw new Error("line must be a LineString Feature or Geometry");
+  }
   const coords = geom.coordinates;
+  if (!Array.isArray(coords) || coords.length === 0) {
+    throw new Error("line must contain at least one coordinate");
+  }
+  if (typeof distance !== "number" || Number.isNaN(distance)) {
+    throw new Error("distance must be a valid number");
+  }
+  const opts =
+    options && typeof options === "object" && !Array.isArray(options)
+      ? options
+      : {};
+  if (opts.units !== undefined) {
+    lengthToRadians(0, opts.units);
+  }
+  if (distance <= 0) {
+    return clonePoint(coords[0]);
+  }
+
   let travelled = 0;
   for (let i = 0; i < coords.length; i++) {
-    if (distance >= travelled && i === coords.length - 1) {
-      break;
-    } else if (travelled >= distance) {
+    if (travelled >= distance) {
       const overshot = distance - travelled;
       if (!overshot) {
-        return point(coords[i]);
+        return clonePoint(coords[i]);
       } else {
         const direction = bearing(coords[i], coords[i - 1]) - 180;
-        const interpolated = destination(
-          coords[i],
-          overshot,
-          direction,
-          options
-        );
+        const interpolated = destination(coords[i], overshot, direction, opts);
         return interpolated;
       }
+    } else if (i === coords.length - 1) {
+      break;
     } else {
-      travelled += measureDistance(coords[i], coords[i + 1], options);
+      const segDist = measureDistance(coords[i], coords[i + 1], opts);
+      if (!Number.isFinite(segDist)) {
+        throw new Error("line coordinates must contain finite numbers");
+      }
+      travelled += segDist;
     }
   }
-  return point(coords[coords.length - 1]);
+  return clonePoint(coords[coords.length - 1]);
 }
 
 export { along };
