@@ -5,7 +5,9 @@ import test from "tape";
 import { loadJsonFileSync } from "load-json-file";
 import { Feature, MultiPoint, MultiPolygon, Point, Polygon } from "geojson";
 import {
+  geometryCollection,
   lineString,
+  multiLineString,
   multiPoint,
   multiPolygon,
   point,
@@ -16,6 +18,7 @@ import shapely from "boolean-shapely";
 import {
   booleanContains as contains,
   doBBoxOverlap,
+  isMultiPolyInPoly,
   isPolyInPoly,
 } from "./index.js";
 
@@ -954,6 +957,322 @@ test("turf-boolean-contains -- open line Mod-2 boundary, Geometry.bbox, and larg
   t.true(
     contains(holedTri3500m, holedTri3500m),
     "3.5 km holed triangle with hole touching outer hypotenuse contains itself"
+  );
+
+  t.end();
+});
+
+test("turf-boolean-contains -- #3A/#3B 5e-14 boundary tolerance and #2B antimeridian pacificPoly", (t) => {
+  // #3A: Bottom edge with collinear mid-vertex [100.5, 50] + strictly interior line 5e-14 above
+  const collinearBottomPoly = polygon([
+    [
+      [100, 50],
+      [100.5, 50],
+      [101, 50],
+      [101, 51],
+      [100, 51],
+      [100, 50],
+    ],
+  ]);
+  const interiorLine5e14 = lineString([
+    [100.1, 50 + 5e-14],
+    [100.9, 50 + 5e-14],
+  ]);
+  t.true(
+    contains(collinearBottomPoly, interiorLine5e14),
+    "#3A polygon with collinear edge vertex [100.5, 50] contains strictly interior line 5e-14 above bottom edge"
+  );
+
+  // #3A (45-deg diagonal): collinear mid-vertex and 5e-14 outward bulge
+  const collinearDiagPoly = polygon([
+    [
+      [100, 50],
+      [100.5, 50.5],
+      [101, 51],
+      [101, 50],
+      [100, 50],
+    ],
+  ]);
+  const interiorDiagLine = lineString([
+    [100 + 5e-14, 50],
+    [101, 51 - 5e-14],
+  ]);
+  t.true(
+    contains(collinearDiagPoly, interiorDiagLine),
+    "#3A 45-deg collinear diagonal polygon contains strictly interior diagonal line 5e-14 inside"
+  );
+  const bulgedDiagPoly = polygon([
+    [
+      [100, 50],
+      [150, 100 + 5e-14],
+      [200, 150],
+      [200, 50],
+      [100, 50],
+    ],
+  ]);
+  const diagChord = lineString([
+    [100, 50],
+    [200, 150],
+  ]);
+  t.true(
+    contains(bulgedDiagPoly, diagChord),
+    "#3A 45-deg outward-bulged polygon (5e-14) contains diagonal chord"
+  );
+
+  // #3B: Bottom edge with 5e-14 inward concave notch + polyline bridging outside the notch returns false
+  const notched5e14Poly = polygon([
+    [
+      [100, 50],
+      [105, 50 + 5e-14],
+      [110, 50],
+      [110, 51],
+      [100, 51],
+      [100, 50],
+    ],
+  ]);
+  const bridgingNotchLine = lineString([
+    [101, 50.5],
+    [101, 50 + 2e-14],
+    [109, 50 + 2e-14],
+  ]);
+  const unnotchedRect = polygon([
+    [
+      [100, 50],
+      [110, 50],
+      [110, 51],
+      [100, 51],
+      [100, 50],
+    ],
+  ]);
+  t.false(
+    contains(notched5e14Poly, bridgingNotchLine),
+    "#3B polygon with 5e-14 inward concave notch rejects polyline bridging outside notch"
+  );
+  t.false(
+    contains(notched5e14Poly, unnotchedRect),
+    "#3B polygon with 5e-14 inward concave notch does not contain un-notched rectangle"
+  );
+
+  // #3B (45-deg diagonal): 5e-14 inward concave notch on diagonal edge rejects unnotched triangle and bridging line
+  const notchedDiagPoly = polygon([
+    [
+      [100, 50],
+      [150, 100 - 5e-14],
+      [200, 150],
+      [200, 50],
+      [100, 50],
+    ],
+  ]);
+  const unnotchedDiagTri = polygon([
+    [
+      [100, 50],
+      [200, 150],
+      [200, 50],
+      [100, 50],
+    ],
+  ]);
+  const bridgingDiagLine = lineString([
+    [110, 55],
+    [110, 60 - 2e-14],
+    [190, 140 - 2e-14],
+  ]);
+  t.false(
+    contains(notchedDiagPoly, unnotchedDiagTri),
+    "#3B 45-deg diagonal polygon with 5e-14 inward notch does not contain un-notched triangle"
+  );
+  t.false(
+    contains(notchedDiagPoly, bridgingDiagLine),
+    "#3B 45-deg diagonal polygon with 5e-14 inward notch rejects polyline bridging outside notch"
+  );
+
+  // #2B: Antimeridian pacificPoly with RFC 7946 bbox [178, -5, -178, 5] consistent with doBBoxOverlap
+  const pacificPoly = polygon(
+    [
+      [
+        [178, -5],
+        [-178, -5],
+        [-178, 5],
+        [178, 5],
+        [178, -5],
+      ],
+    ],
+    {},
+    { bbox: [178, -5, -178, 5] }
+  );
+  const atlanticSq = polygon([
+    [
+      [-10, -1],
+      [10, -1],
+      [10, 1],
+      [-10, 1],
+      [-10, -1],
+    ],
+  ]);
+  const eastHalfSq = polygon([
+    [
+      [178.5, -2],
+      [179.5, -2],
+      [179.5, 2],
+      [178.5, 2],
+      [178.5, -2],
+    ],
+  ]);
+  const westHalfSq = polygon([
+    [
+      [-179.5, -2],
+      [-178.5, -2],
+      [-178.5, 2],
+      [-179.5, 2],
+      [-179.5, -2],
+    ],
+  ]);
+  t.false(
+    doBBoxOverlap([178, -5, -178, 5], [-10, -1, 10, 1]),
+    "#2B doBBoxOverlap rejects atlanticSq against antimeridian bbox"
+  );
+  t.true(
+    doBBoxOverlap([178, -5, -178, 5], [178.5, -2, 179.5, 2]),
+    "#2B doBBoxOverlap accepts eastHalfSq inside antimeridian bbox"
+  );
+  t.true(
+    doBBoxOverlap([178, -5, -178, 5], [-179.5, -2, -178.5, 2]),
+    "#2B doBBoxOverlap accepts westHalfSq inside antimeridian bbox"
+  );
+  t.false(
+    contains(pacificPoly, atlanticSq),
+    "#2B pacificPoly with antimeridian bbox does not contain atlanticSq"
+  );
+  t.true(
+    contains(pacificPoly, eastHalfSq),
+    "#2B pacificPoly with antimeridian bbox contains eastHalfSq"
+  );
+  t.true(
+    contains(pacificPoly, westHalfSq),
+    "#2B pacificPoly with antimeridian bbox contains westHalfSq"
+  );
+  t.true(
+    contains(pacificPoly, point([179, 0])),
+    "#2B pacificPoly with antimeridian bbox contains [179, 0]"
+  );
+  t.true(
+    contains(pacificPoly, point([-179, 0])),
+    "#2B pacificPoly with antimeridian bbox contains [-179, 0]"
+  );
+  t.false(
+    contains(pacificPoly, point([0, 0])),
+    "#2B pacificPoly with antimeridian bbox rejects [0, 0]"
+  );
+
+  // #2B: Unsupported feature2 types must still throw even with antimeridian bbox
+  t.throws(
+    () => contains(pacificPoly, geometryCollection([point([179, 0]).geometry])),
+    /feature2 GeometryCollection geometry not supported/,
+    "#2B pacificPoly throws on unsupported GeometryCollection feature2"
+  );
+  t.throws(
+    () =>
+      contains(
+        pacificPoly,
+        multiLineString([
+          [
+            [0, 0],
+            [1, 1],
+          ],
+        ])
+      ),
+    /feature2 MultiLineString geometry not supported/,
+    "#2B pacificPoly throws on unsupported MultiLineString feature2"
+  );
+
+  // #2B: Antimeridian-crossing geometries & direct named exports (isPolyInPoly / isMultiPolyInPoly)
+  t.true(
+    contains(
+      pacificPoly,
+      lineString([
+        [179, 0],
+        [-179, 0],
+      ])
+    ),
+    "#2B pacificPoly contains antimeridian-crossing LineString [179, 0] -> [-179, 0]"
+  );
+  t.true(
+    contains(
+      pacificPoly,
+      polygon([
+        [
+          [179, -1],
+          [-179, -1],
+          [-179, 1],
+          [179, 1],
+          [179, -1],
+        ],
+      ])
+    ),
+    "#2B pacificPoly contains antimeridian-crossing Polygon"
+  );
+  t.true(
+    contains(pacificPoly, point([180, 0])),
+    "#2B pacificPoly contains [180, 0] on the antimeridian"
+  );
+  t.true(
+    contains(pacificPoly, point([-180, 0])),
+    "#2B pacificPoly contains [-180, 0] on the antimeridian"
+  );
+  t.true(
+    isPolyInPoly(pacificPoly, eastHalfSq.geometry),
+    "#2B direct isPolyInPoly(pacificPoly, eastHalfSq.geometry) returns true"
+  );
+  t.false(
+    isPolyInPoly(pacificPoly, atlanticSq.geometry),
+    "#2B direct isPolyInPoly(pacificPoly, atlanticSq.geometry) returns false"
+  );
+  const pacificPolyGeom: Polygon = {
+    ...pacificPoly.geometry,
+    bbox: [178, -5, -178, 5],
+  };
+  t.true(
+    isMultiPolyInPoly(
+      pacificPolyGeom,
+      multiPolygon([
+        eastHalfSq.geometry.coordinates,
+        westHalfSq.geometry.coordinates,
+      ]).geometry
+    ),
+    "#2B direct isMultiPolyInPoly accepts east+west MultiPolygon inside pacificPoly Geometry.bbox"
+  );
+  t.false(
+    isMultiPolyInPoly(
+      pacificPolyGeom,
+      multiPolygon([atlanticSq.geometry.coordinates]).geometry
+    ),
+    "#2B direct isMultiPolyInPoly rejects atlanticSq MultiPolygon outside pacificPoly Geometry.bbox"
+  );
+
+  // Non-regression locks: adv_large_coord_45deg_gap_in_1em14 / out_1em14
+  const sz = 0.03125;
+  const diagTri = polygon([
+    [
+      [100, 50],
+      [100 + sz, 50],
+      [100 + sz, 50 + sz],
+      [100, 50],
+    ],
+  ]);
+  const diagGapIn1e14 = lineString([
+    [100 + sz * 0.25, 50 + sz * 0.25 - 1e-14],
+    [100 + sz * 0.75, 50 + sz * 0.75 - 1e-14],
+  ]);
+  const diagGapOut1e14 = lineString([
+    [100 + sz * 0.25, 50 + sz * 0.25 + 1e-14],
+    [100 + sz * 0.75, 50 + sz * 0.75 + 1e-14],
+  ]);
+  t.true(
+    contains(diagTri, diagGapIn1e14),
+    "regression lock: adv_large_coord_45deg_gap_in_1em14 stays true"
+  );
+  t.false(
+    contains(diagTri, diagGapOut1e14),
+    "regression lock: adv_large_coord_45deg_gap_out_1em14 stays false"
   );
 
   t.end();

@@ -43,60 +43,61 @@ function booleanContains(
   const geom1 = unwrapGeometry(feature1);
   const geom2 = unwrapGeometry(feature2);
   if (!geom1 || !geom2) return false;
-  const { type: type1 } = geom1;
-  const { type: type2 } = geom2;
 
-  switch (type1) {
+  switch (geom1.type) {
     case "Point":
-      if (type2 === "Point")
+      if (geom2.type === "Point")
         return compareCoords(geom1.coordinates, geom2.coordinates);
       break;
     case "MultiPoint":
-      if (type2 === "Point") return isPointInMultiPoint(geom1, geom2);
-      if (type2 === "MultiPoint") return isMultiPointInMultiPoint(geom1, geom2);
+      if (geom2.type === "Point") return isPointInMultiPoint(geom1, geom2);
+      if (geom2.type === "MultiPoint")
+        return isMultiPointInMultiPoint(geom1, geom2);
       break;
     case "LineString":
-      if (type2 === "Point")
+      if (geom2.type === "Point")
         return isPointInLineInterior(geom2.coordinates, geom1);
-      if (type2 === "LineString") return isLineOnLine(geom1, geom2);
-      if (type2 === "MultiPoint") return isMultiPointOnLine(geom1, geom2);
+      if (geom2.type === "LineString") return isLineOnLine(geom1, geom2);
+      if (geom2.type === "MultiPoint") return isMultiPointOnLine(geom1, geom2);
       break;
     case "Polygon":
-      if (type2 === "Point") {
-        return (
-          geom1.coordinates.length > 0 &&
-          booleanPointInPolygon(geom2, withoutBBox(geom1), {
-            ignoreBoundary: true,
-          })
-        );
-      }
-      if (type2 === "LineString") return isLineInPoly(geom1, geom2);
-      if (type2 === "Polygon") return isPolyInPoly(geom1, geom2);
-      if (type2 === "MultiPoint") return isMultiPointInPoly(geom1, geom2);
-      if (type2 === "MultiPolygon") return isMultiPolyInPoly(geom1, geom2);
-      break;
     case "MultiPolygon":
-      if (type2 === "Point") {
-        return (
-          geom1.coordinates.length > 0 &&
-          booleanPointInPolygon(geom2, withoutBBox(geom1), {
-            ignoreBoundary: true,
-          })
-        );
+      if (
+        geom2.type === "Point" ||
+        geom2.type === "MultiPoint" ||
+        geom2.type === "LineString" ||
+        geom2.type === "Polygon" ||
+        geom2.type === "MultiPolygon" ||
+        (geom1.type === "MultiPolygon" && geom2.type === "MultiLineString")
+      ) {
+        const aligned = alignAntimeridianPair(geom1, geom2, feature1);
+        if (aligned === null) return false;
+        const [p1, g2] = aligned;
+        if (g2.type === "Point") {
+          return (
+            p1.coordinates.length > 0 &&
+            booleanPointInPolygon(g2, withoutBBox(p1), { ignoreBoundary: true })
+          );
+        }
+        if (g2.type === "MultiPoint") return isMultiPointInPoly(p1, g2);
+        if (g2.type === "LineString")
+          return lineInPolygonal(p1, g2) === "interior";
+        if (p1.type === "Polygon") {
+          if (g2.type === "Polygon") return isPolyInPoly(p1, g2);
+          if (g2.type === "MultiPolygon") return isMultiPolyInPoly(p1, g2);
+        } else {
+          if (g2.type === "MultiLineString")
+            return isMultiLineStringInMultiPolygon(p1, g2);
+          if (g2.type === "Polygon") return isPolygonInMultiPolygon(p1, g2);
+          if (g2.type === "MultiPolygon")
+            return isMultiPolygonInMultiPolygon(p1, g2);
+        }
       }
-      if (type2 === "MultiPoint") return isMultiPointInPoly(geom1, geom2);
-      if (type2 === "LineString")
-        return lineInPolygonal(geom1, geom2) === "interior";
-      if (type2 === "MultiLineString")
-        return isMultiLineStringInMultiPolygon(geom1, geom2);
-      if (type2 === "Polygon") return isPolygonInMultiPolygon(geom1, geom2);
-      if (type2 === "MultiPolygon")
-        return isMultiPolygonInMultiPolygon(geom1, geom2);
       break;
     default:
-      throw new Error("feature1 " + type1 + " geometry not supported");
+      throw new Error("feature1 " + geom1.type + " geometry not supported");
   }
-  throw new Error("feature2 " + type2 + " geometry not supported");
+  throw new Error("feature2 " + geom2.type + " geometry not supported");
 }
 
 function unwrapGeometry(
@@ -110,6 +111,93 @@ function unwrapGeometry(
 function withoutBBox<T extends Polygon | MultiPolygon>(geom: T): T {
   if (geom.bbox === undefined) return geom;
   return { type: geom.type, coordinates: geom.coordinates } as T;
+}
+
+type BBox2D = [number, number, number, number];
+type CoordTree = Position | Position[] | Position[][] | Position[][][];
+type SimpleGeometry = Exclude<Geometry, { type: "GeometryCollection" }>;
+
+function parseBBox2D(bbox: BBox): BBox2D | null {
+  const len = bbox.length;
+  if (len !== 4 && len !== 6) return null;
+  const out: BBox2D =
+    len === 6
+      ? [bbox[0], bbox[1], bbox[3], bbox[4]]
+      : [bbox[0], bbox[1], bbox[2], bbox[3]];
+  return out.every(Number.isFinite) ? out : null;
+}
+
+// -1: coord outside bounded antimeridian strip; 0: in strip, no shift; 1: shift needed.
+function scanAntimeridian(
+  node: CoordTree,
+  minX: number,
+  maxX: number,
+  splitLon: number
+): -1 | 0 | 1 {
+  if (!node.length) return 0;
+  if (typeof node[0] === "number") {
+    const pos = node as Position;
+    if (pos.length < 2) return 0;
+    const x = pos[0];
+    if (!((x >= minX && x <= maxX + 360) || (x >= minX - 360 && x <= maxX)))
+      return -1;
+    return x < splitLon ? 1 : 0;
+  }
+  let needsShift: 0 | 1 = 0;
+  for (const child of node as CoordTree[]) {
+    const s = scanAntimeridian(child, minX, maxX, splitLon);
+    if (s < 0) return -1;
+    if (s) needsShift = 1;
+  }
+  return needsShift;
+}
+
+function shiftCoords(node: CoordTree, splitLon: number): CoordTree {
+  if (!node.length) return node;
+  if (typeof node[0] === "number") {
+    const pos = node as Position;
+    return pos.length >= 2 && pos[0] < splitLon ? [pos[0] + 360, pos[1]] : pos;
+  }
+  const arr = node as CoordTree[];
+  return arr.map((c) => shiftCoords(c, splitLon)) as CoordTree;
+}
+
+// Aligns a polygonal container carrying an RFC 7946 §5.2 antimeridian bbox and
+// its child geometry into continuous [minX, maxX + 360] space. Returns null if
+// geom2 enters the excluded (maxX, minX) gap (cannot be contained).
+function alignAntimeridianPair<
+  G1 extends Polygon | MultiPolygon,
+  G2 extends SimpleGeometry,
+>(
+  geom1: G1,
+  geom2: G2,
+  bboxSource: Feature<Geometry | null> | Geometry = geom1
+): [G1, G2] | null {
+  const bbox =
+    bboxSource.bbox ??
+    (bboxSource.type === "Feature" ? bboxSource.geometry?.bbox : undefined);
+  const b = bbox ? parseBBox2D(bbox) : null;
+  if (!b) return [geom1, geom2];
+  const [minX, minY, maxX, maxY] = b;
+  if (
+    minY > maxY ||
+    minX <= maxX ||
+    Math.abs(minX) > 180 ||
+    Math.abs(maxX) > 180
+  ) {
+    return [geom1, geom2];
+  }
+  const splitLon = (minX + maxX) / 2;
+  const s1 = scanAntimeridian(geom1.coordinates, minX, maxX, splitLon);
+  if (s1 < 0) return [withoutBBox(geom1), geom2];
+  const s2 = scanAntimeridian(geom2.coordinates, minX, maxX, splitLon);
+  if (s2 < 0) return null;
+  const shift = <T extends SimpleGeometry>(g: T): T =>
+    ({
+      type: g.type,
+      coordinates: shiftCoords(g.coordinates, splitLon),
+    }) as T;
+  return [s1 ? shift(geom1) : withoutBBox(geom1), s2 ? shift(geom2) : geom2];
 }
 
 // OGC mod-2 boundary rule: closed non-degenerate lines have empty boundary;
@@ -137,9 +225,11 @@ function isPolygonInMultiPolygon(
 ): boolean {
   if (!multiPolygon.coordinates.length || !polygon.coordinates.length)
     return false;
-  const poly = withoutBBox(polygon);
+  const aligned = alignAntimeridianPair(multiPolygon, polygon);
+  if (aligned === null) return false;
+  const poly = withoutBBox(aligned[1]);
   const polygonBbox = calcBbox(poly);
-  return multiPolygon.coordinates.some((coords) =>
+  return aligned[0].coordinates.some((coords) =>
     isPolyInPoly({ type: "Polygon", coordinates: coords }, poly, polygonBbox)
   );
 }
@@ -150,11 +240,13 @@ function isMultiLineStringInMultiPolygon(
 ): boolean {
   if (!multiPolygon.coordinates.length || !multiLineString.coordinates.length)
     return false;
-  const mp = withoutBBox(multiPolygon);
+  const aligned = alignAntimeridianPair(multiPolygon, multiLineString);
+  if (aligned === null) return false;
+  const mp = withoutBBox(aligned[0]);
   const mpBbox = calcBbox(mp);
   const allRings = mp.coordinates.flat(1);
   let oneInterior = false;
-  for (const coordinates of multiLineString.coordinates) {
+  for (const coordinates of aligned[1].coordinates) {
     if (coordinates.length < 2) return false;
     const status = lineInPolygonal(
       mp,
@@ -172,12 +264,12 @@ function isMultiPolygonInMultiPolygon(
   multiPolygon1: MultiPolygon,
   multiPolygon2: MultiPolygon
 ): boolean {
-  return (
-    multiPolygon1.coordinates.length > 0 &&
-    multiPolygon2.coordinates.length > 0 &&
-    multiPolygon2.coordinates.every((coordinates) =>
-      isPolygonInMultiPolygon(multiPolygon1, { type: "Polygon", coordinates })
-    )
+  if (!multiPolygon1.coordinates.length || !multiPolygon2.coordinates.length)
+    return false;
+  const aligned = alignAntimeridianPair(multiPolygon1, multiPolygon2);
+  if (aligned === null) return false;
+  return aligned[1].coordinates.every((coordinates) =>
+    isPolygonInMultiPolygon(aligned[0], { type: "Polygon", coordinates })
   );
 }
 
@@ -187,8 +279,10 @@ function isMultiPolyInPoly(
 ): boolean {
   if (!polygon.coordinates.length || !multiPolygon.coordinates.length)
     return false;
-  const poly = withoutBBox(polygon);
-  return multiPolygon.coordinates.every((coordinates) =>
+  const aligned = alignAntimeridianPair(polygon, multiPolygon);
+  if (aligned === null) return false;
+  const poly = withoutBBox(aligned[0]);
+  return aligned[1].coordinates.every((coordinates) =>
     isPolyInPoly(poly, { type: "Polygon", coordinates })
   );
 }
@@ -232,9 +326,11 @@ function isMultiPointInPoly(
 ): boolean {
   if (!polygonal.coordinates.length || !multiPoint.coordinates.length)
     return false;
-  const poly = withoutBBox(polygonal);
+  const aligned = alignAntimeridianPair(polygonal, multiPoint);
+  if (aligned === null) return false;
+  const poly = withoutBBox(aligned[0]);
   let oneInside = false;
-  for (const coord of multiPoint.coordinates) {
+  for (const coord of aligned[1].coordinates) {
     if (!booleanPointInPolygon(coord, poly)) return false;
     if (!oneInside)
       oneInside = booleanPointInPolygon(coord, poly, { ignoreBoundary: true });
@@ -329,6 +425,15 @@ function isSegmentCoveredByLine(
   return covered >= 1 - ULP_TOLERANCE;
 }
 
+// Exact for axis-aligned vectors; Higham 2-ULP product bound otherwise.
+function isCrossZero(ux: number, uy: number, vx: number, vy: number): boolean {
+  const p1 = ux * vy;
+  const p2 = uy * vx;
+  const d = Math.abs(p1 - p2);
+  if (ux === 0 || uy === 0 || vx === 0 || vy === 0) return d === 0;
+  return d <= 2 * Number.EPSILON * (Math.abs(p1) + Math.abs(p2));
+}
+
 // Single-pass split and classification of edge a->b against `rings` and `polygonal`.
 function classifyEdgeInPolygonal(
   a: Position,
@@ -343,7 +448,6 @@ function classifyEdgeInPolygonal(
   const dy1 = by - ay;
   const segLenSq = dx1 * dx1 + dy1 * dy1;
   if (segLenSq === 0) return { hasInterior: false, hasOutside: false };
-  const segLen = Math.sqrt(segLenSq);
   const aabbPad =
     Math.max(4 * Number.EPSILON, ULP_TOLERANCE) *
     Math.max(Math.abs(ax), Math.abs(ay), Math.abs(bx), Math.abs(by));
@@ -356,10 +460,8 @@ function classifyEdgeInPolygonal(
 
   for (const ring of rings) {
     for (let i = 0; i < ring.length - 1; i++) {
-      const c = ring[i];
-      const d = ring[i + 1];
-      const [cx, cy] = c;
-      const [dx, dy] = d;
+      const [cx, cy] = ring[i];
+      const [dx, dy] = ring[i + 1];
       if (
         Math.max(cx, dx) < segMinX ||
         Math.min(cx, dx) > segMaxX ||
@@ -370,12 +472,10 @@ function classifyEdgeInPolygonal(
       }
       const dx2 = dx - cx;
       const dy2 = dy - cy;
-      const edgeLenSq = dx2 * dx2 + dy2 * dy2;
-      if (edgeLenSq === 0) continue;
-      const edgeLen = Math.sqrt(edgeLenSq);
-      const denom = dx1 * dy2 - dy1 * dx2;
+      if (dx2 === 0 && dy2 === 0) continue;
 
-      if (Math.abs(denom) > ULP_TOLERANCE * segLen * edgeLen) {
+      if (!isCrossZero(dx1, dy1, dx2, dy2)) {
+        const denom = dx1 * dy2 - dy1 * dx2;
         const t = ((cx - ax) * dy2 - (cy - ay) * dx2) / denom;
         const u = ((cx - ax) * dy1 - (cy - ay) * dx1) / denom;
         if (
@@ -391,39 +491,20 @@ function classifyEdgeInPolygonal(
         const td = ((dx - ax) * dx1 + (dy - ay) * dy1) / segLenSq;
         const lo = Math.max(0, Math.min(tc, td));
         const hi = Math.min(1, Math.max(tc, td));
-        if (hi > lo) {
-          const scale = coordsScale(a, b, c, d);
-          const tol = Math.max(
-            4 * Number.EPSILON * scale,
-            ULP_TOLERANCE * Math.min(scale, Math.max(segLen, edgeLen))
-          );
-          const d0 = Math.abs(
-            (ax + lo * dx1 - cx) * dy2 - (ay + lo * dy1 - cy) * dx2
-          );
-          const d1 = Math.abs(
-            (ax + hi * dx1 - cx) * dy2 - (ay + hi * dy1 - cy) * dx2
-          );
-          if (d0 <= tol * edgeLen && d1 <= tol * edgeLen) {
-            boundaryIntervals.push([lo, hi]);
-            if (lo > ULP_TOLERANCE && lo < 1 - ULP_TOLERANCE) params.push(lo);
-            if (hi > ULP_TOLERANCE && hi < 1 - ULP_TOLERANCE) params.push(hi);
-          }
+        if (
+          hi > lo &&
+          isCrossZero(ax - cx, ay - cy, dx2, dy2) &&
+          isCrossZero(bx - cx, by - cy, dx2, dy2)
+        ) {
+          boundaryIntervals.push([lo, hi]);
+          if (lo > ULP_TOLERANCE && lo < 1 - ULP_TOLERANCE) params.push(lo);
+          if (hi > ULP_TOLERANCE && hi < 1 - ULP_TOLERANCE) params.push(hi);
         }
       }
     }
   }
 
   if (params.length > 2) params.sort((p, q) => p - q);
-  // Unsplit edge with a strictly interior endpoint cannot lie on the boundary.
-  if (
-    boundaryIntervals.length > 0 &&
-    params.length === 2 &&
-    (booleanPointInPolygon(a, polygonal, { ignoreBoundary: true }) ||
-      booleanPointInPolygon(b, polygonal, { ignoreBoundary: true }))
-  ) {
-    boundaryIntervals.length = 0;
-  }
-
   let hasInterior = false;
   let hasOutside = false;
   for (let k = 0; k < params.length - 1; k++) {
@@ -457,13 +538,21 @@ function lineInPolygonal(
   preRings?: Position[][],
   preBbox?: BBox
 ): "outside" | "boundary" | "interior" {
-  const coords = linestring.coordinates;
-  if (!polygonal.coordinates.length || coords.length < 2) return "outside";
-  const geom = preRings ? polygonal : withoutBBox(polygonal);
+  if (!polygonal.coordinates.length || linestring.coordinates.length < 2)
+    return "outside";
+  let geom = polygonal;
+  let line = linestring;
+  if (!preRings) {
+    const aligned = alignAntimeridianPair(polygonal, linestring);
+    if (aligned === null) return "outside";
+    geom = withoutBBox(aligned[0]);
+    line = aligned[1];
+  }
+  const coords = line.coordinates;
   if (
     !doBBoxOverlap(
       preBbox ?? calcBbox(geom),
-      calcBbox(linestring, { recompute: true })
+      calcBbox(line, { recompute: true })
     )
   ) {
     return "outside";
@@ -579,8 +668,10 @@ function isPolyInPoly(
   const raw2 = unwrapGeometry(feature2);
   if (!raw1 || raw1.type !== "Polygon" || !raw2 || raw2.type !== "Polygon")
     return false;
-  const poly1 = withoutBBox(raw1);
-  const poly2 = withoutBBox(raw2);
+  const aligned = alignAntimeridianPair(raw1, raw2, feature1);
+  if (aligned === null) return false;
+  const poly1 = withoutBBox(aligned[0]);
+  const poly2 = withoutBBox(aligned[1]);
   const rings1 = poly1.coordinates;
   const rings2 = poly2.coordinates;
   if (
@@ -588,7 +679,10 @@ function isPolyInPoly(
     !rings2.length ||
     rings1[0].length < 4 ||
     rings2[0].length < 4 ||
-    !doBBoxOverlap(calcBbox(poly1), feature2Bbox ?? calcBbox(poly2))
+    !doBBoxOverlap(
+      calcBbox(poly1),
+      aligned[1] === raw2 ? (feature2Bbox ?? calcBbox(poly2)) : calcBbox(poly2)
+    )
   ) {
     return false;
   }
@@ -624,21 +718,17 @@ function isPolyInPoly(
 }
 
 function doBBoxOverlap(bbox1: BBox, bbox2: BBox): boolean {
-  const n1 = bbox1.length;
-  const n2 = bbox2.length;
-  if ((n1 !== 4 && n1 !== 6) || (n2 !== 4 && n2 !== 6)) return true;
-  const b = [
-    bbox1[0],
-    bbox1[1],
-    n1 === 4 ? bbox1[2] : bbox1[3],
-    n1 === 4 ? bbox1[3] : bbox1[4],
-    bbox2[0],
-    bbox2[1],
-    n2 === 4 ? bbox2[2] : bbox2[3],
-    n2 === 4 ? bbox2[3] : bbox2[4],
-  ];
-  if (!b.every(Number.isFinite)) return false;
-  const [minX1, minY1, maxX1, maxY1, minX2, minY2, maxX2, maxY2] = b;
+  if (
+    (bbox1.length !== 4 && bbox1.length !== 6) ||
+    (bbox2.length !== 4 && bbox2.length !== 6)
+  ) {
+    return true;
+  }
+  const b1 = parseBBox2D(bbox1);
+  const b2 = parseBBox2D(bbox2);
+  if (!b1 || !b2) return false;
+  const [minX1, minY1, maxX1, maxY1] = b1;
+  const [minX2, minY2, maxX2, maxY2] = b2;
   if (minY1 > minY2 || maxY1 < maxY2) return false;
   const wraps1 = minX1 > maxX1;
   const wraps2 = minX2 > maxX2;
