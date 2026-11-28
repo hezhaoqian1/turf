@@ -83,13 +83,21 @@ function booleanPointInPolygon<
     return false;
   }
 
+  const splitLon = getAntimeridianSplitLon(bbox);
+  const testPt =
+    splitLon !== null && pt[0] < splitLon ? [pt[0] + 360, pt[1]] : pt;
+
   for (let i = 0; i < polys.length; ++i) {
     const candidate = preparePolygonRings(polys[i]);
     if (!candidate) {
       continue;
     }
 
-    const polyResult = pip(pt, candidate);
+    const testRings =
+      splitLon !== null
+        ? shiftPolygonAntimeridian(candidate, splitLon)
+        : candidate;
+    const polyResult = pip(testPt, testRings);
     // If being on the boundary doesn't count, stay in the loop to see if we're inside another polygon
     // The RFC does not prevent polygons from overlapping; https://datatracker.ietf.org/doc/html/rfc7946#section-3.1.7
     if (polyResult === 0 && !options.ignoreBoundary) return true;
@@ -100,12 +108,12 @@ function booleanPointInPolygon<
   return false;
 }
 
-// Validates a linear ring per RFC 7946 §3.1.6: rings with fewer than 4
-// positions (or malformed endpoints) are treated as empty/degenerate; rings
-// with 4+ positions whose first and last XY coordinates differ throw the
-// standard ring-closure error before reaching point-in-polygon-hao.
+// Validates a linear ring per RFC 7946 §3.1.6: rings with fewer than 3
+// positions (or malformed endpoints) are treated as empty; 3+ position rings
+// whose first and last XY coordinates differ throw the standard ring-closure
+// error, while 3-position closed zero-area degenerate rings are safely ignored.
 function isValidRing(ring: Position[]): boolean {
-  if (!Array.isArray(ring) || ring.length < 4) {
+  if (!Array.isArray(ring) || ring.length < 3) {
     return false;
   }
   const first = ring[0];
@@ -121,7 +129,7 @@ function isValidRing(ring: Position[]): boolean {
   if (first[0] !== last[0] || first[1] !== last[1]) {
     throw new Error("First and last coordinates in a ring must be the same");
   }
-  return true;
+  return ring.length >= 4;
 }
 
 // Validates a polygon's exterior ring and holes without allocating on normal
@@ -147,18 +155,10 @@ function preparePolygonRings(poly: Position[][]): Position[][] | null {
   return candidate ?? poly;
 }
 
-/**
- * inBBox
- *
- * @private
- * @param {Position} pt point [x,y]
- * @param {BBox} bbox BBox [west, south, east, north]
- * @returns {boolean} true/false if point is inside BBox
- */
-function inBBox(pt: number[], bbox: BBox): boolean {
+function parseBBox2D(bbox: BBox): [number, number, number, number] | null {
   const len = bbox.length;
   if (len !== 4 && len !== 6) {
-    return true;
+    return null;
   }
   const minX = bbox[0];
   const minY = bbox[1];
@@ -170,15 +170,90 @@ function inBBox(pt: number[], bbox: BBox): boolean {
     !Number.isFinite(maxX) ||
     !Number.isFinite(maxY)
   ) {
+    return null;
+  }
+  return [minX, minY, maxX, maxY];
+}
+
+// Returns the excluded-gap midpoint for a valid RFC 7946 §5.2 antimeridian
+// bbox (west > east within [-180, 180]), or null for normal bboxes.
+function getAntimeridianSplitLon(bbox: BBox | undefined): number | null {
+  if (!bbox) {
+    return null;
+  }
+  const parsed = parseBBox2D(bbox);
+  if (!parsed) {
+    return null;
+  }
+  const [minX, , maxX] = parsed;
+  if (minX > maxX && Math.abs(minX) <= 180 && Math.abs(maxX) <= 180) {
+    return (minX + maxX) / 2;
+  }
+  return null;
+}
+
+function shiftRingAntimeridian(ring: Position[], splitLon: number): Position[] {
+  let needsShift = false;
+  for (let i = 0; i < ring.length; i++) {
+    if (ring[i][0] < splitLon) {
+      needsShift = true;
+      break;
+    }
+  }
+  if (!needsShift) {
+    return ring;
+  }
+  const shifted = new Array<Position>(ring.length);
+  for (let i = 0; i < ring.length; i++) {
+    const c = ring[i];
+    shifted[i] = c[0] < splitLon ? [c[0] + 360, c[1]] : c;
+  }
+  return shifted;
+}
+
+function shiftPolygonAntimeridian(
+  rings: Position[][],
+  splitLon: number
+): Position[][] {
+  let shifted: Position[][] | null = null;
+  for (let r = 0; r < rings.length; r++) {
+    const sRing = shiftRingAntimeridian(rings[r], splitLon);
+    if (sRing !== rings[r]) {
+      if (shifted === null) {
+        shifted = rings.slice(0, r);
+      }
+      shifted.push(sRing);
+    } else if (shifted !== null) {
+      shifted.push(sRing);
+    }
+  }
+  return shifted ?? rings;
+}
+
+/**
+ * inBBox
+ *
+ * @private
+ * @param {Position} pt point [x,y]
+ * @param {BBox} bbox BBox [west, south, east, north]
+ * @returns {boolean} true/false if point is inside BBox
+ */
+function inBBox(pt: number[], bbox: BBox): boolean {
+  const parsed = parseBBox2D(bbox);
+  if (!parsed) {
     return true;
   }
+  const [minX, minY, maxX, maxY] = parsed;
   if (pt[1] < minY || pt[1] > maxY) {
     return false;
   }
-  // RFC 7946 §5.2 antimeridian-crossing bbox (west > east): skip longitude
-  // culling so planar point-in-polygon evaluates the actual ring coordinates.
+  // RFC 7946 §5.2 antimeridian-crossing bbox (west > east): covers both
+  // east-unwrapped [minX, maxX + 360] and west-unwrapped [minX - 360, maxX].
   if (minX > maxX) {
-    return true;
+    return (
+      (pt[0] >= minX && pt[0] <= maxX + 360) ||
+      (pt[0] >= minX - 360 && pt[0] <= maxX)
+    );
   }
   return pt[0] >= minX && pt[0] <= maxX;
 }

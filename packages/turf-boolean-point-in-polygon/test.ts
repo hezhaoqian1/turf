@@ -589,3 +589,209 @@ test("boolean-point-in-polygon -- RFC 7946 3D BBox, antimeridian BBox, Geometry.
 
   t.end();
 });
+
+test("boolean-point-in-polygon -- #5A unclosed 3-pt hole and #2A antimeridian bbox/rings", (t) => {
+  // #5A: 3-point UNCLOSED triangle hole must throw ring-closure error (never silently dropped)
+  const unclosedTriHole: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+      [
+        [2, 2],
+        [8, 2],
+        [5, 8],
+      ],
+    ],
+  };
+  t.throws(
+    () => booleanPointInPolygon(point([5, 4]), unclosedTriHole),
+    /first and last coordinates in a ring must be the same/i,
+    "#5A 3-point unclosed triangle hole throws closure error instead of being silently dropped"
+  );
+
+  // Non-regression lock for test.ts:320-358: 3-point CLOSED zero-area degenerate hole is still safely ignored
+  const closedDegenerateHole: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+      [
+        [2, 5],
+        [8, 5],
+        [2, 5],
+      ],
+    ],
+  };
+  t.true(
+    booleanPointInPolygon(point([5, 5]), closedDegenerateHole, {
+      ignoreBoundary: true,
+    }),
+    "3-point closed degenerate hole remains safely ignored"
+  );
+
+  // #2A: Antimeridian polygon with RFC 7946 §5.2 west > east bbox [178, -5, -178, 5]
+  const pacificPoly = polygon(
+    [
+      [
+        [178, -5],
+        [-178, -5],
+        [-178, 5],
+        [178, 5],
+        [178, -5],
+      ],
+    ],
+    {},
+    { bbox: [178, -5, -178, 5] }
+  );
+  t.false(
+    booleanPointInPolygon(point([0, 0]), pacificPoly),
+    "#2A pacificPoly with antimeridian bbox rejects Atlantic point [0, 0]"
+  );
+  t.true(
+    booleanPointInPolygon(point([179, 0]), pacificPoly),
+    "#2A pacificPoly with antimeridian bbox contains east-side [179, 0]"
+  );
+  t.true(
+    booleanPointInPolygon(point([-179, 0]), pacificPoly),
+    "#2A pacificPoly with antimeridian bbox contains west-side [-179, 0]"
+  );
+
+  // Shifted unwrapped [175..185] polygon with RFC 7946 antimeridian bbox [175, -5, -175, 5]
+  const shiftedOuter = polygon(
+    [
+      [
+        [175, -5],
+        [185, -5],
+        [185, 5],
+        [175, 5],
+        [175, -5],
+      ],
+    ],
+    {},
+    { bbox: [175, -5, -175, 5] }
+  );
+  t.true(
+    booleanPointInPolygon(point([182, 0]), shiftedOuter),
+    "#2A shifted [175..185] polygon with antimeridian bbox contains unwrapped [182, 0]"
+  );
+  t.false(
+    booleanPointInPolygon(point([0, 0]), shiftedOuter),
+    "#2A shifted [175..185] polygon with antimeridian bbox rejects [0, 0]"
+  );
+
+  // Holed antimeridian polygon: hole interior points [180, 0] and [-179.5, 0] return false
+  const holedPacific = polygon(
+    [
+      [
+        [176, -5],
+        [-176, -5],
+        [-176, 5],
+        [176, 5],
+        [176, -5],
+      ],
+      [
+        [179, -2],
+        [179, 2],
+        [-179, 2],
+        [-179, -2],
+        [179, -2],
+      ],
+    ],
+    {},
+    { bbox: [176, -5, -176, 5] }
+  );
+  t.false(
+    booleanPointInPolygon(point([180, 0]), holedPacific),
+    "#2A holed antimeridian polygon excludes hole interior [180, 0]"
+  );
+  t.false(
+    booleanPointInPolygon(point([-179.5, 0]), holedPacific),
+    "#2A holed antimeridian polygon excludes hole interior [-179.5, 0]"
+  );
+  t.true(
+    booleanPointInPolygon(point([177, 0]), holedPacific),
+    "#2A holed antimeridian polygon contains outer ring east point [177, 0]"
+  );
+  t.true(
+    booleanPointInPolygon(point([-177, 0]), holedPacific),
+    "#2A holed antimeridian polygon contains outer ring west point [-177, 0]"
+  );
+  t.true(
+    booleanPointInPolygon(point([177, 3]), holedPacific),
+    "#2A holed antimeridian polygon contains outer-only east point [177, 3] north of hole"
+  );
+  t.true(
+    booleanPointInPolygon(point([-177, 3]), holedPacific),
+    "#2A holed antimeridian polygon contains outer-only west point [-177, 3] north of hole"
+  );
+  t.false(
+    booleanPointInPolygon(point([0, 3]), holedPacific),
+    "#2A holed antimeridian polygon rejects Atlantic point [0, 3] north of hole"
+  );
+  t.false(
+    booleanPointInPolygon(point([0, 0]), holedPacific),
+    "#2A holed antimeridian polygon rejects Atlantic [0, 0]"
+  );
+
+  // Antimeridian outer ring with non-crossing east-side hole: hole interior [178, 0] must be false
+  const pacificEastHole = polygon(
+    [
+      [
+        [176, -5],
+        [-176, -5],
+        [-176, 5],
+        [176, 5],
+        [176, -5],
+      ],
+      [
+        [177, -2],
+        [177, 2],
+        [178.5, 2],
+        [178.5, -2],
+        [177, -2],
+      ],
+    ],
+    {},
+    { bbox: [176, -5, -176, 5] }
+  );
+  t.false(
+    booleanPointInPolygon(point([178, 0]), pacificEastHole),
+    "#2A antimeridian outer with non-crossing east hole excludes hole interior [178, 0]"
+  );
+  t.true(
+    booleanPointInPolygon(point([179.5, 0]), pacificEastHole),
+    "#2A antimeridian outer with non-crossing east hole contains [179.5, 0]"
+  );
+
+  // Non-regression lock: 200-deg wide non-antimeridian planar rectangle MUST NOT be mis-unwrapped
+  const widePlanarRect = polygon([
+    [
+      [-100, -10],
+      [100, -10],
+      [100, 10],
+      [-100, 10],
+      [-100, -10],
+    ],
+  ]);
+  t.true(
+    booleanPointInPolygon(point([0, 0]), widePlanarRect),
+    "200-deg wide non-antimeridian planar rectangle still contains [0, 0]"
+  );
+  t.false(
+    booleanPointInPolygon(point([150, 0]), widePlanarRect),
+    "200-deg wide non-antimeridian planar rectangle still rejects [150, 0]"
+  );
+
+  t.end();
+});
