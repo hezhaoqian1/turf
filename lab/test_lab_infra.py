@@ -39,8 +39,10 @@ from oracles import (
     TURF_EARTH_RADIUS_M,
     Verdict,
     _chamberlain_duquette_geom_area,
+    _chamberlain_duquette_ring_area,
     _geodesic_geom_area,
     _geodesic_ring_area,
+    _validate_area_input,
     evaluate_area,
     evaluate_buffer,
     evaluate_destination,
@@ -765,3 +767,231 @@ def test_hardening_10_shrinker_preserves_feature_properties() -> None:
     coords = shrunk["geom"]["coordinates"] if "coordinates" in shrunk["geom"] else shrunk["geom"]["geometry"]["coordinates"]
     assert coords[0][0][0] == 0.0
     assert shrunk["geom"]["bbox"] == [0.0, 0.0, 4.0, 4.0]
+
+
+def _make_lat_ring_36(lat: float, reverse: bool = False) -> list[list[float]]:
+    lons = [-180.0 + (360.0 * k) / 36.0 for k in range(36)]
+    lons.append(-180.0)
+    if reverse:
+        lons.reverse()
+    return [[lon, lat] for lon in lons]
+
+
+def test_area_antimeridian_cd_unwrapped_reference() -> None:
+    """#4B: Unwrapped Chamberlain-Duquette ref clears area_007 false positive without loosening tolerances."""
+    shifted_am_ring = [[179.0, 0.0], [181.0, 0.0], [181.0, 1.0], [179.0, 1.0], [179.0, 0.0]]
+    am_ring = [[179.0, 0.0], [-179.0, 0.0], [-179.0, 1.0], [179.0, 1.0], [179.0, 0.0]]
+
+    cd_am = _chamberlain_duquette_ring_area(am_ring)
+    cd_shifted = _chamberlain_duquette_ring_area(shifted_am_ring)
+    assert abs(cd_am - cd_shifted) / cd_shifted < 1e-12, f"cd_am={cd_am} vs cd_shifted={cd_shifted}"
+
+    # Regular non-antimeridian ring with non-binary-exact decimals remains 0-bit identical
+    regular_ring = [[100.1, 0.0], [0.3, 0.0], [0.3, 1.0], [100.1, 1.0], [100.1, 0.0]]
+    d2r = math.pi / 180.0
+    factor = (TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M) / 2.0
+    n = len(regular_ring) - 1
+    expected_regular = abs(
+        sum(
+            (regular_ring[(i + 2) % n][0] * d2r - regular_ring[i][0] * d2r)
+            * math.sin(regular_ring[(i + 1) % n][1] * d2r)
+            for i in range(n)
+        )
+        * factor
+    )
+    assert _chamberlain_duquette_ring_area(regular_ring) == expected_regular
+
+    am_poly = {"type": "Polygon", "coordinates": [am_ring]}
+    ev_pass = evaluate_area({"geojson": am_poly}, TurfResult(ok=True, result=cd_shifted))
+    assert ev_pass.verdict == Verdict.EXPECTED_MODEL_DIFF, f"got {ev_pass.verdict}: {ev_pass.summary}"
+    assert ev_pass.metrics["rel_err_cd"] < 1e-12
+
+    # Injected naive un-unwrapped buggy area (4.426e12 m^2) and +0.05% subtle error stay SUSPECTED_TURF_BUG
+    ev_naive = evaluate_area({"geojson": am_poly}, TurfResult(ok=True, result=4.426e12))
+    assert ev_naive.verdict == Verdict.SUSPECTED_TURF_BUG
+    ev_subtle = evaluate_area({"geojson": am_poly}, TurfResult(ok=True, result=cd_shifted * 1.0005))
+    assert ev_subtle.verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_geodesic_area_cross_equator_zonal_bands() -> None:
+    """#1 Oracle: _geodesic_geom_area and _validate_area_input handle cross-equator and south bands."""
+    band_m10_p10 = {
+        "type": "Polygon",
+        "coordinates": [_make_lat_ring_36(-10.0, False), _make_lat_ring_36(10.0, True)],
+    }
+    band_m10_p20 = {
+        "type": "Polygon",
+        "coordinates": [_make_lat_ring_36(-10.0, False), _make_lat_ring_36(20.0, True)],
+    }
+    band_m20_p10 = {
+        "type": "Polygon",
+        "coordinates": [_make_lat_ring_36(-20.0, False), _make_lat_ring_36(10.0, True)],
+    }
+    band_m50_m10 = {
+        "type": "Polygon",
+        "coordinates": [_make_lat_ring_36(-50.0, False), _make_lat_ring_36(-10.0, True)],
+    }
+    band_p80_p85 = {
+        "type": "Polygon",
+        "coordinates": [_make_lat_ring_36(80.0, False), _make_lat_ring_36(85.0, True)],
+    }
+
+    expected_m10_p10 = 88790705205789.25
+    expected_asym = 131817768545645.84
+    expected_m50_m10 = 151176196627964.75
+    expected_p80_p85 = 2889739610473.1875
+
+    got_m10_p10 = _geodesic_geom_area(GEO_SPHERE, band_m10_p10)
+    got_m10_p20 = _geodesic_geom_area(GEO_SPHERE, band_m10_p20)
+    got_m20_p10 = _geodesic_geom_area(GEO_SPHERE, band_m20_p10)
+    got_m50_m10 = _geodesic_geom_area(GEO_SPHERE, band_m50_m10)
+    got_p80_p85 = _geodesic_geom_area(GEO_SPHERE, band_p80_p85)
+
+    assert abs(got_m10_p10 - expected_m10_p10) / expected_m10_p10 < 1e-9, (
+        f"[-10,+10]: got {got_m10_p10} vs {expected_m10_p10}"
+    )
+    assert abs(got_m10_p20 - expected_asym) / expected_asym < 1e-9, (
+        f"[-10,+20]: got {got_m10_p20} vs {expected_asym}"
+    )
+    assert abs(got_m20_p10 - expected_asym) / expected_asym < 1e-9, (
+        f"[-20,+10]: got {got_m20_p10} vs {expected_asym}"
+    )
+    assert abs(got_m50_m10 - expected_m50_m10) / expected_m50_m10 < 1e-9, (
+        f"[-50,-10]: got {got_m50_m10} vs {expected_m50_m10}"
+    )
+    assert abs(got_p80_p85 - expected_p80_p85) / expected_p80_p85 < 1e-9, (
+        f"[80,85]: got {got_p80_p85} vs {expected_p80_p85}"
+    )
+
+    # All 4 winding combinations on [-10,+10] must produce identical area
+    for rev_outer in (False, True):
+        for rev_hole in (False, True):
+            combo = {
+                "type": "Polygon",
+                "coordinates": [_make_lat_ring_36(-10.0, rev_outer), _make_lat_ring_36(10.0, rev_hole)],
+            }
+            got_combo = _geodesic_geom_area(GEO_SPHERE, combo)
+            assert abs(got_combo - expected_m10_p10) / expected_m10_p10 < 1e-9, (
+                f"[-10,+10] rev=({rev_outer},{rev_hole}): got {got_combo}"
+            )
+
+    # Validation must recognize all 5 valid zonal bands (never INVALID_INPUT_DIFF)
+    for label, poly in [
+        ("[-10,+10]", band_m10_p10),
+        ("[-10,+20]", band_m10_p20),
+        ("[-20,+10]", band_m20_p10),
+        ("[-50,-10]", band_m50_m10),
+        ("[80,85]", band_p80_p85),
+    ]:
+        ok, reason = _validate_area_input(poly, 350.0)
+        assert ok, f"{label} falsely rejected as invalid: {reason}"
+
+    # evaluate_area with exact sphere result must never be SUSPECTED_TURF_BUG:
+    # [-10,+10] has 0.434% genuine sphere-vs-WGS84 equatorial diff -> EXPECTED_MODEL_DIFF (rel_err_sphere < 1e-12);
+    # [-50,-10] has 0.112% sphere-vs-WGS84 diff (< 0.2%) -> PASS; buggy 0.0 -> SUSPECTED_TURF_BUG.
+    ev_eq = evaluate_area({"geojson": band_m10_p10}, TurfResult(ok=True, result=expected_m10_p10))
+    assert ev_eq.verdict == Verdict.EXPECTED_MODEL_DIFF, f"[-10,+10] verdict: {ev_eq.verdict} ({ev_eq.summary})"
+    assert ev_eq.metrics["rel_err_sphere"] < 1e-12
+    ev_south = evaluate_area({"geojson": band_m50_m10}, TurfResult(ok=True, result=expected_m50_m10))
+    assert ev_south.verdict == Verdict.PASS, f"[-50,-10] verdict: {ev_south.verdict} ({ev_south.summary})"
+    assert ev_south.metrics["rel_err_sphere"] < 1e-12
+    ev_zero = evaluate_area({"geojson": band_m10_p10}, TurfResult(ok=True, result=0.0))
+    assert ev_zero.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Oversized holes (regular, polar+square, band+huge-square) must stay rejected (zero regression)
+    oversized_regular = {
+        "type": "Polygon",
+        "coordinates": [
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]],
+            [[-1.0, -1.0], [-1.0, 2.0], [2.0, 2.0], [2.0, -1.0], [-1.0, -1.0]],
+        ],
+    }
+    oversized_polar = {
+        "type": "Polygon",
+        "coordinates": [
+            _make_lat_ring_36(89.0, False),
+            [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+        ],
+    }
+    oversized_in_band = {
+        "type": "Polygon",
+        "coordinates": [
+            _make_lat_ring_36(-1.0, False),
+            _make_lat_ring_36(1.0, True),
+            [[0.0, -40.0], [90.0, -40.0], [90.0, 40.0], [0.0, 40.0], [0.0, -40.0]],
+        ],
+    }
+    assert _geodesic_geom_area(GEO_SPHERE, oversized_regular) < -1e6
+    assert _geodesic_geom_area(GEO_SPHERE, oversized_polar) < -1e6
+    assert _geodesic_geom_area(GEO_SPHERE, oversized_in_band) < -1e6
+    assert not _validate_area_input(oversized_regular, 3.0)[0]
+    assert not _validate_area_input(oversized_polar, 350.0)[0]
+    assert not _validate_area_input(oversized_in_band, 350.0)[0]
+
+    # Same-hemisphere oversized polar holes must remain negative and rejected as INVALID_INPUT_DIFF
+    for label, oversized_same_hemi in [
+        ("[+85N CCW, +80N CW]", {"type": "Polygon", "coordinates": [_make_lat_ring_36(85.0, False), _make_lat_ring_36(80.0, True)]}),
+        ("[-85S CW, -80S CCW]", {"type": "Polygon", "coordinates": [_make_lat_ring_36(-85.0, True), _make_lat_ring_36(-80.0, False)]}),
+        ("[-50S CW, -10S CCW]", {"type": "Polygon", "coordinates": [_make_lat_ring_36(-50.0, True), _make_lat_ring_36(-10.0, False)]}),
+    ]:
+        area_val = _geodesic_geom_area(GEO_SPHERE, oversized_same_hemi)
+        assert area_val < -1e6, f"{label} expected < -1e6, got {area_val}"
+        ok, _ = _validate_area_input(oversized_same_hemi, 350.0)
+        assert not ok, f"{label} should be rejected by _validate_area_input"
+        ev_invalid = evaluate_area({"geojson": oversized_same_hemi}, TurfResult(ok=True, result=0.0))
+        assert ev_invalid.verdict == Verdict.INVALID_INPUT_DIFF, (
+            f"{label} expected INVALID_INPUT_DIFF, got {ev_invalid.verdict} ({ev_invalid.summary})"
+        )
+
+    # Northern complement zonal band [+85N CW, +80N CCW] is valid and matches expected_p80_p85
+    north_complement_band = {
+        "type": "Polygon",
+        "coordinates": [_make_lat_ring_36(85.0, True), _make_lat_ring_36(80.0, False)],
+    }
+    ok_comp, reason_comp = _validate_area_input(north_complement_band, 350.0)
+    assert ok_comp, f"[+85N CW, +80N CCW] falsely rejected: {reason_comp}"
+    got_comp = _geodesic_geom_area(GEO_SPHERE, north_complement_band)
+    assert abs(got_comp - expected_p80_p85) / expected_p80_p85 < 1e-9, (
+        f"[+85N CW, +80N CCW]: got {got_comp} vs {expected_p80_p85}"
+    )
+
+    # Unclosed 3-point polar ring and unclosed 4-point antimeridian ring CD / north-info checks
+    from oracles import _geodesic_ring_north_info
+
+    unclosed_polar_3 = [[0.0, 80.0], [120.0, 81.0], [-120.0, 82.0]]
+    closed_polar_3 = [*unclosed_polar_3, unclosed_polar_3[0]]
+    cd_unclosed_polar_3 = _chamberlain_duquette_ring_area(unclosed_polar_3)
+    cd_closed_polar_3 = _chamberlain_duquette_ring_area(closed_polar_3)
+    assert cd_unclosed_polar_3 > 0.0
+    assert cd_unclosed_polar_3 == cd_closed_polar_3
+    d2r = math.pi / 180.0
+    factor = (TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M) / 2.0
+    wrongly_unwrapped_lons = [0.0, 120.0, 240.0]
+    wrongly_unwrapped_cd = abs(
+        sum(
+            (wrongly_unwrapped_lons[(i + 2) % 3] * d2r - wrongly_unwrapped_lons[i] * d2r)
+            * math.sin(unclosed_polar_3[(i + 1) % 3][1] * d2r)
+            for i in range(3)
+        )
+        * factor
+    )
+    assert cd_unclosed_polar_3 != wrongly_unwrapped_cd
+    info_unclosed_ccw = _geodesic_ring_north_info(GEO_SPHERE, unclosed_polar_3)
+    info_closed_ccw = _geodesic_ring_north_info(GEO_SPHERE, closed_polar_3)
+    assert info_unclosed_ccw == info_closed_ccw
+    assert abs(info_unclosed_ccw[1] - 360.0) < 1e-9
+    info_unclosed_cw = _geodesic_ring_north_info(GEO_SPHERE, list(reversed(unclosed_polar_3)))
+    assert abs(info_unclosed_cw[1] + 360.0) < 1e-9
+    assert abs(info_unclosed_cw[0] - info_unclosed_ccw[0]) / info_unclosed_ccw[0] < 1e-12
+
+    unclosed_am_4 = [[179.0, 0.0], [-179.0, 0.0], [-179.0, 1.0], [179.0, 1.0]]
+    closed_am_4 = [*unclosed_am_4, unclosed_am_4[0]]
+    shifted_am_4 = [[179.0, 0.0], [181.0, 0.0], [181.0, 1.0], [179.0, 1.0], [179.0, 0.0]]
+    unclosed_am_4_closing_jump = [[179.0, 1.0], [179.0, 0.0], [-179.0, 0.0], [-179.0, 1.0]]
+    cd_shifted_am_4 = _chamberlain_duquette_ring_area(shifted_am_4)
+    cd_unclosed_am_4 = _chamberlain_duquette_ring_area(unclosed_am_4)
+    cd_closed_am_4 = _chamberlain_duquette_ring_area(closed_am_4)
+    cd_unclosed_am_4_closing = _chamberlain_duquette_ring_area(unclosed_am_4_closing_jump)
+    assert cd_unclosed_am_4 == cd_closed_am_4
+    assert abs(cd_unclosed_am_4 - cd_shifted_am_4) / cd_shifted_am_4 < 1e-12
+    assert abs(cd_unclosed_am_4_closing - cd_shifted_am_4) / cd_shifted_am_4 < 1e-12

@@ -1478,19 +1478,67 @@ def _geodesic_ring_area(geod: Geodesic, ring: list[list[float]]) -> float:
     return abs(float(area_signed))
 
 
+def _geodesic_ring_north_info(geod: Geodesic, ring: list[list[float]]) -> tuple[float, float, float]:
+    """Return (area_north, net_lon_deg, area_ellipsoid) for a pole-enclosing ring."""
+    pts = (
+        ring[:-1]
+        if len(ring) > 1 and ring[0][0] == ring[-1][0] and ring[0][1] == ring[-1][1]
+        else ring
+    )
+    m = len(pts)
+    net = (
+        sum(_wrap_dlon_deg(float(pts[i][0]), float(pts[(i + 1) % m][0])) for i in range(m))
+        if m >= 2
+        else 0.0
+    )
+    poly = geod.Polygon(False)
+    for pos in pts:
+        poly.AddPoint(float(pos[1]), float(pos[0]))
+    _, _, area_north = poly.Compute(net < 0.0, False)
+    return float(area_north), net, float(poly.area0)
+
+
+def _geodesic_polygon_area(geod: Geodesic, rings: list[list[list[float]]]) -> float:
+    if not rings:
+        return 0.0
+    outer = rings[0]
+    holes = rings[1:]
+    if _ring_is_polar_enclosing(outer):
+        polar_holes = [h for h in holes if _ring_is_polar_enclosing(h)]
+        non_polar_holes = [h for h in holes if not _ring_is_polar_enclosing(h)]
+        if len(polar_holes) == 1:
+            outer_north, outer_net, area0 = _geodesic_ring_north_info(geod, outer)
+            hole_north, hole_net, _ = _geodesic_ring_north_info(geod, polar_holes[0])
+            half = 0.5 * area0
+            outer_is_north = outer_north <= half
+            hole_is_north = hole_north <= half
+            if outer_is_north != hole_is_north:
+                base = abs(outer_north - hole_north)
+            else:
+                outer_cap = outer_north if outer_is_north else area0 - outer_north
+                hole_cap = hole_north if hole_is_north else area0 - hole_north
+                outer_encloses_complement = (
+                    (outer_is_north and outer_net < 0.0)
+                    or ((not outer_is_north) and outer_net > 0.0)
+                )
+                if outer_encloses_complement and outer_net * hole_net < 0.0 and hole_cap > outer_cap:
+                    base = hole_cap - outer_cap
+                else:
+                    base = outer_cap - hole_cap
+            return base - sum(_geodesic_ring_area(geod, h) for h in non_polar_holes)
+    total = _geodesic_ring_area(geod, outer)
+    for hole in holes:
+        total -= _geodesic_ring_area(geod, hole)
+    return total
+
+
 def _geodesic_geom_area(geod: Geodesic, geom: dict[str, Any]) -> float:
     t = geom.get("type")
     if t == "Polygon":
-        rings = geom.get("coordinates", [])
-        if not rings:
-            return 0.0
-        total = _geodesic_ring_area(geod, rings[0])
-        for hole in rings[1:]:
-            total -= _geodesic_ring_area(geod, hole)
-        return total
+        return _geodesic_polygon_area(geod, geom.get("coordinates", []))
     if t == "MultiPolygon":
         return sum(
-            _geodesic_geom_area(geod, {"type": "Polygon", "coordinates": poly})
+            _geodesic_polygon_area(geod, poly)
             for poly in geom.get("coordinates", [])
         )
     return 0.0
@@ -1549,9 +1597,7 @@ def _validate_area_input(geom: dict[str, Any], max_lon_jump: float) -> tuple[boo
         for rings in polys:
             if not rings:
                 return False
-            outer_a = _geodesic_ring_area(GEO_SPHERE, rings[0])
-            holes_a = sum(_geodesic_ring_area(GEO_SPHERE, h) for h in rings[1:])
-            if holes_a > outer_a + 1e-6:
+            if _geodesic_polygon_area(GEO_SPHERE, rings) < -1e-6:
                 return False
         return True
 
@@ -1606,16 +1652,25 @@ def _ring_max_lon_jump(geom: dict[str, Any]) -> float:
 
 def _chamberlain_duquette_ring_area(ring: list[list[float]]) -> float:
     """Independent reference implementation of Chamberlain & Duquette (2007) JPL 07-03 Eq. (1)."""
-    n = len(ring) - 1
+    is_closed = len(ring) > 1 and ring[0][0] == ring[-1][0] and ring[0][1] == ring[-1][1]
+    n = len(ring) - 1 if is_closed else len(ring)
     if n <= 2:
         return 0.0
     factor = (TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M) / 2.0
     d2r = math.pi / 180.0
+    lons = [float(ring[i][0]) for i in range(n)]
+    net_lon = sum(_wrap_dlon_deg(lons[i], lons[(i + 1) % n]) for i in range(n))
+    is_polar = abs(abs(net_lon) - 360.0) <= 1.0
+    if not is_polar and any(abs(lons[(i + 1) % n] - lons[i]) > 180.0 for i in range(n)):
+        unwrapped = [lons[0]]
+        for i in range(1, n):
+            unwrapped.append(unwrapped[-1] + _wrap_dlon_deg(lons[i - 1], lons[i]))
+        lons = unwrapped
     total = 0.0
     for i in range(n):
-        lo = ring[i][0] * d2r
-        mid_lat = ring[(i + 1) % n][1] * d2r
-        hi = ring[(i + 2) % n][0] * d2r
+        lo = lons[i] * d2r
+        mid_lat = float(ring[(i + 1) % n][1]) * d2r
+        hi = lons[(i + 2) % n] * d2r
         total += (hi - lo) * math.sin(mid_lat)
     return abs(total * factor)
 
