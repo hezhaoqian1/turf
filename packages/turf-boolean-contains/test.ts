@@ -1277,3 +1277,659 @@ test("turf-boolean-contains -- #3A/#3B 5e-14 boundary tolerance and #2B antimeri
 
   t.end();
 });
+
+test("turf-boolean-contains -- exact Shewchuk predicates, narrow notches/holes, and exact line coverage", (t) => {
+  const E = Number.EPSILON;
+  const ULP_50 = 7.105427357601002e-15;
+
+  // 1a: Strictly interior slanted line 3*EPS (and 1*EPS) inside diagonal edge
+  const tri1 = polygon([
+    [
+      [0, 0],
+      [2, 2],
+      [0, 2],
+      [0, 0],
+    ],
+  ]);
+  t.true(
+    contains(
+      tri1,
+      lineString([
+        [0, 0],
+        [1, 1 + 3 * E],
+      ])
+    ),
+    "1a: triangle contains strictly interior line 3*EPS off diagonal"
+  );
+  t.true(
+    contains(
+      tri1,
+      lineString([
+        [0, 0],
+        [1, 1 + E],
+      ])
+    ),
+    "1a (1-EPS): triangle contains strictly interior line 1*EPS off diagonal"
+  );
+  t.true(
+    contains(
+      tri1,
+      lineString([
+        [1, 1 + 3 * E],
+        [0, 0],
+      ])
+    ),
+    "1a (reversed): triangle contains reversed strictly interior line"
+  );
+  t.true(
+    contains(
+      polygon([
+        [
+          [100, 50],
+          [102, 52],
+          [100, 52],
+          [100, 50],
+        ],
+      ]),
+      lineString([
+        [100, 50],
+        [101, 51 + 2 * ULP_50],
+      ])
+    ),
+    "1a (large coord [100, 50]): triangle contains strictly interior line 2 ULPs off diagonal"
+  );
+
+  // 1b: Concave 2*EPS (and 1*EPS / 1/3) notch rejects chord passing outside
+  const concave1 = polygon([
+    [
+      [0, 0],
+      [1, 1 + 2 * E],
+      [2, 2],
+      [0, 2],
+      [0, 0],
+    ],
+  ]);
+  const lineOut = lineString([
+    [0, 0],
+    [2, 2],
+    [1, 1.5],
+  ]);
+  t.false(
+    contains(concave1, lineOut),
+    "1b: concave 2*EPS notch rejects polyline whose first edge crosses exterior"
+  );
+  t.false(
+    contains(concave1, tri1),
+    "1b (poly-in-poly): concave 2*EPS notch rejects un-notched triangle"
+  );
+  t.false(
+    contains(
+      polygon([
+        [
+          [0, 0],
+          [1, 1 + E],
+          [2, 2],
+          [0, 2],
+          [0, 0],
+        ],
+      ]),
+      lineOut
+    ),
+    "1b (1-EPS): concave 1*EPS notch rejects chord passing outside"
+  );
+  t.false(
+    contains(
+      polygon([
+        [
+          [0, 0],
+          [1, 1 / 3],
+          [3, 1],
+          [3, 0],
+          [0, 0],
+        ],
+      ]),
+      polygon([
+        [
+          [0, 0],
+          [3, 1],
+          [3, 0],
+          [0, 0],
+        ],
+      ])
+    ),
+    "1b (1/3 sub-ULP dent): dented lower triangle rejects un-dented triangle"
+  );
+
+  // 2a: Narrow V-notch (1e-12, 45-deg, near-endpoint, and 4-ULP ultra-narrow)
+  const notched = polygon([
+    [
+      [0, 0],
+      [100, 0],
+      [100, 10],
+      [50 + 1e-12, 10],
+      [50, 4],
+      [50 - 1e-12, 10],
+      [0, 10],
+      [0, 0],
+    ],
+  ]);
+  const crossNotch = lineString([
+    [1, 5],
+    [99, 5],
+  ]);
+  t.false(
+    contains(notched, crossNotch),
+    "2a: polygon with 1e-12 narrow V-notch rejects crossing line"
+  );
+  t.false(
+    contains(
+      notched,
+      lineString([
+        [99, 5],
+        [1, 5],
+      ])
+    ),
+    "2a (reversed): polygon with 1e-12 narrow V-notch rejects reversed crossing line"
+  );
+  t.true(
+    contains(
+      notched,
+      lineString([
+        [1, 4],
+        [99, 4],
+      ])
+    ),
+    "2a (grazing tip): polygon with narrow V-notch contains line grazing notch apex"
+  );
+  t.false(
+    contains(
+      polygon([
+        [
+          [0, 0],
+          [100, 100],
+          [90, 110],
+          [45 + 1e-12, 65 + 1e-12],
+          [50, 56],
+          [45 - 1e-12, 65 - 1e-12],
+          [-10, 10],
+          [0, 0],
+        ],
+      ]),
+      lineString([
+        [1, 11],
+        [91, 101],
+      ])
+    ),
+    "2a (45-deg): rotated narrow V-notch rejects 45-deg crossing line"
+  );
+  t.false(
+    contains(
+      polygon([
+        [
+          [0, 0],
+          [100, 0],
+          [100, 10],
+          [50 + 4 * ULP_50, 10],
+          [50, 4],
+          [50 - 4 * ULP_50, 10],
+          [0, 10],
+          [0, 0],
+        ],
+      ]),
+      crossNotch
+    ),
+    "2a (4-ULP ultra-narrow): sub-ULP-t V-notch rejects crossing line"
+  );
+
+  // 2b: Narrow hole (8e-13, 1-ULP, MultiPolygon, and polygon-in-polygon)
+  const holedNarrow = polygon([
+    [
+      [0, 0],
+      [100, 0],
+      [100, 10],
+      [0, 10],
+      [0, 0],
+    ],
+    [
+      [50 - 4e-13, 2],
+      [50 + 4e-13, 2],
+      [50 + 4e-13, 8],
+      [50 - 4e-13, 8],
+      [50 - 4e-13, 2],
+    ],
+  ]);
+  t.false(
+    contains(holedNarrow, crossNotch),
+    "2b: polygon with 8e-13 narrow hole rejects crossing line"
+  );
+  t.false(
+    contains(multiPolygon([holedNarrow.geometry.coordinates]), crossNotch),
+    "2b (MultiPolygon): MultiPolygon with 8e-13 narrow hole rejects crossing line"
+  );
+  t.false(
+    contains(
+      polygon([
+        [
+          [0, 0],
+          [100, 0],
+          [100, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [50, 2],
+          [50 + ULP_50, 2],
+          [50 + ULP_50, 8],
+          [50, 8],
+          [50, 2],
+        ],
+      ]),
+      crossNotch
+    ),
+    "2b (1-ULP hole): polygon with 1-ULP wide hole rejects crossing line"
+  );
+  t.false(
+    contains(
+      holedNarrow,
+      polygon([
+        [
+          [1, 3],
+          [99, 3],
+          [99, 7],
+          [1, 7],
+          [1, 3],
+        ],
+      ])
+    ),
+    "2b (poly-in-poly): polygon with narrow hole rejects polygon cutting across hole"
+  );
+
+  // 3: Exact collinear segment coverage rejects 4e-12 (and 45-deg / vertical / 1-EPS bend) gaps
+  const uLine = lineString([
+    [0, 0],
+    [499.999999999998, 0],
+    [499.999999999998, 10],
+    [500.000000000002, 10],
+    [500.000000000002, 0],
+    [1000, 0],
+  ]);
+  const straightLine = lineString([
+    [0, 0],
+    [1000, 0],
+  ]);
+  t.false(
+    contains(uLine, straightLine),
+    "3: U-shaped LineString with 4e-12 collinear gap does not contain straight line"
+  );
+  t.false(
+    contains(
+      uLine,
+      lineString([
+        [1000, 0],
+        [0, 0],
+      ])
+    ),
+    "3 (reversed): U-shaped LineString with 4e-12 gap rejects reversed straight line"
+  );
+  t.false(
+    contains(
+      lineString([
+        [0, 0],
+        [499.999999999998, 499.999999999998],
+        [499.999999999998, 510],
+        [500.000000000002, 510],
+        [500.000000000002, 500.000000000002],
+        [1000, 1000],
+      ]),
+      lineString([
+        [0, 0],
+        [1000, 1000],
+      ])
+    ),
+    "3 (45-deg): 45-deg U-shaped LineString with 4e-12 gap rejects straight diagonal"
+  );
+  t.false(
+    contains(
+      lineString([
+        [0, 0],
+        [0, 499.999999999998],
+        [10, 499.999999999998],
+        [10, 500.000000000002],
+        [0, 500.000000000002],
+        [0, 1000],
+      ]),
+      lineString([
+        [0, 0],
+        [0, 1000],
+      ])
+    ),
+    "3 (vertical): vertical U-shaped LineString with 4e-12 gap rejects vertical line"
+  );
+  t.true(
+    contains(
+      lineString([
+        [0, 0],
+        [500, 0],
+        [500, 10],
+        [500, 0],
+        [1000, 0],
+      ]),
+      straightLine
+    ),
+    "3 (zero-gap control): continuous touching LineString contains straight line"
+  );
+  t.false(
+    contains(
+      lineString([
+        [0, 0],
+        [500, E],
+        [1000, 0],
+      ]),
+      straightLine
+    ),
+    "3 (1-EPS bend): 1*EPS bent LineString does not contain straight chord"
+  );
+
+  // Reviewer Blocker 1 (0.5-ULP midpoint rounding & skipped loc === 0)
+  // 1A: upperPoly with (14, 1 + 8*E) inward dent above chord (0, 1) -> (20, 1 + 11*E)
+  const upperPoly1A = polygon([
+    [
+      [0, 2],
+      [0, 1],
+      [14, 1 + 8 * E],
+      [20, 1 + 11 * E],
+      [20, 2],
+      [0, 2],
+    ],
+  ]);
+  const chord1AB = lineString([
+    [0, 1],
+    [20, 1 + 11 * E],
+  ]);
+  t.false(
+    contains(upperPoly1A, chord1AB),
+    "1A (line): 0.3-ULP inward-dented upper polygon rejects chord whose float64 midpoint rounds inside"
+  );
+  t.false(
+    contains(
+      upperPoly1A,
+      polygon([
+        [
+          [0, 2],
+          [0, 1],
+          [20, 1 + 11 * E],
+          [20, 2],
+          [0, 2],
+        ],
+      ])
+    ),
+    "1A (poly): 0.3-ULP inward-dented upper polygon rejects un-dented upper polygon"
+  );
+
+  // 1B: lowerPoly with (14, 1 + 8*E) outward bulge above chord (0, 1) -> (20, 1 + 11*E)
+  const lowerPoly1B = polygon([
+    [
+      [0, 0],
+      [20, 0],
+      [20, 1 + 11 * E],
+      [14, 1 + 8 * E],
+      [0, 1],
+      [0, 0],
+    ],
+  ]);
+  t.true(
+    contains(lowerPoly1B, chord1AB),
+    "1B: 0.3-ULP outward-bulged lower polygon contains chord whose float64 midpoint rounds outside"
+  );
+
+  // 1C: 0.5-ULP chord (0, 1) -> (2, 1 + E) whose midpoint rounds onto boundary vertex (1, 1)
+  const p1_1C = polygon([
+    [
+      [0, 0],
+      [2, 0],
+      [2, 1 + E],
+      [1, 1],
+      [0, 1],
+      [0, 0],
+    ],
+  ]);
+  t.false(
+    contains(
+      p1_1C,
+      polygon([
+        [
+          [0, 0],
+          [2, 0],
+          [2, 1 + E],
+          [0, 1],
+          [0, 0],
+        ],
+      ])
+    ),
+    "1C (poly): concave 0.5-ULP dented polygon rejects un-dented polygon"
+  );
+  t.false(
+    contains(
+      p1_1C,
+      lineString([
+        [0, 1],
+        [2, 1 + E],
+        [1, 0.5],
+      ])
+    ),
+    "1C (line): concave 0.5-ULP dented polygon rejects polyline bridging dent"
+  );
+  const upper1C = polygon([
+    [
+      [0, 2],
+      [0, 1],
+      [1, 1],
+      [2, 1 + E],
+      [2, 2],
+      [0, 2],
+    ],
+  ]);
+  t.true(
+    contains(
+      upper1C,
+      lineString([
+        [0, 1],
+        [2, 1 + E],
+      ])
+    ),
+    "1C (upper): convex 0.5-ULP bulged upper polygon contains interior chord"
+  );
+
+  // Reviewer Blocker 2 (1-ULP interval collapse when proper-crossing shortcut does not fire)
+  // 2A: MultiPolygon with 1-ULP wide hole
+  const mpHole2A = multiPolygon([
+    [
+      [
+        [0, 0],
+        [100, 0],
+        [100, 10],
+        [0, 10],
+        [0, 0],
+      ],
+      [
+        [50, 2],
+        [50, 8],
+        [50 + ULP_50, 8],
+        [50 + ULP_50, 2],
+        [50, 2],
+      ],
+    ],
+  ]);
+  t.false(
+    contains(mpHole2A, crossNotch),
+    "2A: MultiPolygon with 1-ULP wide hole rejects crossing line"
+  );
+
+  // 2B: Polygon with 1-ULP wide notch whose shoulder vertices lie on y = 5
+  const vNotch2B = polygon([
+    [
+      [0, 0],
+      [100, 0],
+      [100, 10],
+      [50 + ULP_50, 10],
+      [50 + ULP_50, 5],
+      [50, 3],
+      [50, 5],
+      [50, 10],
+      [0, 10],
+      [0, 0],
+    ],
+  ]);
+  t.false(
+    contains(vNotch2B, crossNotch),
+    "2B: Polygon with 1-ULP wide notch touching line at shoulder vertices rejects crossing line"
+  );
+
+  // 2C: Polygon with 1-ULP wide bay along bottom boundary edge
+  const bayPoly2C = polygon([
+    [
+      [0, 0],
+      [50, 0],
+      [50, 1],
+      [50 + ULP_50, 1],
+      [50 + ULP_50, 0],
+      [100, 0],
+      [100, 10],
+      [0, 10],
+      [0, 0],
+    ],
+  ]);
+  t.false(
+    contains(
+      bayPoly2C,
+      polygon([
+        [
+          [0, 0],
+          [100, 0],
+          [100, 10],
+          [0, 10],
+          [0, 0],
+        ],
+      ])
+    ),
+    "2C (poly): Polygon with 1-ULP bay along bottom edge rejects un-notched rectangle"
+  );
+  t.false(
+    contains(
+      bayPoly2C,
+      lineString([
+        [0, 0],
+        [100, 0],
+        [50, 5],
+      ])
+    ),
+    "2C (line): Polygon with 1-ULP bay along bottom edge rejects polyline bridging bay mouth"
+  );
+
+  // Reviewer v2 Blocker (isSegmentCoveredByLine non-finite / overflow / underflow / subnormal coordinates)
+  t.false(
+    contains(
+      lineString([
+        [-1, 0],
+        [0, 0],
+        [5, NaN],
+        [10, 0],
+        [11, 0],
+      ]),
+      lineString([
+        [0, 0],
+        [10, 0],
+      ])
+    ),
+    "v2 Blocker 1: LineString with NaN vertex does not contain bridging segment"
+  );
+  t.false(
+    contains(
+      lineString([
+        [0, 0],
+        [0.5e160, 0.4e160],
+        [1e160, 1e160],
+        [1e160, 1e160],
+      ]),
+      lineString([
+        [0, 0],
+        [1e160, 1e160],
+      ])
+    ),
+    "v2 Blocker 2: 1e160 bent LineString (float64 det overflow) does not contain chord"
+  );
+  t.false(
+    contains(
+      lineString([
+        [-1, -1],
+        [0, 0],
+        [Infinity, Infinity],
+        [10, 10],
+        [11, 11],
+      ]),
+      lineString([
+        [0, 0],
+        [10, 10],
+      ])
+    ),
+    "v2 Blocker 3: LineString with Infinity vertex does not contain bridging segment"
+  );
+  t.false(
+    contains(
+      lineString([
+        [0, 0],
+        [5e-201, 1e-201],
+        [1e-200, 0],
+      ]),
+      lineString([
+        [0, 0],
+        [1e-200, 0],
+      ])
+    ),
+    "v2 Blocker 4: 1e-200 bent LineString (float64 det underflow) does not contain chord"
+  );
+  t.false(
+    contains(
+      lineString([
+        [0, 0],
+        [5e-323, 5e-323],
+        [1e-322, 0],
+      ]),
+      lineString([
+        [0, 0],
+        [1e-322, 0],
+      ])
+    ),
+    "v2 Blocker 5: subnormal bent LineString does not contain chord"
+  );
+  t.true(
+    contains(
+      lineString([
+        [0, 0],
+        [0.5e160, 0.5e160],
+        [1e160, 1e160],
+      ]),
+      lineString([
+        [0, 0],
+        [1e160, 1e160],
+      ])
+    ),
+    "v2 Positive 1: 1e160 collinear LineString contains spanning segment"
+  );
+  t.true(
+    contains(
+      lineString([
+        [0, 0],
+        [5e-323, 0],
+        [1e-322, 0],
+      ]),
+      lineString([
+        [0, 0],
+        [1e-322, 0],
+      ])
+    ),
+    "v2 Positive 2: subnormal collinear LineString contains spanning segment"
+  );
+
+  t.end();
+});

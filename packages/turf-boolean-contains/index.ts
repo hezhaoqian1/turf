@@ -15,9 +15,26 @@ import { booleanPointInPolygon } from "@turf/boolean-point-in-polygon";
 import { booleanPointOnLine as isPointOnLine } from "@turf/boolean-point-on-line";
 import { getGeom } from "@turf/invariant";
 
-const ULP_TOLERANCE = 1e-14;
-// Wider slack only adds harmless split params on grazing crossings.
-const SPLIT_PARAM_TOLERANCE = 1e-12;
+const SPLITTER = 134217729;
+const F64_BUF = new ArrayBuffer(8);
+const F64_VIEW = new DataView(F64_BUF);
+const INV_2_53 = Number.EPSILON / 2;
+const ZERO_RAT: Rat = [0n, 1n];
+const ONE_RAT: Rat = [1n, 1n];
+
+type Dyadic = [bigint, number];
+type Rat = [bigint, bigint];
+type RationalPoint = {
+  mxNum: bigint;
+  mxExp: number;
+  myNum: bigint;
+  myExp: number;
+  den: bigint;
+  mxLo: number;
+  mxHi: number;
+  myLo: number;
+  myHi: number;
+};
 
 /**
  * booleanContains returns True if the second geometry is completely contained by the first geometry.
@@ -345,7 +362,6 @@ function isLineOnLine(
   const coords1 = lineString1.coordinates;
   const coords2 = lineString2.coordinates;
   if (coords1.length < 2 || coords2.length < 2) return false;
-  if (!coords2.every((pt) => isPointOnLine(pt, lineString1))) return false;
   let hasNonZeroSegment = false;
   for (let i = 0; i < coords2.length - 1; i++) {
     if (compareCoords(coords2[i], coords2[i + 1])) continue;
@@ -356,85 +372,453 @@ function isLineOnLine(
   return hasNonZeroSegment || isPointInLineInterior(coords2[0], lineString1);
 }
 
-function coordsScale(
-  a: Position,
-  b: Position,
-  c: Position,
-  d: Position
-): number {
-  return Math.max(
-    Math.abs(a[0]),
-    Math.abs(a[1]),
-    Math.abs(b[0]),
-    Math.abs(b[1]),
-    Math.abs(c[0]),
-    Math.abs(c[1]),
-    Math.abs(d[0]),
-    Math.abs(d[1])
-  );
+function growExp(e: number[], b: number): number[] {
+  if (b === 0) return e;
+  const out: number[] = [];
+  let q = b;
+  for (const a of e) {
+    const sum = q + a;
+    const bv = sum - q;
+    const err = q - (sum - bv) + (a - bv);
+    if (err !== 0) out.push(err);
+    q = sum;
+  }
+  if (q !== 0) out.push(q);
+  return out;
 }
 
-// 1D parametric interval coverage of segment a->b by collinear segments of lineCoords.
+function addProd(e: number[], a: number, b: number, sign: 1 | -1): number[] {
+  if (a === 0 || b === 0) return e;
+  const x = a * b;
+  const ca = SPLITTER * a;
+  const ahi = ca - (ca - a);
+  const cb = SPLITTER * b;
+  const bhi = cb - (cb - b);
+  const err =
+    (a - ahi) * (b - bhi) - (x - ahi * bhi - (a - ahi) * bhi - ahi * (b - bhi));
+  return growExp(growExp(e, sign * err), sign * x);
+}
+
+// Exact-sign Shewchuk evaluation of (b - a) x (d - c).
+function det2Exact(a: Position, b: Position, c: Position, d: Position): number {
+  const ux = b[0] - a[0];
+  const uy = b[1] - a[1];
+  const vx = d[0] - c[0];
+  const vy = d[1] - c[1];
+  const p1 = ux * vy;
+  const p2 = uy * vx;
+  const det = p1 - p2;
+  const z1 = ux === 0 || vy === 0;
+  const z2 = uy === 0 || vx === 0;
+  if (z1 && z2) return 0;
+  if (
+    det !== 0 &&
+    (z1 ||
+      z2 ||
+      p1 > 0 !== p2 > 0 ||
+      Math.abs(det) > 4 * Number.EPSILON * (Math.abs(p1) + Math.abs(p2)))
+  )
+    return det;
+  let e = addProd([], b[0], d[1], 1);
+  e = addProd(e, b[0], c[1], -1);
+  e = addProd(e, a[0], d[1], -1);
+  e = addProd(e, a[0], c[1], 1);
+  e = addProd(e, b[1], d[0], -1);
+  e = addProd(e, b[1], c[0], 1);
+  e = addProd(e, a[1], d[0], 1);
+  e = addProd(e, a[1], c[0], -1);
+  let sum = 0;
+  for (const v of e) sum += v;
+  return Number.isFinite(sum) ? sum : det;
+}
+
+function orient2dSign(a: Position, b: Position, c: Position): -1 | 0 | 1 {
+  const v = det2Exact(a, b, a, c);
+  return v > 0 ? 1 : v < 0 ? -1 : 0;
+}
+
+// Exact point-in-ring: 1 = interior, 0 = boundary, -1 = exterior.
+function classifyPointInRing(pt: Position, ring: Position[]): -1 | 0 | 1 {
+  let inside = false;
+  for (let i = 0; ring.length >= 4 && i < ring.length - 1; i++) {
+    const a = ring[i];
+    const b = ring[i + 1];
+    const straddle = a[1] > pt[1] !== b[1] > pt[1];
+    const inBox =
+      pt[0] >= Math.min(a[0], b[0]) &&
+      pt[0] <= Math.max(a[0], b[0]) &&
+      pt[1] >= Math.min(a[1], b[1]) &&
+      pt[1] <= Math.max(a[1], b[1]);
+    if (!straddle && !inBox) continue;
+    const o = orient2dSign(a, b, pt);
+    if (inBox && o === 0) return 0;
+    if (straddle && (a[1] < b[1] ? o > 0 : o < 0)) inside = !inside;
+  }
+  return inside ? 1 : -1;
+}
+
+function classifyPointInPolygonal(
+  pt: Position,
+  polygonal: Polygon | MultiPolygon
+): -1 | 0 | 1 {
+  const polys =
+    polygonal.type === "Polygon"
+      ? [polygonal.coordinates]
+      : polygonal.coordinates;
+  let onBoundary = false;
+  for (const rings of polys) {
+    const outer = rings.length ? classifyPointInRing(pt, rings[0]) : -1;
+    if (outer <= 0) {
+      if (outer === 0) onBoundary = true;
+      continue;
+    }
+    let holeLoc = -1;
+    for (let h = 1; h < rings.length && holeLoc <= 0; h++)
+      holeLoc = Math.max(holeLoc, classifyPointInRing(pt, rings[h]));
+    if (holeLoc === 0) onBoundary = true;
+    else if (holeLoc < 0) return 1;
+  }
+  return onBoundary ? 0 : -1;
+}
+
+// Exact 1D dominant-axis interval coverage of segment a->b by collinear segments of lineCoords.
 function isSegmentCoveredByLine(
   a: Position,
   b: Position,
   lineCoords: Position[]
 ): boolean {
-  const [ax, ay] = a;
-  const dx = b[0] - ax;
-  const dy = b[1] - ay;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq === 0) return true;
-  const segLen = Math.sqrt(lenSq);
+  if (
+    a.length < 2 ||
+    b.length < 2 ||
+    !Number.isFinite(a[0]) ||
+    !Number.isFinite(a[1]) ||
+    !Number.isFinite(b[0]) ||
+    !Number.isFinite(b[1])
+  ) {
+    return false;
+  }
+  const ax = Math.abs(b[0] - a[0]) >= Math.abs(b[1] - a[1]) ? 0 : 1;
+  const [u0, u1] = a[ax] <= b[ax] ? [a[ax], b[ax]] : [b[ax], a[ax]];
+  if (u0 === u1) return true;
+  const safeAB =
+    isSafeFloatCoord(a[0]) &&
+    isSafeFloatCoord(a[1]) &&
+    isSafeFloatCoord(b[0]) &&
+    isSafeFloatCoord(b[1]);
   const intervals: [number, number][] = [];
-
   for (let i = 0; i < lineCoords.length - 1; i++) {
     const c = lineCoords[i];
     const d = lineCoords[i + 1];
-    if (compareCoords(c, d)) continue;
-    const dx2 = d[0] - c[0];
-    const dy2 = d[1] - c[1];
-    const edgeLen = Math.hypot(dx2, dy2);
-    if (Math.abs(dx * dy2 - dy * dx2) > ULP_TOLERANCE * segLen * edgeLen)
-      continue;
-    const crossTol =
-      ULP_TOLERANCE *
-      Math.min(coordsScale(a, b, c, d), Math.max(segLen, edgeLen)) *
-      segLen;
     if (
-      Math.abs((c[0] - ax) * dy - (c[1] - ay) * dx) > crossTol ||
-      Math.abs((d[0] - ax) * dy - (d[1] - ay) * dx) > crossTol
+      c.length < 2 ||
+      d.length < 2 ||
+      !Number.isFinite(c[0]) ||
+      !Number.isFinite(c[1]) ||
+      !Number.isFinite(d[0]) ||
+      !Number.isFinite(d[1]) ||
+      compareCoords(c, d)
     ) {
       continue;
     }
-    const tc = ((c[0] - ax) * dx + (c[1] - ay) * dy) / lenSq;
-    const td = ((d[0] - ax) * dx + (d[1] - ay) * dy) / lenSq;
-    const lo = Math.max(0, Math.min(tc, td));
-    const hi = Math.min(1, Math.max(tc, td));
-    if (hi > lo) intervals.push([lo, hi]);
+    const lo = Math.max(u0, Math.min(c[ax], d[ax]));
+    const hi = Math.min(u1, Math.max(c[ax], d[ax]));
+    const orient =
+      safeAB &&
+      isSafeFloatCoord(c[0]) &&
+      isSafeFloatCoord(c[1]) &&
+      isSafeFloatCoord(d[0]) &&
+      isSafeFloatCoord(d[1])
+        ? orient2dSign
+        : orient2dBigSign;
+    if (hi > lo && orient(a, b, c) === 0 && orient(a, b, d) === 0)
+      intervals.push([lo, hi]);
   }
-
   if (!intervals.length) return false;
   intervals.sort((u, v) => u[0] - v[0]);
-  if (intervals[0][0] > ULP_TOLERANCE) return false;
+  if (intervals[0][0] > u0) return false;
   let covered = intervals[0][1];
   for (let i = 1; i < intervals.length; i++) {
-    if (intervals[i][0] > covered + ULP_TOLERANCE) return false;
+    if (intervals[i][0] > covered) return false;
     if (intervals[i][1] > covered) covered = intervals[i][1];
   }
-  return covered >= 1 - ULP_TOLERANCE;
+  return covered >= u1;
 }
 
-// Exact for axis-aligned vectors; Higham 2-ULP product bound otherwise.
-function isCrossZero(ux: number, uy: number, vx: number, vy: number): boolean {
-  const p1 = ux * vy;
-  const p2 = uy * vx;
-  const d = Math.abs(p1 - p2);
-  if (ux === 0 || uy === 0 || vx === 0 || vy === 0) return d === 0;
-  return d <= 2 * Number.EPSILON * (Math.abs(p1) + Math.abs(p2));
+function isSafeFloatCoord(x: number): boolean {
+  const ax = Math.abs(x);
+  return ax === 0 || (ax >= 1e-120 && ax <= 1e120);
 }
 
-// Single-pass split and classification of edge a->b against `rings` and `polygonal`.
+// Returns exact (a + b) / 2 in float64 via Knuth TwoSum when zero rounding occurs.
+function exactMidFloat(a: number, b: number): number | null {
+  const sum = a + b;
+  const bv = sum - a;
+  if (a - (sum - bv) + (b - bv) !== 0) return null;
+  const mid = sum * 0.5;
+  return mid * 2 === sum && isSafeFloatCoord(mid) ? mid : null;
+}
+
+// Extracts exact IEEE-754 dyadic rational [m, e] representing m * 2^e for finite x.
+function floatToDyadic(x: number): Dyadic {
+  if (x === 0) return [0n, 0];
+  F64_VIEW.setFloat64(0, x, false);
+  const bits = F64_VIEW.getBigUint64(0, false);
+  const neg = bits >> 63n !== 0n;
+  const expBits = Number((bits >> 52n) & 0x7ffn);
+  const frac = bits & 0xfffffffffffffn;
+  const mag = expBits === 0 ? frac : (1n << 52n) | frac;
+  const exp = expBits === 0 ? -1074 : expBits - 1075;
+  return [neg ? -mag : mag, exp];
+}
+
+function scaleDyadic(m: bigint, e: number, minE: number): bigint {
+  return m === 0n ? 0n : m << BigInt(e - minE);
+}
+
+function align4(
+  v0: number,
+  v1: number,
+  v2: number,
+  v3: number
+): [bigint, bigint, bigint, bigint] {
+  const [m0, e0] = floatToDyadic(v0);
+  const [m1, e1] = floatToDyadic(v1);
+  const [m2, e2] = floatToDyadic(v2);
+  const [m3, e3] = floatToDyadic(v3);
+  let minE = Infinity;
+  if (m0 !== 0n && e0 < minE) minE = e0;
+  if (m1 !== 0n && e1 < minE) minE = e1;
+  if (m2 !== 0n && e2 < minE) minE = e2;
+  if (m3 !== 0n && e3 < minE) minE = e3;
+  if (minE === Infinity) return [0n, 0n, 0n, 0n];
+  return [
+    scaleDyadic(m0, e0, minE),
+    scaleDyadic(m1, e1, minE),
+    scaleDyadic(m2, e2, minE),
+    scaleDyadic(m3, e3, minE),
+  ];
+}
+
+function det2BigSign(
+  a: Position,
+  b: Position,
+  c: Position,
+  d: Position
+): -1 | 0 | 1 {
+  const [ax, bx, cx, dx] = align4(a[0], b[0], c[0], d[0]);
+  const [ay, by, cy, dy] = align4(a[1], b[1], c[1], d[1]);
+  const det = (bx - ax) * (dy - cy) - (by - ay) * (dx - cx);
+  return det > 0n ? 1 : det < 0n ? -1 : 0;
+}
+
+function orient2dBigSign(a: Position, b: Position, c: Position): -1 | 0 | 1 {
+  return det2BigSign(a, b, a, c);
+}
+
+function makeRat(num: bigint, den: bigint): Rat {
+  return den < 0n ? [-num, -den] : [num, den];
+}
+
+function cmpRat(p: Rat, q: Rat): number {
+  const diff = p[0] * q[1] - q[0] * p[1];
+  return diff < 0n ? -1 : diff > 0n ? 1 : 0;
+}
+
+function crossingParam(
+  a: Position,
+  b: Position,
+  c: Position,
+  d: Position
+): Rat {
+  const [ax, bx, cx, dx] = align4(a[0], b[0], c[0], d[0]);
+  const [ay, by, cy, dy] = align4(a[1], b[1], c[1], d[1]);
+  const num = (cx - ax) * (dy - cy) - (cy - ay) * (dx - cx);
+  const den = (bx - ax) * (dy - cy) - (by - ay) * (dx - cx);
+  return makeRat(num, den);
+}
+
+function paramOnAxis(a: number, b: number, p: number): Rat {
+  const [am, ae] = floatToDyadic(a);
+  const [bm, be] = floatToDyadic(b);
+  const [pm, pe] = floatToDyadic(p);
+  let minE = Infinity;
+  if (am !== 0n && ae < minE) minE = ae;
+  if (bm !== 0n && be < minE) minE = be;
+  if (pm !== 0n && pe < minE) minE = pe;
+  if (minE === Infinity) return ZERO_RAT;
+  const ai = scaleDyadic(am, ae, minE);
+  const bi = scaleDyadic(bm, be, minE);
+  const pi = scaleDyadic(pm, pe, minE);
+  return makeRat(pi - ai, bi - ai);
+}
+
+// Guaranteed float64 enclosure around (1 - t_true) * a + t_true * b for t <= t_true <= t + 2^-53.
+function boundLerp(a: number, b: number, t: number): [number, number] {
+  if (a === b) return [a, a];
+  const lo = a < b ? a : b;
+  const hi = a < b ? b : a;
+  const v = (1 - t) * a + t * b;
+  if (!Number.isFinite(v)) return [lo, hi];
+  const pad = 16 * Number.EPSILON * Math.max(Math.abs(a), Math.abs(b)) + 1e-300;
+  const vLo = v - pad;
+  const vHi = v + pad;
+  return [vLo > lo ? vLo : lo, vHi < hi ? vHi : hi];
+}
+
+function buildSegmentDyadic(
+  a: Position,
+  b: Position
+): [bigint, bigint, number, bigint, bigint, number] {
+  const [axm, axe] = floatToDyadic(a[0]);
+  const [bxm, bxe] = floatToDyadic(b[0]);
+  const ex =
+    axm === 0n ? (bxm === 0n ? 0 : bxe) : bxm === 0n || axe <= bxe ? axe : bxe;
+  const [aym, aye] = floatToDyadic(a[1]);
+  const [bym, bye] = floatToDyadic(b[1]);
+  const ey =
+    aym === 0n ? (bym === 0n ? 0 : bye) : bym === 0n || aye <= bye ? aye : bye;
+  return [
+    scaleDyadic(axm, axe, ex),
+    scaleDyadic(bxm, bxe, ex),
+    ex,
+    scaleDyadic(aym, aye, ey),
+    scaleDyadic(bym, bye, ey),
+    ey,
+  ];
+}
+
+// Exact rational point-in-ring with float64 bbox fast-path: 1 = interior, 0 = boundary, -1 = exterior.
+function classifyRationalPointInRing(
+  pt: RationalPoint,
+  ring: Position[]
+): -1 | 0 | 1 {
+  let inside = false;
+  const { mxNum, mxExp, myNum, myExp, den, mxLo, mxHi, myLo, myHi } = pt;
+  for (let i = 0; ring.length >= 4 && i < ring.length - 1; i++) {
+    const r0 = ring[i];
+    const r1 = ring[i + 1];
+    if (r0.length < 2 || r1.length < 2) continue;
+    const x0 = r0[0];
+    const y0 = r0[1];
+    const x1 = r1[0];
+    const y1 = r1[1];
+    if (
+      !Number.isFinite(x0) ||
+      !Number.isFinite(y0) ||
+      !Number.isFinite(x1) ||
+      !Number.isFinite(y1)
+    )
+      continue;
+    if (
+      (y0 < myLo && y1 < myLo) ||
+      (y0 > myHi && y1 > myHi) ||
+      (x0 < mxLo && x1 < mxLo)
+    )
+      continue;
+    if (
+      x0 > mxHi &&
+      x1 > mxHi &&
+      ((y0 > myHi && y1 < myLo) || (y1 > myHi && y0 < myLo))
+    ) {
+      inside = !inside;
+      continue;
+    }
+
+    const [y0m, y0e] = floatToDyadic(y0);
+    const [y1m, y1e] = floatToDyadic(y1);
+    let eY = myNum === 0n ? Infinity : myExp;
+    if (y0m !== 0n && y0e < eY) eY = y0e;
+    if (y1m !== 0n && y1e < eY) eY = y1e;
+    if (eY === Infinity) eY = 0;
+    const myI = scaleDyadic(myNum, myExp, eY);
+    const y0I = scaleDyadic(y0m, y0e, eY);
+    const y1I = scaleDyadic(y1m, y1e, eY);
+    const y0d = y0I * den;
+    const y1d = y1I * den;
+    const straddle = y0d > myI !== y1d > myI;
+    const inY = y0 <= y1 ? y0d <= myI && myI <= y1d : y1d <= myI && myI <= y0d;
+    if (!straddle && !inY) continue;
+    if (x0 > mxHi && x1 > mxHi) {
+      if (straddle) inside = !inside;
+      continue;
+    }
+
+    const [x0m, x0e] = floatToDyadic(x0);
+    const [x1m, x1e] = floatToDyadic(x1);
+    let eX = mxNum === 0n ? Infinity : mxExp;
+    if (x0m !== 0n && x0e < eX) eX = x0e;
+    if (x1m !== 0n && x1e < eX) eX = x1e;
+    if (eX === Infinity) eX = 0;
+    const mxI = scaleDyadic(mxNum, mxExp, eX);
+    const x0I = scaleDyadic(x0m, x0e, eX);
+    const x1I = scaleDyadic(x1m, x1e, eX);
+    const x0d = x0I * den;
+    const x1d = x1I * den;
+    const inBox =
+      inY && (x0 <= x1 ? x0d <= mxI && mxI <= x1d : x1d <= mxI && mxI <= x0d);
+    if (!straddle && !inBox) continue;
+
+    const o = (x1I - x0I) * (myI - y0d) - (y1I - y0I) * (mxI - x0d);
+    if (inBox && o === 0n) return 0;
+    if (straddle && (y0 < y1 ? o > 0n : o < 0n)) inside = !inside;
+  }
+  return inside ? 1 : -1;
+}
+
+function classifyRationalPointInPolygonal(
+  pt: RationalPoint,
+  polygonal: Polygon | MultiPolygon
+): -1 | 0 | 1 {
+  const polys =
+    polygonal.type === "Polygon"
+      ? [polygonal.coordinates]
+      : polygonal.coordinates;
+  let onBoundary = false;
+  for (const rings of polys) {
+    const outer = rings.length ? classifyRationalPointInRing(pt, rings[0]) : -1;
+    if (outer <= 0) {
+      if (outer === 0) onBoundary = true;
+      continue;
+    }
+    let holeLoc = -1;
+    for (let h = 1; h < rings.length && holeLoc <= 0; h++)
+      holeLoc = Math.max(holeLoc, classifyRationalPointInRing(pt, rings[h]));
+    if (holeLoc === 0) onBoundary = true;
+    else if (holeLoc < 0) return 1;
+  }
+  return onBoundary ? 0 : -1;
+}
+
+function classifyMidpointRational(
+  a: Position,
+  b: Position,
+  ab: [bigint, bigint, number, bigint, bigint, number],
+  tmNum: bigint,
+  tmDen: bigint,
+  polygonal: Polygon | MultiPolygon
+): -1 | 0 | 1 {
+  const [axI, bxI, ex, ayI, byI, ey] = ab;
+  const w0 = tmDen - tmNum;
+  const tApprox = Number((tmNum << 53n) / tmDen) * INV_2_53;
+  const [mxLo, mxHi] = boundLerp(a[0], b[0], tApprox);
+  const [myLo, myHi] = boundLerp(a[1], b[1], tApprox);
+  return classifyRationalPointInPolygonal(
+    {
+      mxNum: w0 * axI + tmNum * bxI,
+      mxExp: ex,
+      myNum: w0 * ayI + tmNum * byI,
+      myExp: ey,
+      den: tmDen,
+      mxLo,
+      mxHi,
+      myLo,
+      myHi,
+    },
+    polygonal
+  );
+}
+
+// Single-pass split and exact rational sub-segment classification of edge a->b.
 function classifyEdgeInPolygonal(
   a: Position,
   b: Position,
@@ -442,85 +826,126 @@ function classifyEdgeInPolygonal(
   rings: Position[][],
   stopOn: "outside" | "interior"
 ): { hasInterior: boolean; hasOutside: boolean } {
-  const [ax, ay] = a;
-  const [bx, by] = b;
-  const dx1 = bx - ax;
-  const dy1 = by - ay;
-  const segLenSq = dx1 * dx1 + dy1 * dy1;
-  if (segLenSq === 0) return { hasInterior: false, hasOutside: false };
-  const aabbPad =
-    Math.max(4 * Number.EPSILON, ULP_TOLERANCE) *
-    Math.max(Math.abs(ax), Math.abs(ay), Math.abs(bx), Math.abs(by));
-  const segMinX = Math.min(ax, bx) - aabbPad;
-  const segMaxX = Math.max(ax, bx) + aabbPad;
-  const segMinY = Math.min(ay, by) - aabbPad;
-  const segMaxY = Math.max(ay, by) + aabbPad;
-  const params: number[] = [0, 1];
-  const boundaryIntervals: [number, number][] = [];
+  if (
+    a.length < 2 ||
+    b.length < 2 ||
+    !Number.isFinite(a[0]) ||
+    !Number.isFinite(a[1]) ||
+    !Number.isFinite(b[0]) ||
+    !Number.isFinite(b[1]) ||
+    (a[0] === b[0] && a[1] === b[1])
+  ) {
+    return { hasInterior: false, hasOutside: false };
+  }
+  const ax = Math.abs(b[0] - a[0]) >= Math.abs(b[1] - a[1]) ? 0 : 1;
+  const [minX, maxX] = a[0] <= b[0] ? [a[0], b[0]] : [b[0], a[0]];
+  const [minY, maxY] = a[1] <= b[1] ? [a[1], b[1]] : [b[1], a[1]];
+  const safeAB =
+    isSafeFloatCoord(a[0]) &&
+    isSafeFloatCoord(a[1]) &&
+    isSafeFloatCoord(b[0]) &&
+    isSafeFloatCoord(b[1]);
+  let safeRings = true;
+  const params: Rat[] = [ZERO_RAT, ONE_RAT];
+  const boundary: [Rat, Rat][] = [];
 
   for (const ring of rings) {
+    if (ring.length < 4) continue;
     for (let i = 0; i < ring.length - 1; i++) {
-      const [cx, cy] = ring[i];
-      const [dx, dy] = ring[i + 1];
+      const c = ring[i];
+      const d = ring[i + 1];
       if (
-        Math.max(cx, dx) < segMinX ||
-        Math.min(cx, dx) > segMaxX ||
-        Math.max(cy, dy) < segMinY ||
-        Math.min(cy, dy) > segMaxY
+        c.length < 2 ||
+        d.length < 2 ||
+        !Number.isFinite(c[0]) ||
+        !Number.isFinite(c[1]) ||
+        !Number.isFinite(d[0]) ||
+        !Number.isFinite(d[1])
       ) {
+        safeRings = false;
         continue;
       }
-      const dx2 = dx - cx;
-      const dy2 = dy - cy;
-      if (dx2 === 0 && dy2 === 0) continue;
-
-      if (!isCrossZero(dx1, dy1, dx2, dy2)) {
-        const denom = dx1 * dy2 - dy1 * dx2;
-        const t = ((cx - ax) * dy2 - (cy - ay) * dx2) / denom;
-        const u = ((cx - ax) * dy1 - (cy - ay) * dx1) / denom;
-        if (
-          u >= -SPLIT_PARAM_TOLERANCE &&
-          u <= 1 + SPLIT_PARAM_TOLERANCE &&
-          t > ULP_TOLERANCE &&
-          t < 1 - ULP_TOLERANCE
-        ) {
-          params.push(t);
-        }
-      } else {
-        const tc = ((cx - ax) * dx1 + (cy - ay) * dy1) / segLenSq;
-        const td = ((dx - ax) * dx1 + (dy - ay) * dy1) / segLenSq;
-        const lo = Math.max(0, Math.min(tc, td));
-        const hi = Math.min(1, Math.max(tc, td));
-        if (
-          hi > lo &&
-          isCrossZero(ax - cx, ay - cy, dx2, dy2) &&
-          isCrossZero(bx - cx, by - cy, dx2, dy2)
-        ) {
-          boundaryIntervals.push([lo, hi]);
-          if (lo > ULP_TOLERANCE && lo < 1 - ULP_TOLERANCE) params.push(lo);
-          if (hi > ULP_TOLERANCE && hi < 1 - ULP_TOLERANCE) params.push(hi);
+      const safeCD =
+        isSafeFloatCoord(c[0]) &&
+        isSafeFloatCoord(c[1]) &&
+        isSafeFloatCoord(d[0]) &&
+        isSafeFloatCoord(d[1]);
+      if (!safeCD) safeRings = false;
+      if (
+        compareCoords(c, d) ||
+        Math.max(c[0], d[0]) < minX ||
+        Math.min(c[0], d[0]) > maxX ||
+        Math.max(c[1], d[1]) < minY ||
+        Math.min(c[1], d[1]) > maxY
+      )
+        continue;
+      const safe = safeAB && safeCD;
+      const det = safe ? det2Exact(a, b, c, d) : det2BigSign(a, b, c, d);
+      if (det !== 0) {
+        const o1 = safe ? orient2dSign(a, b, c) : orient2dBigSign(a, b, c);
+        const o2 = safe ? orient2dSign(a, b, d) : orient2dBigSign(a, b, d);
+        if (o1 * o2 > 0) continue;
+        const o3 = safe ? orient2dSign(c, d, a) : orient2dBigSign(c, d, a);
+        const o4 = safe ? orient2dSign(c, d, b) : orient2dBigSign(c, d, b);
+        if (o3 * o4 >= 0) continue;
+        const t =
+          o1 === 0
+            ? paramOnAxis(a[ax], b[ax], c[ax])
+            : o2 === 0
+              ? paramOnAxis(a[ax], b[ax], d[ax])
+              : crossingParam(a, b, c, d);
+        if (t[0] > 0n && t[0] < t[1]) params.push(t);
+      } else if (
+        (safe ? orient2dSign(a, b, c) : orient2dBigSign(a, b, c)) === 0
+      ) {
+        const tc = paramOnAxis(a[ax], b[ax], c[ax]);
+        const td = paramOnAxis(a[ax], b[ax], d[ax]);
+        const [rawLo, rawHi] = cmpRat(tc, td) <= 0 ? [tc, td] : [td, tc];
+        const lo = cmpRat(rawLo, ZERO_RAT) < 0 ? ZERO_RAT : rawLo;
+        const hi = cmpRat(rawHi, ONE_RAT) > 0 ? ONE_RAT : rawHi;
+        if (cmpRat(hi, lo) > 0) {
+          boundary.push([lo, hi]);
+          if (lo[0] > 0n && lo[0] < lo[1]) params.push(lo);
+          if (hi[0] > 0n && hi[0] < hi[1]) params.push(hi);
         }
       }
     }
   }
 
-  if (params.length > 2) params.sort((p, q) => p - q);
+  if (params.length > 2) params.sort(cmpRat);
+  let abDyadic: [bigint, bigint, number, bigint, bigint, number] | null = null;
   let hasInterior = false;
   let hasOutside = false;
+
   for (let k = 0; k < params.length - 1; k++) {
     const t0 = params[k];
     const t1 = params[k + 1];
-    if (t1 - t0 <= ULP_TOLERANCE) continue;
-    const tm = (t0 + t1) / 2;
-    if (boundaryIntervals.some(([lo, hi]) => tm >= lo && tm <= hi)) continue;
-    if (
-      booleanPointInPolygon([ax + tm * dx1, ay + tm * dy1], polygonal, {
-        ignoreBoundary: true,
-      })
-    ) {
+    if (cmpRat(t0, t1) >= 0) continue;
+    const tmNum = t0[0] * t1[1] + t1[0] * t0[1];
+    const tmDen = 2n * t0[1] * t1[1];
+    const tm: Rat = [tmNum, tmDen];
+    if (boundary.some(([lo, hi]) => cmpRat(tm, lo) >= 0 && cmpRat(tm, hi) <= 0))
+      continue;
+
+    let loc: -1 | 0 | 1;
+    if (safeAB && safeRings && t0 === ZERO_RAT && t1 === ONE_RAT) {
+      const mx = exactMidFloat(a[0], b[0]);
+      const my = exactMidFloat(a[1], b[1]);
+      if (mx !== null && my !== null) {
+        loc = classifyPointInPolygonal([mx, my], polygonal);
+      } else {
+        if (abDyadic === null) abDyadic = buildSegmentDyadic(a, b);
+        loc = classifyMidpointRational(a, b, abDyadic, tmNum, tmDen, polygonal);
+      }
+    } else {
+      if (abDyadic === null) abDyadic = buildSegmentDyadic(a, b);
+      loc = classifyMidpointRational(a, b, abDyadic, tmNum, tmDen, polygonal);
+    }
+
+    if (loc > 0) {
       hasInterior = true;
       if (stopOn === "interior") return { hasInterior, hasOutside };
-    } else {
+    } else if (loc < 0) {
       hasOutside = true;
       if (stopOn === "outside") return { hasInterior, hasOutside };
     }
