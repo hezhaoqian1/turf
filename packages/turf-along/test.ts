@@ -621,3 +621,239 @@ test("turf-along -- malformed/non-finite coordinates, interpolated 3D z, -0, Pol
 
   t.end();
 });
+
+test("turf-along -- non-string units guard, antimeridian longitude normalization, and options.properties isolation", (t) => {
+  const seg = lineString([
+    [0, 0],
+    [1, 0],
+    [2, 0],
+  ]);
+  const singlePt: LineString = {
+    type: "LineString",
+    coordinates: [[5, 6, 77]],
+  };
+  const assertCleanError = (
+    fn: () => unknown,
+    label: string,
+    pattern?: RegExp
+  ) => {
+    try {
+      fn();
+      t.fail(`${label} should throw`);
+    } catch (err) {
+      const isDomainError = err instanceof Error && !(err instanceof TypeError);
+      const msg = err instanceof Error ? err.message : String(err);
+      t.true(
+        isDomainError && (!pattern || pattern.test(msg)),
+        `${label} throws clean domain Error (not TypeError): ${msg}`
+      );
+    }
+  };
+
+  // 1. Non-string options.units (Object.create(null), Symbol, primitives, objects) throw clean domain Error
+  const nonStringUnits: Array<[string, unknown]> = [
+    ["Object.create(null)", Object.create(null)],
+    ['Symbol("km")', Symbol("km")],
+    ["null", null],
+    ["number 123", 123],
+    ["boolean true", true],
+    ["plain object", {}],
+    ["object with toString", { toString: () => "kilometers" }],
+  ];
+  for (const [label, badUnits] of nonStringUnits) {
+    const opts = { units: badUnits as Units };
+    assertCleanError(
+      () => along(seg, -5, opts),
+      `units=${label} at distance = -5`,
+      /^units is invalid$/
+    );
+    assertCleanError(
+      () => along(seg, 0, opts),
+      `units=${label} at distance = 0`,
+      /^units is invalid$/
+    );
+    assertCleanError(
+      () => along(seg, 50, opts),
+      `units=${label} at distance = 50`,
+      /^units is invalid$/
+    );
+    assertCleanError(
+      () => along(singlePt, 10, opts),
+      `units=${label} with 1-vertex line`,
+      /^units is invalid$/
+    );
+  }
+
+  // Null-prototype empty options object continues to work
+  const nullProtoOpts = Object.create(null) as Parameters<typeof along>[2];
+  t.deepEqual(
+    along(seg, 50, nullProtoOpts),
+    along(seg, 50),
+    "options = Object.create(null) behaves identically to {}"
+  );
+
+  // 2. Antimeridian and polar segments normalize interpolated longitude into [-180, 180]
+  const amEastToWest = lineString([
+    [179, 0],
+    [-179, 0],
+  ]);
+  const amEw1 = along(amEastToWest, 1);
+  t.true(
+    amEw1.geometry.coordinates[0] >= -180 &&
+      amEw1.geometry.coordinates[0] <= 180,
+    `[[179,0],[-179,0]] at 1km lon in [-180, 180]: ${amEw1.geometry.coordinates[0]}`
+  );
+  t.true(
+    Math.abs(amEw1.geometry.coordinates[0] - 179.0089932) < 1e-5,
+    `[[179,0],[-179,0]] at 1km stays near 179.009 (got ${amEw1.geometry.coordinates[0]})`
+  );
+  t.true(
+    Math.abs(distance([179, 0], amEw1) - 1) < 1e-6,
+    "[[179,0],[-179,0]] at 1km has accurate spherical distance from start"
+  );
+
+  const amEwHalfDist = distance([179, 0], [-179, 0]) / 2;
+  const amEwHalf = along(amEastToWest, amEwHalfDist);
+  t.true(
+    amEwHalf.geometry.coordinates[0] >= -180 &&
+      amEwHalf.geometry.coordinates[0] <= 180 &&
+      Math.abs(Math.abs(amEwHalf.geometry.coordinates[0]) - 180) < 1e-9,
+    `[[179,0],[-179,0]] midpoint lies on ±180 (got ${amEwHalf.geometry.coordinates[0]})`
+  );
+
+  const amEw150 = along(amEastToWest, 150);
+  t.true(
+    amEw150.geometry.coordinates[0] >= -180 &&
+      amEw150.geometry.coordinates[0] <= 180 &&
+      amEw150.geometry.coordinates[0] < -179,
+    `[[179,0],[-179,0]] at 150km crosses into (-180, -179) (got ${amEw150.geometry.coordinates[0]})`
+  );
+  t.true(
+    Math.abs(distance([179, 0], amEw150) - 150) < 1e-6,
+    "[[179,0],[-179,0]] at 150km has accurate spherical distance from start"
+  );
+
+  const amWestToEast = lineString([
+    [-179, 0],
+    [179, 0],
+  ]);
+  const amWe1 = along(amWestToEast, 1);
+  t.true(
+    amWe1.geometry.coordinates[0] >= -180 &&
+      amWe1.geometry.coordinates[0] <= 180,
+    `[[-179,0],[179,0]] at 1km lon in [-180, 180]: ${amWe1.geometry.coordinates[0]}`
+  );
+  t.true(
+    Math.abs(amWe1.geometry.coordinates[0] + 179.0089932) < 1e-5,
+    `[[-179,0],[179,0]] at 1km stays near -179.009 (got ${amWe1.geometry.coordinates[0]})`
+  );
+
+  const amWide = lineString([
+    [170, 0],
+    [-170, 0],
+  ]);
+  const amWide10 = along(amWide, 10);
+  t.true(
+    amWide10.geometry.coordinates[0] >= -180 &&
+      amWide10.geometry.coordinates[0] <= 180,
+    `[[170,0],[-170,0]] at 10km lon in [-180, 180]: ${amWide10.geometry.coordinates[0]}`
+  );
+  t.true(
+    Math.abs(amWide10.geometry.coordinates[0] - 170.089932) < 1e-5,
+    `[[170,0],[-170,0]] at 10km stays near 170.090 (got ${amWide10.geometry.coordinates[0]})`
+  );
+  t.true(
+    Math.abs(distance([170, 0], amWide10) - 10) < 1e-6,
+    "[[170,0],[-170,0]] at 10km has accurate spherical distance from start"
+  );
+
+  const amDiag = lineString([
+    [175, 20],
+    [-175, 40],
+  ]);
+  const amDiag100 = along(amDiag, 100);
+  t.true(
+    amDiag100.geometry.coordinates[0] >= -180 &&
+      amDiag100.geometry.coordinates[0] <= 180 &&
+      Math.abs(distance([175, 20], amDiag100) - 100) < 1e-6,
+    `diagonal antimeridian at 100km normalized cleanly (lon=${amDiag100.geometry.coordinates[0]})`
+  );
+
+  const polarCross = lineString([
+    [0, 89],
+    [180, 89],
+  ]);
+  const polar150 = along(polarCross, 150);
+  t.true(
+    polar150.geometry.coordinates[0] >= -180 &&
+      polar150.geometry.coordinates[0] <= 180,
+    `polar crossing at 150km lon strictly in [-180, 180] (got ${polar150.geometry.coordinates[0]})`
+  );
+
+  // 3D antimeridian preserves destination origin 3D z while normalizing longitude
+  const am3d = lineString([
+    [179, 0, 100],
+    [-179, 0, 200],
+  ]);
+  const am3d1 = along(am3d, 1);
+  t.true(
+    am3d1.geometry.coordinates[0] >= -180 &&
+      am3d1.geometry.coordinates[0] <= 180 &&
+      am3d1.geometry.coordinates[2] === 200,
+    "3D antimeridian normalizes longitude and preserves destination origin z"
+  );
+
+  // Unwrapped continuous input longitudes preserve caller's unwrapped frame
+  const unwrapped = lineString([
+    [190, 0],
+    [192, 0],
+  ]);
+  const unwrappedMid = along(unwrapped, 50);
+  t.true(
+    unwrappedMid.geometry.coordinates[0] > 190 &&
+      unwrappedMid.geometry.coordinates[0] < 192,
+    `unwrapped [[190,0],[192,0]] stays continuous in (190, 192) (got ${unwrappedMid.geometry.coordinates[0]})`
+  );
+
+  // 3. options.properties is never leaked on any return path (including interpolated points)
+  const firstLegKm = distance([0, 0], [1, 0]);
+  const leakedOpts = {
+    properties: { leaked: true },
+  } as unknown as Parameters<typeof along>[2];
+  const leakedWithUnitsOpts = {
+    units: "miles" as Units,
+    properties: { leaked: true },
+  } as unknown as Parameters<typeof along>[2];
+  t.deepEqual(
+    along(seg, -1, leakedOpts).properties,
+    {},
+    "negative distance does not leak options.properties"
+  );
+  t.deepEqual(
+    along(seg, 0, leakedOpts).properties,
+    {},
+    "distance = 0 does not leak options.properties"
+  );
+  t.deepEqual(
+    along(seg, 50, leakedOpts).properties,
+    {},
+    "interpolated interior point does not leak options.properties"
+  );
+  t.deepEqual(
+    along(seg, 30, leakedWithUnitsOpts).properties,
+    {},
+    "interpolated interior point with units does not leak options.properties"
+  );
+  t.deepEqual(
+    along(seg, firstLegKm, leakedOpts).properties,
+    {},
+    "exact vertex does not leak options.properties"
+  );
+  t.deepEqual(
+    along(seg, 10000, leakedOpts).properties,
+    {},
+    "past-end distance does not leak options.properties"
+  );
+
+  t.end();
+});

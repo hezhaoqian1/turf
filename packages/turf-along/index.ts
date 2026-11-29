@@ -17,6 +17,15 @@ function isValidCoord(coord: unknown): coord is Position {
   return true;
 }
 
+// Normalize an interpolated longitude into [-180, 180].
+function normalizeLongitude(lng: number): number {
+  if (lng >= -180 && lng <= 180) {
+    return lng;
+  }
+  const wrapped = ((((lng + 180) % 360) + 360) % 360) - 180;
+  return wrapped === -180 && lng > 0 ? 180 : wrapped;
+}
+
 /**
  * Takes a {@link LineString} and returns a {@link Point} at a specified distance along the line.
  *
@@ -61,9 +70,13 @@ function along(
   ) {
     throw new Error("options must be an object");
   }
-  if (options.units !== undefined) {
-    if (!Number.isFinite(lengthToRadians(0, options.units))) {
-      throw new Error(`${options.units} units is invalid`);
+  const units = options.units;
+  if (units !== undefined) {
+    if (typeof units !== "string") {
+      throw new Error("units is invalid");
+    }
+    if (!Number.isFinite(lengthToRadians(0, units))) {
+      throw new Error(`${units} units is invalid`);
     }
   }
   for (let i = 0; i < coords.length; i++) {
@@ -75,6 +88,7 @@ function along(
     return point(coords[0].slice());
   }
 
+  const unitOptions: { units?: Units } = units !== undefined ? { units } : {};
   let travelled = 0;
   for (let i = 0; i < coords.length; i++) {
     if (travelled >= distance) {
@@ -87,14 +101,24 @@ function along(
           coords[i],
           overshot,
           direction,
-          options
+          unitOptions
         );
+        if (
+          coords[i - 1][0] >= -180 &&
+          coords[i - 1][0] <= 180 &&
+          coords[i][0] >= -180 &&
+          coords[i][0] <= 180
+        ) {
+          interpolated.geometry.coordinates[0] = normalizeLongitude(
+            interpolated.geometry.coordinates[0]
+          );
+        }
         return interpolated;
       }
     } else if (i === coords.length - 1) {
       break;
     } else {
-      const segDist = measureDistance(coords[i], coords[i + 1], options);
+      const segDist = measureDistance(coords[i], coords[i + 1], unitOptions);
       if (!Number.isFinite(segDist)) {
         throw new Error("line coordinates must contain finite numbers");
       }
