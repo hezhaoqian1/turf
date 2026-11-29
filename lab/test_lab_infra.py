@@ -1350,3 +1350,407 @@ def test_evaluate_buffer_tight_tolerance_winding_and_domain_sync() -> None:
         TurfResult(ok=True, result=UNDEFINED),
     )
     assert ev_wline_undef.verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+# ---------------------------------------------------------------------------
+# Audit O1-O7 oracle hardening regression tests (pure-append)
+# ---------------------------------------------------------------------------
+
+
+def test_audit_o1_simplify_dropped_hole_and_winding_preserved() -> None:
+    from oracles import check_winding_preserved
+
+    ccw_outer = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]
+    cw_outer = list(reversed(ccw_outer))
+    near_edge_hole = [[0.02, 0.02], [0.02, 0.08], [0.08, 0.08], [0.08, 0.02], [0.02, 0.02]]
+    cw_hole2 = [[4.0, 4.0], [4.0, 6.0], [6.0, 6.0], [6.0, 4.0], [4.0, 4.0]]
+    ccw_hole2 = list(reversed(cw_hole2))
+
+    # O1a: simplify drops a hole close enough to outer ring that boundary Hausdorff <= tolerance -> BUG
+    holed_poly = polygon_geom([ccw_outer, near_edge_hole])
+    dropped_hole_poly = polygon_geom([ccw_outer])
+    ev_dropped = evaluate_simplify(
+        {"geom": holed_poly, "tolerance": 0.2, "highQuality": True},
+        TurfResult(ok=True, result=dropped_hole_poly),
+    )
+    assert ev_dropped.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # O1b: check_winding_preserved must NOT silently return None when hole count differs
+    orig_2holes = polygon_geom([ccw_outer, near_edge_hole, cw_hole2])
+    out_1hole_flipped = polygon_geom([ccw_outer, ccw_hole2])
+    err_drop_and_flip = check_winding_preserved(orig_2holes, out_1hole_flipped)
+    assert err_drop_and_flip is not None and "flipped" in err_drop_and_flip
+
+    err_drop_only = check_winding_preserved(holed_poly, dropped_hole_poly)
+    assert err_drop_only is not None
+
+    err_drop_and_outer_flip = check_winding_preserved(holed_poly, polygon_geom([cw_outer]))
+    assert err_drop_and_outer_flip is not None and "outer" in err_drop_and_outer_flip
+
+    # Micro 1e-14 x 1e-14 polygon flipped CCW -> CW must not be ignored by 1e-18 area floor
+    tiny_ccw = [[0.0, 0.0], [1e-14, 0.0], [1e-14, 1e-14], [0.0, 1e-14], [0.0, 0.0]]
+    tiny_cw = list(reversed(tiny_ccw))
+    assert check_winding_preserved(polygon_geom([tiny_ccw]), polygon_geom([tiny_cw])) is not None
+
+
+def test_audit_o2_overlay_winding_and_tight_tolerance() -> None:
+    ccw_outer = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]
+    cw_outer = list(reversed(ccw_outer))
+    cw_hole = [[4.0, 4.0], [4.0, 4.02], [4.02, 4.02], [4.02, 4.0], [4.0, 4.0]]
+    ccw_hole = list(reversed(cw_hole))
+    teleported_hole = [[6.0, 6.0], [6.0, 6.02], [6.02, 6.02], [6.02, 6.0], [6.0, 6.0]]
+    collapsed_hole = [[4.0, 4.0], [4.0, 4.002], [4.002, 4.002], [4.002, 4.0], [4.0, 4.0]]
+
+    sq_ccw = polygon_geom([ccw_outer])
+    # O2a: RFC 7946 winding violation in evaluate_overlay (CW outer or CCW hole) -> BUG
+    ev_cw_outer = evaluate_overlay(
+        "intersect",
+        {"geom1": sq_ccw, "geom2": sq_ccw},
+        TurfResult(ok=True, result=feature(polygon_geom([cw_outer]))),
+    )
+    assert ev_cw_outer.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    holed_4e6 = polygon_geom([ccw_outer, cw_hole])
+    ev_ccw_hole = evaluate_overlay(
+        "intersect",
+        {"geom1": holed_4e6, "geom2": holed_4e6},
+        TurfResult(ok=True, result=feature(polygon_geom([ccw_outer, ccw_hole]))),
+    )
+    assert ev_ccw_hole.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # O2b: Tightened planar tolerance catches teleported or collapsed 4e-6 hole (same hole count = 1!)
+    ev_teleport = evaluate_overlay(
+        "intersect",
+        {"geom1": holed_4e6, "geom2": holed_4e6},
+        TurfResult(ok=True, result=feature(polygon_geom([ccw_outer, teleported_hole]))),
+    )
+    assert ev_teleport.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    ev_collapse = evaluate_overlay(
+        "intersect",
+        {"geom1": holed_4e6, "geom2": holed_4e6},
+        TurfResult(ok=True, result=feature(polygon_geom([ccw_outer, collapsed_hole]))),
+    )
+    assert ev_collapse.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Valid RFC 7946 overlay remains PASS
+    ev_ok = evaluate_overlay(
+        "intersect",
+        {"geom1": holed_4e6, "geom2": holed_4e6},
+        TurfResult(ok=True, result=feature(holed_4e6)),
+    )
+    assert ev_ok.verdict == Verdict.PASS
+
+
+def test_audit_o2_convex_spurious_hole_and_cw_model_diff() -> None:
+    from oracles import evaluate_convex
+
+    pts_fc = feature_collection(
+        [
+            feature(point_geom(0.0, 0.0)),
+            feature(point_geom(10.0, 0.0)),
+            feature(point_geom(10.0, 10.0)),
+            feature(point_geom(0.0, 10.0)),
+            feature(point_geom(5.0, 5.0)),
+        ]
+    )
+    ccw_outer = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]
+    cw_outer = list(reversed(ccw_outer))
+    tiny_hole = [[4.0, 4.0], [4.0, 4.01], [4.01, 4.01], [4.01, 4.0], [4.0, 4.0]]
+
+    # Spurious interior hole inside convex hull (area ratio 1e-6 < 1e-5!) -> SUSPECTED_TURF_BUG
+    ev_hole = evaluate_convex(
+        {"geojson": pts_fc},
+        TurfResult(ok=True, result=feature(polygon_geom([ccw_outer, tiny_hole]))),
+    )
+    assert ev_hole.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Exact CW hull (concaveman/snapshot convention per DECISIONS.md) -> EXPECTED_MODEL_DIFF
+    ev_cw = evaluate_convex(
+        {"geojson": pts_fc},
+        TurfResult(ok=True, result=feature(polygon_geom([cw_outer]))),
+    )
+    assert ev_cw.verdict == Verdict.EXPECTED_MODEL_DIFF
+
+    # Exact CCW hull -> PASS
+    ev_ccw = evaluate_convex(
+        {"geojson": pts_fc},
+        TurfResult(ok=True, result=feature(polygon_geom([ccw_outer]))),
+    )
+    assert ev_ccw.verdict == Verdict.PASS
+
+
+def test_audit_o3_unkink_polygon_lobe_drop_hole_drop_and_winding() -> None:
+    # Symmetric bowtie: left lobe (CCW, area=25) + right lobe (CW, area=25)
+    bowtie = polygon_geom([[[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0], [0.0, 0.0]]])
+    left_ccw = [[0.0, 0.0], [5.0, 5.0], [0.0, 10.0], [0.0, 0.0]]
+    left_cw = list(reversed(left_ccw))
+    right_cw = [[5.0, 5.0], [10.0, 10.0], [10.0, 0.0], [5.0, 5.0]]
+    right_ccw = list(reversed(right_cw))
+
+    # O3a: Dropping an entire 50% lobe must be SUSPECTED_TURF_BUG (not PASS!)
+    ev_drop_lobe = evaluate_unkink_polygon(
+        {"geom": feature(bowtie)},
+        TurfResult(ok=True, result=feature_collection([feature(polygon_geom([left_ccw]))])),
+    )
+    assert ev_drop_lobe.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # O3b: Bowtie with hole inside left lobe: dropping the hole -> SUSPECTED_TURF_BUG
+    hole_in_left = [[1.0, 3.0], [1.0, 7.0], [3.0, 5.0], [1.0, 3.0]]
+    bowtie_holed = polygon_geom([bowtie["coordinates"][0], hole_in_left])
+    ev_drop_hole = evaluate_unkink_polygon(
+        {"geom": feature(bowtie_holed)},
+        TurfResult(
+            ok=True,
+            result=feature_collection(
+                [feature(polygon_geom([left_ccw])), feature(polygon_geom([right_ccw]))]
+            ),
+        ),
+    )
+    assert ev_drop_hole.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Preserving the hole with RFC 7946 winding -> PASS; flipping hole CW -> CCW -> BUG
+    ev_keep_hole_ok = evaluate_unkink_polygon(
+        {"geom": feature(bowtie_holed)},
+        TurfResult(
+            ok=True,
+            result=feature_collection(
+                [feature(polygon_geom([left_ccw, hole_in_left])), feature(polygon_geom([right_ccw]))]
+            ),
+        ),
+    )
+    assert ev_keep_hole_ok.verdict == Verdict.PASS
+
+    ev_flip_hole = evaluate_unkink_polygon(
+        {"geom": feature(bowtie_holed)},
+        TurfResult(
+            ok=True,
+            result=feature_collection(
+                [
+                    feature(polygon_geom([left_ccw, list(reversed(hole_in_left))])),
+                    feature(polygon_geom([right_ccw])),
+                ]
+            ),
+        ),
+    )
+    assert ev_flip_hole.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # O3c: Flipping CCW valid square to CW -> BUG; flipping CCW bowtie lobe to CW -> BUG
+    sq_ccw = polygon_geom([[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0], [0.0, 0.0]]])
+    sq_cw = polygon_geom([list(reversed(sq_ccw["coordinates"][0]))])
+    ev_valid_flip = evaluate_unkink_polygon(
+        {"geom": feature(sq_ccw)},
+        TurfResult(ok=True, result=feature_collection([feature(sq_cw)])),
+    )
+    assert ev_valid_flip.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    ev_bowtie_flip_ccw_lobe = evaluate_unkink_polygon(
+        {"geom": feature(bowtie)},
+        TurfResult(
+            ok=True,
+            result=feature_collection(
+                [feature(polygon_geom([left_cw])), feature(polygon_geom([right_cw]))]
+            ),
+        ),
+    )
+    assert ev_bowtie_flip_ccw_lobe.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Simplepolygon snapshot output (CCW left + CW right) -> EXPECTED_MODEL_DIFF; both CCW -> PASS
+    ev_sp = evaluate_unkink_polygon(
+        {"geom": feature(bowtie)},
+        TurfResult(
+            ok=True,
+            result=feature_collection(
+                [feature(polygon_geom([left_ccw])), feature(polygon_geom([right_cw]))]
+            ),
+        ),
+    )
+    assert ev_sp.verdict == Verdict.EXPECTED_MODEL_DIFF
+
+    ev_rfc = evaluate_unkink_polygon(
+        {"geom": feature(bowtie)},
+        TurfResult(
+            ok=True,
+            result=feature_collection(
+                [feature(polygon_geom([left_ccw])), feature(polygon_geom([right_ccw]))]
+            ),
+        ),
+    )
+    assert ev_rfc.verdict == Verdict.PASS
+
+
+def test_audit_o4_clean_coords_collection_recursion_and_tiny_area() -> None:
+    sq1 = polygon_geom([[[0.0, 0.0], [2.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0], [0.0, 0.0]]])
+    sq1_clean = polygon_geom([[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0], [0.0, 0.0]]])
+    sq1_teleported = polygon_geom([[[10.0, 10.0], [14.0, 10.0], [14.0, 14.0], [10.0, 14.0], [10.0, 10.0]]])
+
+    # O4a: GeometryCollection & FeatureCollection recursion catches corrupted child instead of PASS
+    gc_in = {"type": "GeometryCollection", "geometries": [sq1]}
+    gc_bad = {"type": "GeometryCollection", "geometries": [sq1_teleported]}
+    gc_good = {"type": "GeometryCollection", "geometries": [sq1_clean]}
+    assert evaluate_clean_coords({"geom": gc_in}, TurfResult(ok=True, result=gc_bad)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_clean_coords({"geom": gc_in}, TurfResult(ok=True, result=gc_good)).verdict == Verdict.PASS
+
+    line_bent = linestring_geom([[0.0, 0.0], [1.0, 1.0], [2.0, 0.0]])
+    line_flat = linestring_geom([[0.0, 0.0], [2.0, 0.0]])
+    fc_in = feature_collection([feature(line_bent)])
+    fc_bad = feature_collection([feature(line_flat)])
+    assert evaluate_clean_coords({"geom": fc_in}, TurfResult(ok=True, result=fc_bad)).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Consecutive duplicate left inside GeometryCollection child must also be caught
+    line_dup = linestring_geom([[0.0, 0.0], [1.0, 0.0], [1.0, 0.0], [2.0, 0.0]])
+    gc_dup = {"type": "GeometryCollection", "geometries": [line_dup]}
+    assert evaluate_clean_coords({"geom": gc_dup}, TurfResult(ok=True, result=gc_dup)).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # O4b: Tiny 1e-14 x 1e-14 polygon teleported (area=1e-28 << old 1e-18 floor) -> SUSPECTED_TURF_BUG
+    tiny_orig = polygon_geom([[[0.0, 0.0], [1e-14, 0.0], [1e-14, 1e-14], [0.0, 1e-14], [0.0, 0.0]]])
+    tiny_moved = polygon_geom(
+        [[[1e-12, 1e-12], [1e-12 + 1e-14, 1e-12], [1e-12 + 1e-14, 1e-12 + 1e-14], [1e-12, 1e-12 + 1e-14], [1e-12, 1e-12]]]
+    )
+    ev_tiny = evaluate_clean_coords({"geom": feature(tiny_orig)}, TurfResult(ok=True, result=feature(tiny_moved)))
+    assert ev_tiny.verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_audit_o5_planar_distance_lower_bound_and_hole_edge() -> None:
+    # O5a: pointToLineDistance(planar) returning 0.0 at ~39m or ~1,112km -> SUSPECTED_TURF_BUG
+    eq_line = linestring_geom([[0.0, 0.0], [1.0, 0.0]])
+    ev_39m_zero = evaluate_point_to_line_distance(
+        {"point": point_geom(0.5, 3.5e-4), "line": eq_line, "method": "planar", "units": "meters"},
+        TurfResult(ok=True, result=0.0),
+    )
+    assert ev_39m_zero.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    ev_1112km_zero = evaluate_point_to_line_distance(
+        {"point": point_geom(0.5, 10.0), "line": eq_line, "method": "planar", "units": "meters"},
+        TurfResult(ok=True, result=0.0),
+    )
+    assert ev_1112km_zero.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # O5b: pointToPolygonDistance(planar) ignoring a hole edge ~11.1m away and returning -44.5m -> BUG
+    holed_small = polygon_geom(
+        [
+            [[0.0, 0.0], [0.002, 0.0], [0.002, 0.002], [0.0, 0.002], [0.0, 0.0]],
+            [[0.0005, 0.0005], [0.0005, 0.0015], [0.0015, 0.0015], [0.0015, 0.0005], [0.0005, 0.0005]],
+        ]
+    )
+    pt_near_hole = point_geom(0.001, 0.0004)  # 0.0001 deg (~11.12m) from hole edge, 0.0004 deg (~44.48m) from outer edge
+    ev_ignore_hole = evaluate_point_to_polygon_distance(
+        {"point": pt_near_hole, "polygon": holed_small, "method": "planar", "units": "meters"},
+        TurfResult(ok=True, result=-44.478),
+    )
+    assert ev_ignore_hole.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Returning near-zero (-0.001m) when 11.12m away -> SUSPECTED_TURF_BUG
+    ev_below_lb = evaluate_point_to_polygon_distance(
+        {"point": pt_near_hole, "polygon": holed_small, "method": "planar", "units": "meters"},
+        TurfResult(ok=True, result=-0.001),
+    )
+    assert ev_below_lb.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Correct planar rhumb distance (-11.1195m) -> PASS
+    exact_11m = -math.radians(0.0001) * TURF_EARTH_RADIUS_M
+    ev_ok = evaluate_point_to_polygon_distance(
+        {"point": pt_near_hole, "polygon": holed_small, "method": "planar", "units": "meters"},
+        TurfResult(ok=True, result=exact_11m),
+    )
+    assert ev_ok.verdict == Verdict.PASS
+
+    # O5c: Global [-180, 180] zonal segment / polygon must find true global rhumb min across multi-basin wrap
+    zonal_line = linestring_geom([[-180.0, 0.0], [180.0, 0.0]])
+    ev_zonal_on = evaluate_point_to_line_distance(
+        {"point": point_geom(165.0, 0.0), "line": zonal_line, "method": "planar", "units": "meters"},
+        TurfResult(ok=True, result=0.0),
+    )
+    assert ev_zonal_on.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF)
+    assert ev_zonal_on.metrics["min_planar_rhumb_m"] < 1e-3
+
+    zonal_poly = polygon_geom(
+        [[[-180.0, -10.0], [180.0, -10.0], [180.0, 10.0], [-180.0, 10.0], [-180.0, -10.0]]]
+    )
+    exact_1deg_m = -math.radians(1.0) * TURF_EARTH_RADIUS_M
+    ev_zonal_poly = evaluate_point_to_polygon_distance(
+        {"point": point_geom(165.0, 9.0), "polygon": zonal_poly, "method": "planar", "units": "meters"},
+        TurfResult(ok=True, result=exact_1deg_m),
+    )
+    assert ev_zonal_poly.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF)
+    assert abs(ev_zonal_poly.metrics["min_planar_rhumb_m"] - abs(exact_1deg_m)) < 1.0
+
+
+def test_audit_o6_area_tight_bypass_and_no_1m2_floor() -> None:
+    # O6a: Dropped 4e-6 hole on non-AM/non-polar polygon must NOT bypass CD check via 1e-5 sphere gate
+    poly_4e6_hole = polygon_geom(
+        [
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]],
+            [[0.499, 0.499], [0.499, 0.501], [0.501, 0.501], [0.501, 0.499], [0.499, 0.499]],
+        ]
+    )
+    outer_only_cd = _chamberlain_duquette_geom_area(polygon_geom([poly_4e6_hole["coordinates"][0]]))
+    ev_dropped_4e6 = evaluate_area(
+        {"geojson": feature(poly_4e6_hole)},
+        TurfResult(ok=True, result=outer_only_cd),
+    )
+    assert ev_dropped_4e6.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    exact_cd = _chamberlain_duquette_geom_area(poly_4e6_hole)
+    ev_ok_4e6 = evaluate_area(
+        {"geojson": feature(poly_4e6_hole)},
+        TurfResult(ok=True, result=exact_cd),
+    )
+    assert ev_ok_4e6.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF)
+
+    # O6b: Tiny ~1.16e-6 m^2 positive polygon returning 0.0 -> SUSPECTED_TURF_BUG (not hidden by 1.0 m^2 floor!)
+    tiny_1e6_m2 = polygon_geom(
+        [[[10.0, 20.0], [10.0 + 1e-8, 20.0], [10.0 + 1e-8, 20.0 + 1e-8], [10.0, 20.0 + 1e-8], [10.0, 20.0]]]
+    )
+    ev_tiny_zero = evaluate_area({"geojson": feature(tiny_1e6_m2)}, TurfResult(ok=True, result=0.0))
+    assert ev_tiny_zero.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    tiny_cd = _chamberlain_duquette_geom_area(tiny_1e6_m2)
+    ev_tiny_ok = evaluate_area({"geojson": feature(tiny_1e6_m2)}, TurfResult(ok=True, result=tiny_cd))
+    assert ev_tiny_ok.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF)
+
+
+def test_audit_o7_reference_kinks_dup_vertex_and_boolean_valid_nested_gc() -> None:
+    # O7a: Valid square with consecutive duplicate vertex must have 0 reference kinks (not [(2,0)])
+    sq_dup = polygon_geom([[[0.0, 0.0], [2.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]]])
+    pts, has_col = _reference_kinks(sq_dup)
+    assert not has_col
+    assert pts == []
+    ev_kinks_ok = evaluate_kinks(
+        {"geom": feature(sq_dup)},
+        TurfResult(ok=True, result=feature_collection([])),
+    )
+    assert ev_kinks_ok.verdict == Verdict.PASS
+
+    # O7b: booleanValid on nested_gc must ONLY return EXPECTED_MODEL_DIFF when Turf rejected (False/error),
+    # NOT when Turf returned True!
+    bowtie = polygon_geom([[[0.0, 0.0], [4.0, 4.0], [4.0, 0.0], [0.0, 4.0], [0.0, 0.0]]])
+    nested_gc_invalid = {
+        "type": "GeometryCollection",
+        "geometries": [{"type": "GeometryCollection", "geometries": [bowtie]}],
+    }
+    nested_gc_valid = {
+        "type": "GeometryCollection",
+        "geometries": [{"type": "GeometryCollection", "geometries": [point_geom(1.0, 1.0)]}],
+    }
+    ev_invalid_true = evaluate_boolean_valid(
+        {"geom": nested_gc_invalid}, ("nested_gc",), TurfResult(ok=True, result=True)
+    )
+    assert ev_invalid_true.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    ev_valid_true = evaluate_boolean_valid(
+        {"geom": nested_gc_valid}, ("nested_gc",), TurfResult(ok=True, result=True)
+    )
+    assert ev_valid_true.verdict == Verdict.PASS
+
+    ev_rejected_false = evaluate_boolean_valid(
+        {"geom": nested_gc_valid}, ("nested_gc",), TurfResult(ok=True, result=False)
+    )
+    assert ev_rejected_false.verdict == Verdict.EXPECTED_MODEL_DIFF
+
+    ev_rejected_err = evaluate_boolean_valid(
+        {"geom": nested_gc_valid},
+        ("nested_gc",),
+        TurfResult(ok=False, error="nested GC not supported", error_type="Error"),
+    )
+    assert ev_rejected_err.verdict == Verdict.EXPECTED_MODEL_DIFF

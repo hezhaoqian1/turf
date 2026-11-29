@@ -287,23 +287,68 @@ def _signed_ring_area_2d(ring: list[list[float]]) -> float:
     """2D shoelace signed area (>0 CCW, <0 CW, 0 degenerate); supports 2D/3D positions."""
     if len(ring) < 4:
         return 0.0
+    x0, y0 = float(ring[0][0]), float(ring[0][1])
     total = 0.0
     for i in range(len(ring) - 1):
-        x1, y1 = float(ring[i][0]), float(ring[i][1])
-        x2, y2 = float(ring[i + 1][0]), float(ring[i + 1][1])
+        x1, y1 = float(ring[i][0]) - x0, float(ring[i][1]) - y0
+        x2, y2 = float(ring[i + 1][0]) - x0, float(ring[i + 1][1]) - y0
         total += x1 * y2 - x2 * y1
     return 0.5 * total
 
 
 def _ring_winding_sign(ring: list[list[float]]) -> int:
+    if len(ring) < 4:
+        return 0
     area = _signed_ring_area_2d(ring)
-    if abs(area) <= 1e-18:
+    xs = [float(p[0]) for p in ring]
+    ys = [float(p[1]) for p in ring]
+    span = max(max(xs) - min(xs), max(ys) - min(ys))
+    if span == 0.0 or abs(area) <= 1e-15 * span * span:
         return 0
     return 1 if area > 0.0 else -1
 
 
+def check_rfc7946_winding(geojson: Any) -> str | None:
+    """Return an error description if any non-degenerate polygon violates RFC 7946 §3.1.6 (CCW outer, CW holes)."""
+    if not isinstance(geojson, dict):
+        return None
+    gtype = geojson.get("type")
+    if gtype == "FeatureCollection":
+        for idx, feat in enumerate(geojson.get("features", [])):
+            err = check_rfc7946_winding(feat)
+            if err:
+                return f"FeatureCollection[{idx}]: {err}"
+        return None
+    if gtype == "Feature":
+        return check_rfc7946_winding(geojson.get("geometry"))
+    if gtype == "GeometryCollection":
+        for idx, sub in enumerate(geojson.get("geometries", [])):
+            err = check_rfc7946_winding(sub)
+            if err:
+                return f"GeometryCollection[{idx}]: {err}"
+        return None
+    if gtype == "Polygon":
+        rings = geojson.get("coordinates", [])
+        if not rings:
+            return None
+        outer_sign = _ring_winding_sign(rings[0])
+        if outer_sign < 0:
+            return "Polygon outer ring is CW (violates RFC 7946 §3.1.6 CCW outer)"
+        for h_idx, hole in enumerate(rings[1:]):
+            if _ring_winding_sign(hole) > 0:
+                return f"Polygon hole[{h_idx}] is CCW (violates RFC 7946 §3.1.6 CW hole)"
+        return None
+    if gtype == "MultiPolygon":
+        for p_idx, poly in enumerate(geojson.get("coordinates", [])):
+            err = check_rfc7946_winding({"type": "Polygon", "coordinates": poly})
+            if err:
+                return f"MultiPolygon[{p_idx}]: {err}"
+        return None
+    return None
+
+
 def check_winding_preserved(orig_geojson: Any, out_geojson: Any) -> str | None:
-    """Return an error description if any non-degenerate polygon ring flipped winding orientation."""
+    """Return an error description if any non-degenerate polygon ring flipped winding or dropped/added rings."""
     if (
         isinstance(orig_geojson, dict)
         and isinstance(out_geojson, dict)
@@ -313,7 +358,7 @@ def check_winding_preserved(orig_geojson: Any, out_geojson: Any) -> str | None:
         orig_feats = orig_geojson.get("features", [])
         out_feats = out_geojson.get("features", [])
         if len(orig_feats) != len(out_feats):
-            return None
+            return f"FeatureCollection feature count changed ({len(orig_feats)} -> {len(out_feats)})"
         for idx, (of, nf) in enumerate(zip(orig_feats, out_feats)):
             err = check_winding_preserved(of, nf)
             if err:
@@ -340,22 +385,37 @@ def check_winding_preserved(orig_geojson: Any, out_geojson: Any) -> str | None:
                 f"Polygon outer ring winding flipped "
                 f"({'CCW->CW' if s_o > 0 else 'CW->CCW'})"
             )
-        if len(orig_rings) == len(out_rings):
-            for idx in range(1, len(orig_rings)):
-                hs_o = _ring_winding_sign(orig_rings[idx])
-                hs_n = _ring_winding_sign(out_rings[idx])
-                if hs_o != 0 and hs_n != 0 and hs_o != hs_n:
-                    return (
-                        f"Polygon hole[{idx - 1}] winding flipped "
-                        f"({'CCW->CW' if hs_o > 0 else 'CW->CCW'})"
-                    )
+        if len(orig_rings) != len(out_rings):
+            # Still verify remaining holes did not flip winding when original holes shared a uniform sign
+            orig_hole_signs = {
+                s for r in orig_rings[1:] if (s := _ring_winding_sign(r)) != 0
+            }
+            if len(orig_hole_signs) == 1:
+                expected_hs = next(iter(orig_hole_signs))
+                for idx in range(1, len(out_rings)):
+                    hs_n = _ring_winding_sign(out_rings[idx])
+                    if hs_n != 0 and hs_n != expected_hs:
+                        return (
+                            f"Polygon hole[{idx - 1}] winding flipped "
+                            f"({'CCW->CW' if expected_hs > 0 else 'CW->CCW'}) "
+                            f"and ring count changed ({len(orig_rings)} -> {len(out_rings)})"
+                        )
+            return f"Polygon ring count changed ({len(orig_rings)} -> {len(out_rings)})"
+        for idx in range(1, len(orig_rings)):
+            hs_o = _ring_winding_sign(orig_rings[idx])
+            hs_n = _ring_winding_sign(out_rings[idx])
+            if hs_o != 0 and hs_n != 0 and hs_o != hs_n:
+                return (
+                    f"Polygon hole[{idx - 1}] winding flipped "
+                    f"({'CCW->CW' if hs_o > 0 else 'CW->CCW'})"
+                )
         return None
 
     if gtype == "MultiPolygon":
         orig_polys = g_orig.get("coordinates", [])
         out_polys = g_out.get("coordinates", [])
         if len(orig_polys) != len(out_polys):
-            return None
+            return f"MultiPolygon member count changed ({len(orig_polys)} -> {len(out_polys)})"
         for p_idx, (op, np_) in enumerate(zip(orig_polys, out_polys)):
             err = check_winding_preserved(
                 {"type": "Polygon", "coordinates": op},
@@ -369,7 +429,7 @@ def check_winding_preserved(orig_geojson: Any, out_geojson: Any) -> str | None:
         orig_geoms = g_orig.get("geometries", [])
         out_geoms = g_out.get("geometries", [])
         if len(orig_geoms) != len(out_geoms):
-            return None
+            return f"GeometryCollection geometry count changed ({len(orig_geoms)} -> {len(out_geoms)})"
         for idx, (og, ng) in enumerate(zip(orig_geoms, out_geoms)):
             err = check_winding_preserved(og, ng)
             if err:
@@ -495,7 +555,7 @@ def evaluate_overlay(op: str, payload: dict[str, Any], turf_res: TurfResult) -> 
         is_match = False
     else:
         rel_err = sym_diff_area / denom
-        is_match = rel_err <= 1e-5
+        is_match = rel_err <= 1e-8
 
     if not is_match:
         return EvalResult(
@@ -534,6 +594,18 @@ def evaluate_overlay(op: str, payload: dict[str, Any], turf_res: TurfResult) -> 
             },
             rationale="Overlay output dropped or fabricated interior ring(s) compared to GEOS.",
         )
+
+    if turf_res.result is not None and not turf_geom.is_empty:
+        winding_err = check_rfc7946_winding(turf_res.result)
+        if winding_err:
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=f"Turf {op} violated RFC 7946 §3.1.6 winding order: {winding_err}",
+                turf_summary={"area": turf_area, "winding_error": winding_err},
+                oracle_summary={"area": exp_area, "winding": "CCW outer / CW holes"},
+                metrics={"sym_diff_area": sym_diff_area, "rel_err": rel_err},
+                rationale="RFC 7946 §3.1.6 requires CCW exterior rings and CW interior hole rings.",
+            )
 
     return EvalResult(
         verdict=Verdict.PASS,
@@ -718,6 +790,32 @@ def _check_simplify_geom(
                 ),
                 metrics={"boundary_hausdorff": hd_boundary, "tolerance": tol, "highQuality": hq},
             )
+        if isinstance(orig, MultiPolygon) and isinstance(simp, MultiPolygon) and len(simp.geoms) != len(orig.geoms):
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=f"MultiPolygon simplify changed member count: {len(orig.geoms)} -> {len(simp.geoms)}",
+                metrics={"orig_parts": len(orig.geoms), "simp_parts": len(simp.geoms)},
+                rationale="Simplifying a MultiPolygon must preserve its polygon components.",
+            )
+        exp_holes = count_interior_rings(orig)
+        simp_holes = count_interior_rings(simp)
+        if simp_holes != exp_holes:
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=(
+                    f"Polygon simplify altered interior ring (hole) count: "
+                    f"simplified={simp_holes}, orig={exp_holes} (boundary_hausdorff={hd_boundary:.4g})"
+                ),
+                turf_summary={"holes": simp_holes},
+                oracle_summary={"holes": exp_holes},
+                metrics={
+                    "orig_holes": exp_holes,
+                    "simp_holes": simp_holes,
+                    "boundary_hausdorff": hd_boundary,
+                    "tolerance": tol,
+                },
+                rationale="Turf simplify simplifies each ring independently and must not drop or fabricate holes.",
+            )
         if not simp.is_valid and orig.is_valid:
             reason = explain_validity(simp)
             return EvalResult(
@@ -883,14 +981,29 @@ def evaluate_convex(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult
         )
 
     turf_hull = to_shapely(turf_res.result)
+    if not isinstance(turf_hull, Polygon):
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf convex returned {turf_hull.geom_type}, expected Polygon",
+        )
     if not turf_hull.is_valid:
         return EvalResult(
             verdict=Verdict.SUSPECTED_TURF_BUG,
             summary=f"Turf convex returned OGC-invalid polygon: {explain_validity(turf_hull)}",
         )
+    hull_holes = count_interior_rings(turf_hull)
+    if hull_holes > 0:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf convex returned polygon with {hull_holes} spurious interior hole(s)",
+            turf_summary={"holes": hull_holes, "area": float(turf_hull.area)},
+            oracle_summary={"holes": 0, "area": float(expected.area)},
+            metrics={"turf_holes": hull_holes},
+            rationale="A convex hull is simply connected and can never contain interior holes.",
+        )
 
     sym_area = float(expected.symmetric_difference(turf_hull).area)
-    rel_err = sym_area / max(float(expected.area), 1e-18)
+    rel_err = sym_area / float(expected.area) if float(expected.area) > 0.0 else (0.0 if sym_area == 0.0 else 1.0)
     # Also check all input points are covered within tiny fp tolerance
     max_outside_dist = max(float(Point(p).distance(turf_hull)) for p in pts)
     scale = max(math.sqrt(float(expected.area)), 1e-9)
@@ -908,6 +1021,25 @@ def evaluate_convex(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult
                 "expected_area": float(expected.area),
                 "turf_area": float(turf_hull.area),
             },
+        )
+
+    winding_err = check_rfc7946_winding(turf_res.result)
+    if winding_err:
+        return EvalResult(
+            verdict=Verdict.EXPECTED_MODEL_DIFF,
+            summary=(
+                "Matches GEOS convex hull; outer ring is CW "
+                "(known concaveman/snapshot convention per DECISIONS.md)"
+            ),
+            metrics={
+                "rel_sym_diff": rel_err,
+                "max_outside_dist": max_outside_dist,
+                "winding_error": winding_err,
+            },
+            rationale=(
+                "DECISIONS.md: @turf/convex CW output from concaveman is locked in existing "
+                "test snapshots; differs from RFC 7946 §3.1.6 CCW exterior ring convention."
+            ),
         )
 
     return EvalResult(
@@ -2051,12 +2183,21 @@ def evaluate_area(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
             metrics={"turf_area": turf_area, "sphere_area": sphere_area},
         )
 
-    denom_s = max(sphere_area, 1.0)
-    denom_w = max(wgs84_area, 1.0)
-    denom_cd = max(abs(cd_area), 1.0)
-    rel_err_sphere = abs(turf_area - sphere_area) / denom_s if sphere_area > 0 else (0.0 if turf_area < 1e-6 else 1.0)
-    rel_err_wgs84 = abs(turf_area - wgs84_area) / denom_w if wgs84_area > 0 else (0.0 if turf_area < 1e-6 else 1.0)
-    rel_err_cd = abs(turf_area - cd_area) / denom_cd
+    rel_err_sphere = (
+        abs(turf_area - sphere_area) / sphere_area
+        if sphere_area > 0.0
+        else (0.0 if turf_area == 0.0 else 1.0)
+    )
+    rel_err_wgs84 = (
+        abs(turf_area - wgs84_area) / wgs84_area
+        if wgs84_area > 0.0
+        else (0.0 if turf_area == 0.0 else 1.0)
+    )
+    rel_err_cd = (
+        abs(turf_area - cd_area) / abs(cd_area)
+        if abs(cd_area) > 0.0
+        else (0.0 if turf_area == 0.0 else 1.0)
+    )
 
     metrics = {
         "turf_area": turf_area,
@@ -2085,11 +2226,14 @@ def evaluate_area(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
             ),
         )
 
-    # Tighten exemption threshold to 1e-5 (0.001%): only skip naive Chamberlain-Duquette check
-    # when Turf already matches exact spherical excess within 1e-5, preventing dropped-hole dead zones.
-    if rel_err_sphere > 1e-5:
+    # Only bypass Chamberlain-Duquette check when Turf matches exact spherical excess within tight
+    # numerical precision (1e-9 for >= 1 m^2, 1e-7 for sub-m^2 IEEE-754 cancellation) so dropped
+    # small holes (e.g. 4e-6) and tiny positive polygons returning 0.0 are always caught.
+    sphere_bypass_tol = 1e-9 if sphere_area >= 1.0 else 1e-7
+    cd_rel_tol = 1e-9 if abs(cd_area) >= 1.0 else 1e-7
+    if rel_err_sphere > sphere_bypass_tol:
         # Track 1: Must at least match Chamberlain-Duquette (2007) JPL 07-03 Eq. (1)
-        if rel_err_cd > 1e-9:
+        if rel_err_cd > cd_rel_tol:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=(
