@@ -942,3 +942,334 @@ test("intersect -- input validation guards (A1-A6) and valid geometry edge cases
 
   t.end();
 });
+
+test("intersect -- GeoJSON LinearRing validation (length >= 4 and XY closure)", (t) => {
+  type IntersectInput = FeatureCollection<Polygon | MultiPolygon>;
+  const asInput = (value: unknown): IntersectInput =>
+    value as unknown as IntersectInput;
+  const polyFeat = (coordinates: unknown) => ({
+    type: "Feature",
+    properties: {},
+    geometry: { type: "Polygon", coordinates },
+  });
+  const mpFeat = (coordinates: unknown) => ({
+    type: "Feature",
+    properties: {},
+    geometry: { type: "MultiPolygon", coordinates },
+  });
+  const sq = polygon([
+    [
+      [1, 1],
+      [9, 1],
+      [9, 9],
+      [1, 9],
+      [1, 1],
+    ],
+  ]);
+
+  const assertCleanDomainError = (
+    fn: () => unknown,
+    label: string,
+    pattern: RegExp
+  ) => {
+    try {
+      fn();
+      t.fail(`${label} should throw`);
+    } catch (err) {
+      const isDomainError = err instanceof Error && !(err instanceof TypeError);
+      const msg = err instanceof Error ? err.message : String(err);
+      t.true(
+        isDomainError && pattern.test(msg),
+        `${label} throws clean domain Error (not TypeError): ${msg}`
+      );
+    }
+  };
+
+  const RING_LEN_RE =
+    /^Each LinearRing of a Polygon must have 4 or more Positions\.$/;
+  const RING_CLOSE_RE = /^First and last Position are not equivalent\.$/;
+
+  // 1. Rings with fewer than 4 positions (outer rings, holes, closed degenerate, MultiPolygon)
+  const shortRingCases: Array<[string, unknown]> = [
+    [
+      "2-pt degenerate hole in valid outer",
+      polyFeat([
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [3, 3],
+          [7, 7],
+        ],
+      ]),
+    ],
+    [
+      "unclosed 3-pt outer ring",
+      polyFeat([
+        [
+          [0, 0],
+          [10, 0],
+          [5, 10],
+        ],
+      ]),
+    ],
+    [
+      "unclosed 3-pt hole",
+      polyFeat([
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [3, 3],
+          [5, 7],
+          [7, 3],
+        ],
+      ]),
+    ],
+    ["1-pt outer ring", polyFeat([[[0, 0]]])],
+    [
+      "2-pt outer ring",
+      polyFeat([
+        [
+          [0, 0],
+          [4, 0],
+        ],
+      ]),
+    ],
+    [
+      "3-pt closed degenerate outer ring",
+      polyFeat([
+        [
+          [0, 0],
+          [4, 0],
+          [0, 0],
+        ],
+      ]),
+    ],
+    [
+      "MultiPolygon with 2-pt degenerate hole",
+      mpFeat([
+        [
+          [
+            [0, 0],
+            [10, 0],
+            [10, 10],
+            [0, 10],
+            [0, 0],
+          ],
+          [
+            [3, 3],
+            [7, 7],
+          ],
+        ],
+      ]),
+    ],
+  ];
+
+  for (const [label, badFeat] of shortRingCases) {
+    assertCleanDomainError(
+      () =>
+        intersect(
+          asInput({ type: "FeatureCollection", features: [badFeat, sq] })
+        ),
+      label,
+      RING_LEN_RE
+    );
+  }
+
+  // 2. Rings with >= 4 positions whose first and last XY positions are not equivalent
+  const unclosedRingCases: Array<[string, unknown]> = [
+    [
+      "4-pt unclosed outer ring",
+      polyFeat([
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+        ],
+      ]),
+    ],
+    [
+      "4-pt unclosed hole (X mismatch)",
+      polyFeat([
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [3, 3],
+          [5, 7],
+          [7, 3],
+          [4, 3],
+        ],
+      ]),
+    ],
+    [
+      "4-pt unclosed hole (Y mismatch)",
+      polyFeat([
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [3, 3],
+          [5, 7],
+          [7, 3],
+          [3, 4],
+        ],
+      ]),
+    ],
+    [
+      "MultiPolygon with unclosed hole",
+      mpFeat([
+        [
+          [
+            [0, 0],
+            [2, 0],
+            [2, 2],
+            [0, 2],
+            [0, 0],
+          ],
+        ],
+        [
+          [
+            [0, 0],
+            [10, 0],
+            [10, 10],
+            [0, 10],
+            [0, 0],
+          ],
+          [
+            [3, 3],
+            [5, 7],
+            [7, 3],
+            [4, 3],
+          ],
+        ],
+      ]),
+    ],
+    [
+      "MultiPolygon with unclosed outer ring",
+      mpFeat([
+        [
+          [
+            [0, 0],
+            [10, 0],
+            [10, 10],
+            [0, 10],
+          ],
+        ],
+      ]),
+    ],
+    [
+      "4D-nested Polygon (issue-2705 shape) with unclosed ring",
+      polyFeat([
+        [
+          [
+            [0, 0],
+            [10, 0],
+            [10, 10],
+            [0, 10],
+          ],
+        ],
+      ]),
+    ],
+  ];
+
+  for (const [label, badFeat] of unclosedRingCases) {
+    assertCleanDomainError(
+      () =>
+        intersect(
+          asInput({ type: "FeatureCollection", features: [badFeat, sq] })
+        ),
+      label,
+      RING_CLOSE_RE
+    );
+  }
+
+  // 3. Finite-position check runs before ring length/closure checks
+  const nanFirstLast = polyFeat([
+    [
+      [Number.NaN, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+      [Number.NaN, 0],
+    ],
+  ]);
+  const shortWithNan = polyFeat([
+    [
+      [0, 0],
+      [Number.NaN, 0],
+    ],
+  ]);
+  assertCleanDomainError(
+    () =>
+      intersect(
+        asInput({ type: "FeatureCollection", features: [nanFirstLast, sq] })
+      ),
+    "NaN at first/last vertex reports non-finite error before closure check",
+    /finite/i
+  );
+  assertCleanDomainError(
+    () =>
+      intersect(
+        asInput({ type: "FeatureCollection", features: [shortWithNan, sq] })
+      ),
+    "2-pt ring with NaN reports non-finite error before ring length check",
+    /finite/i
+  );
+
+  // 4. Valid 4-position closed triangle and -0/+0 closed ring succeed
+  const tri = polyFeat([
+    [
+      [0, 0],
+      [10, 0],
+      [5, 10],
+      [0, 0],
+    ],
+  ]);
+  const triRes = intersect(
+    asInput({ type: "FeatureCollection", features: [tri, sq] })
+  );
+  t.equal(
+    triRes?.geometry.type,
+    "Polygon",
+    "valid 4-position closed triangle intersects cleanly"
+  );
+
+  const negZeroClosed = polyFeat([
+    [
+      [-0, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+      [0, -0],
+    ],
+  ]);
+  const negZeroRes = intersect(
+    asInput({ type: "FeatureCollection", features: [negZeroClosed, sq] })
+  );
+  t.equal(
+    negZeroRes?.geometry.type,
+    "Polygon",
+    "valid ring closed with -0/+0 intersects cleanly"
+  );
+
+  t.end();
+});

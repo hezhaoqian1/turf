@@ -13,6 +13,9 @@ const INVALID_GEOM =
   "All features must contain valid Polygon or MultiPolygon geometries";
 const INVALID_COORDS =
   "Coordinates must contain arrays of at least two finite numbers";
+const INVALID_RING_LENGTH =
+  "Each LinearRing of a Polygon must have 4 or more Positions.";
+const INVALID_RING_CLOSURE = "First and last Position are not equivalent.";
 
 /**
  * Takes {@link Polygon|polygon} or {@link MultiPolygon|multi-polygon} geometries and
@@ -115,7 +118,7 @@ function validateInput(features: unknown): void {
   }
 }
 
-// Validate coordinate nesting and finite positions (Polygon also accepts 4D for issue 2705)
+// Validate coordinate nesting, finite positions, and LinearRings (Polygon also accepts 4D for issue 2705)
 function validateCoords(
   coords: unknown,
   geomType: "Polygon" | "MultiPolygon"
@@ -146,6 +149,21 @@ function validateCoordsDepth(coords: unknown, depth: number): void {
   }
   for (let i = 0; i < coords.length; i++) {
     validateCoordsDepth(coords[i], depth - 1);
+  }
+  if (depth === 1) {
+    if (coords.length < 4) {
+      throw new Error(INVALID_RING_LENGTH);
+    }
+    const first = coords[0];
+    const last = coords[coords.length - 1];
+    if (
+      !Array.isArray(first) ||
+      !Array.isArray(last) ||
+      first[0] !== last[0] ||
+      first[1] !== last[1]
+    ) {
+      throw new Error(INVALID_RING_CLOSURE);
+    }
   }
 }
 
