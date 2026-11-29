@@ -748,10 +748,10 @@ test("turf-buffer -- huge buffer distance cap prevents JSTS absorption/overflow 
     undefined,
     "negative distance beyond -1e12 m cap returns undefined"
   );
-  const validLarge = buffer(point([0, 0]), 19000);
+  const validLarge = buffer(point([0, 0]), 10000);
   t.assert(
     validLarge,
-    "valid large geographic distance below half-circumference (19000 km) still buffers"
+    "valid large geographic distance below quarter-circumference (10000 km) still buffers"
   );
   if (validLarge && validLarge.geometry.type === "Polygon") {
     const ring = validLarge.geometry.coordinates[0];
@@ -761,9 +761,14 @@ test("turf-buffer -- huge buffer distance cap prevents JSTS absorption/overflow 
     }
     t.true(
       signedArea > 0,
-      `19000 km point buffer keeps positive CCW winding (signedArea=${signedArea / 2})`
+      `10000 km point buffer keeps positive CCW winding (signedArea=${signedArea / 2})`
     );
   }
+  t.equal(
+    buffer(point([0, 0]), 19000),
+    undefined,
+    "19000 km (> pi * R / 2) returns undefined instead of antipodal complement"
+  );
   t.equal(
     buffer(point([0, 0]), 25000),
     undefined,
@@ -783,18 +788,77 @@ test("turf-buffer -- huge buffer distance cap prevents JSTS absorption/overflow 
   t.end();
 });
 
-test("turf-buffer -- AEQD antipodal domain guard and empty units validation", (t) => {
+test("turf-buffer -- hemispherical/AEQD domain guard, GC properties, ring validation, and empty units", (t) => {
   const pt = point([0, 0]);
+  const pt90 = point([90, 0]);
+  const quarterCircumferenceKm = (Math.PI * 6371008.8) / 2000;
   const halfCircumferenceKm = (Math.PI * 6371008.8) / 1000;
 
-  // 1. Just inside AEQD open disk (< pi * R) succeeds (accounts for d3-geo translate [480, 250])
-  const nearLimit = buffer(pt, 20015);
-  t.assert(
-    nearLimit && nearLimit.geometry.type === "Polygon",
-    "20015 km (~114 m shy of pi * R) still buffers cleanly within open disk"
-  );
+  const ringSignedArea = (ring: GeoJSON.Position[]) => {
+    const [x0, y0] = ring[0];
+    let sum = 0;
+    for (let i = 0; i < ring.length - 1; i++) {
+      sum +=
+        (ring[i][0] - x0) * (ring[i + 1][1] - y0) -
+        (ring[i + 1][0] - x0) * (ring[i][1] - y0);
+    }
+    return sum / 2;
+  };
 
-  // 2. At or beyond pi * R returns undefined (and empty FeatureCollection for FC input)
+  // 1. Just below pi * R / 2 (~10,007.557 km) succeeds with positive CCW winding at any longitude
+  for (const [label, p] of [
+    ["[0, 0]", pt],
+    ["[90, 0]", pt90],
+  ] as const) {
+    const nearHemi = buffer(p, 10007);
+    t.assert(
+      nearHemi && nearHemi.geometry.type === "Polygon",
+      `${label} + 10007 km (~557 m shy of pi * R / 2) buffers cleanly`
+    );
+    if (nearHemi && nearHemi.geometry.type === "Polygon") {
+      t.true(
+        ringSignedArea(nearHemi.geometry.coordinates[0]) > 0,
+        `${label} + 10007 km keeps positive CCW winding`
+      );
+    }
+  }
+
+  // 2. At or beyond pi * R / 2 returns undefined (prevents CW antipodal inversion at all longitudes)
+  t.equal(
+    buffer(pt, quarterCircumferenceKm),
+    undefined,
+    "exact pi * R / 2 (~10007.557 km) at [0, 0] returns undefined"
+  );
+  t.equal(
+    buffer(pt90, quarterCircumferenceKm),
+    undefined,
+    "exact pi * R / 2 (~10007.557 km) at [90, 0] returns undefined"
+  );
+  t.equal(
+    buffer(pt90, 10008),
+    undefined,
+    "[90, 0] + 10008 km returns undefined instead of CW antipodal ring"
+  );
+  t.equal(
+    buffer(pt90, 19000),
+    undefined,
+    "[90, 0] + 19000 km returns undefined instead of CW antipodal complement around [-90, 0]"
+  );
+  t.equal(
+    buffer(point([45, 30]), 18000),
+    undefined,
+    "[45, 30] + 18000 km returns undefined instead of CW antipodal complement"
+  );
+  t.equal(
+    buffer(point([-90, -20]), 19000),
+    undefined,
+    "[-90, -20] + 19000 km returns undefined instead of CW antipodal complement"
+  );
+  t.equal(
+    buffer(pt, 20015),
+    undefined,
+    "20015 km returns undefined instead of antimeridian-wrapping complement"
+  );
   t.equal(
     buffer(pt, halfCircumferenceKm),
     undefined,
@@ -816,34 +880,272 @@ test("turf-buffer -- AEQD antipodal domain guard and empty units validation", (t
     "1e8 km returns undefined instead of periodic wrap"
   );
   t.deepEqual(
-    buffer(featureCollection([pt]), 25000),
+    buffer(featureCollection([pt, pt90]), 19000),
     featureCollection([]),
-    "FeatureCollection exceeding pi * R returns empty FeatureCollection"
+    "FeatureCollection exceeding pi * R / 2 returns empty FeatureCollection"
   );
 
-  // 3. Large polygon + positive distance < pi * R whose buffered vertices cross pi * R -> undefined
-  const hugePoly = polygon([
+  // 3. Wide geometries buffered by small radius (< pi * R / 2) remain valid (isWithinAzimuthalDisk stays < pi * R)
+  const wideLine: GeoJSON.LineString = {
+    type: "LineString",
+    coordinates: [
+      [-120, 0],
+      [120, 0],
+    ],
+  };
+  const wideLineBuf = buffer(wideLine, 10);
+  t.assert(
+    wideLineBuf && wideLineBuf.geometry.type === "Polygon",
+    "wide LineString [-120..120] + 10 km stays valid within AEQD open disk"
+  );
+  const wideMultiPt: GeoJSON.MultiPoint = {
+    type: "MultiPoint",
+    coordinates: [
+      [0, 51],
+      [151, -33],
+    ],
+  };
+  const wideMultiPtBuf = buffer(wideMultiPt, 100);
+  t.assert(
+    wideMultiPtBuf && wideMultiPtBuf.geometry.type === "MultiPolygon",
+    "wide MultiPoint [[0, 51], [151, -33]] + 100 km stays valid within AEQD open disk"
+  );
+
+  // 4. Large polygon + positive distance < pi * R / 2 that crosses pi * R or inverts CW -> undefined
+  const widePolyCrossDisk = polygon([
     [
-      [-80, -40],
-      [80, -40],
-      [80, 40],
-      [-80, 40],
-      [-80, -40],
+      [-160, -40],
+      [160, -40],
+      [160, 40],
+      [-160, 40],
+      [-160, -40],
     ],
   ]);
   t.equal(
-    buffer(hugePoly, 15000),
+    buffer(widePolyCrossDisk, 5000),
     undefined,
-    "large polygon + 15000 km crossing AEQD antipodal disk returns undefined"
+    "wide polygon + 5000 km crossing AEQD antipodal disk (< pi * R) returns undefined"
   );
-  const mixedFc = buffer(featureCollection([pt, hugePoly]), 15000);
+  const hemiOverflowPoly = polygon([
+    [
+      [10, -40],
+      [170, -40],
+      [170, 40],
+      [10, 40],
+      [10, -40],
+    ],
+  ]);
+  t.equal(
+    buffer(hemiOverflowPoly, 5000),
+    undefined,
+    "large polygon [10..170, -40..40] + 5000 km inverting CW around antipode returns undefined"
+  );
+  const mixedFc = buffer(featureCollection([pt, hemiOverflowPoly]), 5000);
   t.equal(
     mixedFc?.features.length,
     1,
-    "FeatureCollection keeps in-disk member and drops member whose buffer crosses pi * R"
+    "FeatureCollection keeps valid member and drops member whose buffer inverts CW"
   );
 
-  // 4. Empty string / invalid units throw domain Error (no silent fallback to kilometers)
+  // 5. Feature<GeometryCollection> preserves parent Feature.properties without mutating input
+  const gcProps = { name: "zone-a", tier: 2 };
+  const featGc = geometryCollection(
+    [pt.geometry, point([1, 1]).geometry],
+    gcProps
+  );
+  const featGcBuf = buffer(featGc, 10);
+  t.equal(
+    featGcBuf?.features.length,
+    2,
+    "Feature<GeometryCollection> buffers both child geometries"
+  );
+  t.deepEqual(
+    featGcBuf?.features.map((f) => f.properties),
+    [
+      { name: "zone-a", tier: 2 },
+      { name: "zone-a", tier: 2 },
+    ],
+    "Feature<GeometryCollection> preserves parent Feature.properties on every buffered output"
+  );
+  if (featGcBuf && featGcBuf.features.length === 2) {
+    featGcBuf.features[0].properties.name = "mutated";
+    t.equal(
+      gcProps.name,
+      "zone-a",
+      "mutating buffered GC feature properties does not mutate input properties"
+    );
+    t.equal(
+      featGcBuf.features[1].properties.name,
+      "zone-a",
+      "buffered GC sibling features do not share a single mutable properties object"
+    );
+  }
+  const fcWithFeatGc = buffer(
+    featureCollection([
+      featGc as unknown as GeoJSON.Feature,
+      point([2, 2], { name: "pt" }),
+    ]),
+    10
+  );
+  t.deepEqual(
+    fcWithFeatGc?.features.map((f) => f.properties),
+    [{ name: "zone-a", tier: 2 }, { name: "zone-a", tier: 2 }, { name: "pt" }],
+    "FeatureCollection containing Feature<GeometryCollection> preserves properties"
+  );
+  const nestedFeatGc: GeoJSON.Feature<GeoJSON.GeometryCollection> = {
+    type: "Feature",
+    properties: { tag: "nested" },
+    geometry: {
+      type: "GeometryCollection",
+      geometries: [
+        {
+          type: "GeometryCollection",
+          geometries: [
+            {
+              type: "GeometryCollection",
+              geometries: [pt.geometry],
+            },
+            point([3, 3]).geometry,
+          ],
+        },
+        null as unknown as GeoJSON.Geometry,
+      ],
+    },
+  };
+  const nestedFeatGcBuf = buffer(
+    nestedFeatGc,
+    10
+  ) as unknown as GeoJSON.FeatureCollection;
+  t.deepEqual(
+    nestedFeatGcBuf?.features.map((f) => f.properties),
+    [{ tag: "nested" }, { tag: "nested" }],
+    "nested Feature<GeometryCollection> preserves parent Feature.properties and skips null members"
+  );
+  const emptyFeatGc: GeoJSON.Feature<GeoJSON.GeometryCollection> = {
+    type: "Feature",
+    properties: { tag: "empty" },
+    geometry: { type: "GeometryCollection", geometries: [] },
+  };
+  t.deepEqual(
+    buffer(emptyFeatGc, 10) as unknown as GeoJSON.FeatureCollection,
+    featureCollection([]),
+    "empty Feature<GeometryCollection> returns empty FeatureCollection"
+  );
+  const nullPropsFeatGc: GeoJSON.Feature<GeoJSON.GeometryCollection> = {
+    type: "Feature",
+    properties: null,
+    geometry: { type: "GeometryCollection", geometries: [pt.geometry] },
+  };
+  const nullPropsFeatGcBuf = buffer(
+    nullPropsFeatGc,
+    10
+  ) as unknown as GeoJSON.FeatureCollection;
+  t.deepEqual(
+    nullPropsFeatGcBuf?.features.map((f) => f.properties),
+    [{}],
+    "Feature<GeometryCollection> with null properties defaults cleanly to empty properties"
+  );
+
+  // 6. Malformed Polygon/MultiPolygon rings and short LineStrings throw clean Turf Error (not JSTS IllegalArgumentException)
+  const unclosedPoly: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [1, 0],
+        [1, 1],
+        [0, 1],
+      ],
+    ],
+  };
+  const unclosedHolePoly: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [2, 0],
+        [2, 2],
+        [0, 2],
+        [0, 0],
+      ],
+      [
+        [0.5, 0.5],
+        [1.5, 0.5],
+        [1.5, 1.5],
+        [0.5, 1.5],
+      ],
+    ],
+  };
+  const unclosedMp: GeoJSON.MultiPolygon = {
+    type: "MultiPolygon",
+    coordinates: [unclosedPoly.coordinates],
+  };
+  const shortRingPoly: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [1, 0],
+        [0, 0],
+      ],
+    ],
+  };
+  const singlePtLine: GeoJSON.LineString = {
+    type: "LineString",
+    coordinates: [[0, 0]],
+  };
+  const singlePtMultiLine: GeoJSON.MultiLineString = {
+    type: "MultiLineString",
+    coordinates: [
+      [
+        [0, 0],
+        [1, 1],
+      ],
+      [[2, 2]],
+    ],
+  };
+  for (const [label, geom, pattern] of [
+    [
+      "unclosed Polygon",
+      unclosedPoly,
+      /First and last Position are not equivalent/,
+    ],
+    [
+      "Polygon with unclosed hole",
+      unclosedHolePoly,
+      /First and last Position are not equivalent/,
+    ],
+    [
+      "unclosed MultiPolygon",
+      unclosedMp,
+      /First and last Position are not equivalent/,
+    ],
+    ["3-position LinearRing", shortRingPoly, /4 or more Positions/],
+    ["1-position LineString", singlePtLine, /two or more positions/],
+    [
+      "1-position MultiLineString member",
+      singlePtMultiLine,
+      /two or more positions/,
+    ],
+  ] as Array<[string, GeoJSON.GeoJSON, RegExp]>) {
+    try {
+      buffer(geom, 10);
+      t.fail(`${label} should throw clean Turf Error`);
+    } catch (err) {
+      t.equal(
+        (err as Error).name,
+        "Error",
+        `${label} throws standard Error instead of JSTS ${(err as Error).name}`
+      );
+      t.match(
+        (err as Error).message,
+        pattern,
+        `${label} throws clear Turf validation message`
+      );
+    }
+  }
+
+  // 7. Empty string / invalid units throw domain Error (no silent fallback to kilometers)
   t.throws(
     () => buffer(pt, 10, { units: "" as unknown as "kilometers" }),
     /units is invalid/i,

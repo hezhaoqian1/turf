@@ -1240,3 +1240,113 @@ def test_area_full_globe_unclosed_polar_and_equator_deadband() -> None:
         assert area_val < -1e6, f"{label} expected negative oversized equator hole, got {area_val}"
         ev = evaluate_area({"geojson": poly}, TurfResult(ok=True, result=0.0))
         assert ev.verdict == Verdict.INVALID_INPUT_DIFF, f"{label} expected INVALID_INPUT_DIFF, got {ev.verdict}"
+
+
+def test_evaluate_buffer_tight_tolerance_winding_and_domain_sync() -> None:
+    """Finding #7: evaluate_buffer enforces 1e-5 tol, RFC 7946 winding, and spherical/AEQD domain sync."""
+    from oracles import _aeqd_inverse, _check_rfc7946_winding
+    from shapely.geometry import Point as ShpPoint
+    from shapely.geometry.polygon import orient as shapely_orient
+
+    # Helper: synthesize exact AEQD point buffer ring in lon/lat
+    def synth_point_buffer(lon0: float, lat0: float, rad_km: float, steps: int = 8, cw: bool = False) -> dict:
+        poly_proj = shapely_orient(ShpPoint(0.0, 0.0).buffer(rad_km * 1000.0, quad_segs=steps), sign=1.0)
+        ring = [list(_aeqd_inverse(float(x), float(y), lon0, lat0)) for x, y in poly_proj.exterior.coords]
+        if cw:
+            ring.reverse()
+        return feature(polygon_geom([ring]))
+
+    # 1. Exact 10 km point buffer -> PASS; 0.05% radius error (previously hidden by 0.5%/0.1%) -> SUSPECTED_TURF_BUG
+    exact_10km = synth_point_buffer(10.0, 45.0, 10.0, steps=8)
+    ev_exact = evaluate_buffer(
+        {"geom": point_geom(10.0, 45.0), "radius": 10.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=exact_10km),
+    )
+    assert ev_exact.verdict == Verdict.PASS, f"exact 10km failed: {ev_exact.summary}"
+
+    buggy_005pct = synth_point_buffer(10.0, 45.0, 10.005, steps=8)  # 0.05% radial err, ~0.10% sym-diff err
+    ev_005pct = evaluate_buffer(
+        {"geom": point_geom(10.0, 45.0), "radius": 10.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=buggy_005pct),
+    )
+    assert ev_005pct.verdict == Verdict.SUSPECTED_TURF_BUG, f"0.05% bug slipped: {ev_005pct.summary}"
+
+    # 2. RFC 7946 winding check catches CW outer ring and CCW hole ring
+    cw_10km = synth_point_buffer(10.0, 45.0, 10.0, steps=8, cw=True)
+    ev_cw = evaluate_buffer(
+        {"geom": point_geom(10.0, 45.0), "radius": 10.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=cw_10km),
+    )
+    assert ev_cw.verdict == Verdict.SUSPECTED_TURF_BUG
+    assert "winding" in ev_cw.summary.lower()
+
+    holed_ccw_hole = feature(
+        polygon_geom(
+            [
+                [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]],
+                [[0.5, 0.5], [1.5, 0.5], [1.5, 1.5], [0.5, 1.5], [0.5, 0.5]],
+            ]
+        )
+    )
+    assert _check_rfc7946_winding(holed_ccw_hole) is not None
+
+    # 3. Out-of-domain radius >= pi*R/2 (19000 km at [90, 0] and 25000 km at [0, 0]):
+    #    - CW-inverted ring around antipode MUST be caught as SUSPECTED_TURF_BUG
+    #    - Returning UNDEFINED/None MUST PASS (no bogus 3.8x Earth planar comparison!)
+    cw_antipode_19000 = synth_point_buffer(90.0, 0.0, 19000.0, steps=8)
+    ev_19k_cw = evaluate_buffer(
+        {"geom": point_geom(90.0, 0.0), "radius": 19000.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=cw_antipode_19000),
+    )
+    assert ev_19k_cw.verdict == Verdict.SUSPECTED_TURF_BUG, f"19000km CW slipped: {ev_19k_cw.summary}"
+    assert "winding" in ev_19k_cw.summary.lower()
+
+    ev_19k_undef = evaluate_buffer(
+        {"geom": point_geom(90.0, 0.0), "radius": 19000.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=UNDEFINED),
+    )
+    assert ev_19k_undef.verdict == Verdict.PASS
+
+    ev_25k_undef = evaluate_buffer(
+        {"geom": point_geom(0.0, 0.0), "radius": 25000.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=UNDEFINED),
+    )
+    assert ev_25k_undef.verdict == Verdict.PASS
+
+    # 4. Large polygon [10..170, -40..40] + 5000 km (distance < pi*R/2 but outer ring inverts CW):
+    #    - Returning UNDEFINED -> PASS; returning CW ring -> SUSPECTED_TURF_BUG
+    hemi_poly = polygon_geom([[[10.0, -40.0], [170.0, -40.0], [170.0, 40.0], [10.0, 40.0], [10.0, -40.0]]])
+    ev_hemi_undef = evaluate_buffer(
+        {"geom": hemi_poly, "radius": 5000.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=UNDEFINED),
+    )
+    assert ev_hemi_undef.verdict == Verdict.PASS, f"hemi overflow undef failed: {ev_hemi_undef.summary}"
+
+    from oracles import _aeqd_forward
+    from shapely.geometry import Polygon as ShpPolygon
+
+    hemi_proj = ShpPolygon([_aeqd_forward(lon, lat, 90.0, 0.0) for lon, lat in hemi_poly["coordinates"][0]])
+    hemi_buf_proj = shapely_orient(hemi_proj.buffer(5_000_000.0, quad_segs=8), sign=1.0)
+    hemi_cw_ring = [list(_aeqd_inverse(float(x), float(y), 90.0, 0.0)) for x, y in hemi_buf_proj.exterior.coords]
+    ev_hemi_cw = evaluate_buffer(
+        {"geom": hemi_poly, "radius": 5000.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=feature(polygon_geom([hemi_cw_ring]))),
+    )
+    assert ev_hemi_cw.verdict == Verdict.SUSPECTED_TURF_BUG, f"hemi CW slipped: {ev_hemi_cw.summary}"
+    assert "winding" in ev_hemi_cw.summary.lower()
+
+    # 5. Wide polygon [-160..160, -40..40] + 5000 km leaving AEQD open disk (< pi*R) -> UNDEFINED is PASS
+    wide_poly = polygon_geom([[[-160.0, -40.0], [160.0, -40.0], [160.0, 40.0], [-160.0, 40.0], [-160.0, -40.0]]])
+    ev_wide_undef = evaluate_buffer(
+        {"geom": wide_poly, "radius": 5000.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=UNDEFINED),
+    )
+    assert ev_wide_undef.verdict == Verdict.PASS
+
+    # 6. Wide LineString [-120..120] + 10 km stays in-domain -> returning UNDEFINED is STILL SUSPECTED_TURF_BUG
+    wide_line = linestring_geom([[-120.0, 0.0], [120.0, 0.0]])
+    ev_wline_undef = evaluate_buffer(
+        {"geom": wide_line, "radius": 10.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=UNDEFINED),
+    )
+    assert ev_wline_undef.verdict == Verdict.SUSPECTED_TURF_BUG

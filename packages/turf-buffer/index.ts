@@ -14,9 +14,11 @@ import {
 import {
   Feature,
   FeatureCollection,
+  Geometry,
   GeometryCollection,
   MultiPolygon,
   Polygon,
+  Position,
 } from "geojson";
 
 const { BufferOp, GeoJSONReader, GeoJSONWriter } = jsts;
@@ -27,8 +29,9 @@ const MAX_STEPS = 100000;
 // Cap buffer distance at 1e12 m (25,000x Earth circumference) to prevent JSTS float absorption/overflow crashes
 const MAX_BUFFER_DISTANCE_METERS = 1e12;
 
-// Open-disk domain limit of spherical Azimuthal Equidistant projection (half Earth circumference ~20,015.114 km)
-const MAX_AZIMUTHAL_RADIUS_METERS = Math.PI * earthRadius;
+// Cap positive buffer radius below quarter Earth circumference (~10,007.557 km);
+// radii >= pi * R / 2 exceed a hemisphere and invert winding around the antipode in planar lon/lat
+const MAX_BUFFER_RADIUS_METERS = (Math.PI * earthRadius) / 2;
 
 // Recursively verifies every coordinate array is non-empty and all positions have finite [x, y]
 function hasValidCoordinates(coords: unknown): boolean {
@@ -45,6 +48,79 @@ function hasValidCoordinates(coords: unknown): boolean {
     if (!hasValidCoordinates(coords[i])) return false;
   }
   return true;
+}
+
+// Validates a Polygon/MultiPolygon LinearRing has >= 4 positions and matching start/end XY coordinates
+function validateLinearRing(ring: unknown): void {
+  if (!Array.isArray(ring) || ring.length < 4) {
+    throw new Error(
+      "Each LinearRing of a Polygon must have 4 or more Positions."
+    );
+  }
+  const first = ring[0];
+  const last = ring[ring.length - 1];
+  if (
+    !Array.isArray(first) ||
+    !Array.isArray(last) ||
+    typeof first[0] !== "number" ||
+    typeof last[0] !== "number" ||
+    first[0] !== last[0] ||
+    first[1] !== last[1]
+  ) {
+    throw new Error("First and last Position are not equivalent.");
+  }
+}
+
+// Validates Polygon/MultiPolygon ring structure and LineString/MultiLineString minimum vertex counts
+function validateGeometryStructure(geometry: Geometry): void {
+  switch (geometry.type) {
+    case "Polygon": {
+      for (let i = 0; i < geometry.coordinates.length; i++) {
+        validateLinearRing(geometry.coordinates[i]);
+      }
+      break;
+    }
+    case "MultiPolygon": {
+      for (let i = 0; i < geometry.coordinates.length; i++) {
+        const poly = geometry.coordinates[i];
+        if (!Array.isArray(poly)) {
+          throw new Error(
+            "Each LinearRing of a Polygon must have 4 or more Positions."
+          );
+        }
+        for (let j = 0; j < poly.length; j++) {
+          validateLinearRing(poly[j]);
+        }
+      }
+      break;
+    }
+    case "LineString": {
+      if (
+        geometry.coordinates.length < 2 ||
+        !Array.isArray(geometry.coordinates[0])
+      ) {
+        throw new Error(
+          "coordinates must be an array of two or more positions"
+        );
+      }
+      break;
+    }
+    case "MultiLineString": {
+      for (let i = 0; i < geometry.coordinates.length; i++) {
+        const line = geometry.coordinates[i];
+        if (
+          !Array.isArray(line) ||
+          line.length < 2 ||
+          !Array.isArray(line[0])
+        ) {
+          throw new Error(
+            "coordinates must be an array of two or more positions"
+          );
+        }
+      }
+      break;
+    }
+  }
 }
 
 // Recursively verifies every projected coordinate lies strictly inside the AEQD open disk (< pi * earthRadius)
@@ -71,6 +147,51 @@ function isWithinAzimuthalDisk(
     if (!isWithinAzimuthalDisk(coords[i], tx, ty)) return false;
   }
   return true;
+}
+
+// Checks if an unprojected non-antimeridian outer ring inverted to CW winding around the antipode
+function isInvertedOuterRing(ring: Position[]): boolean {
+  if (ring.length < 4) return false;
+  const x0 = ring[0][0];
+  const y0 = ring[0][1];
+  let maxLonJump = 0;
+  let twiceArea = 0;
+  for (let i = 0; i < ring.length - 1; i++) {
+    const x1 = ring[i][0];
+    const y1 = ring[i][1];
+    const x2 = ring[i + 1][0];
+    const y2 = ring[i + 1][1];
+    const lonJump = Math.abs(x2 - x1);
+    if (lonJump > maxLonJump) maxLonJump = lonJump;
+    twiceArea += (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+  }
+  return maxLonJump <= 180 && twiceArea < 0;
+}
+
+// Returns true if any exterior ring of an unprojected Polygon/MultiPolygon inverted to CW winding
+function hasInvertedOuterRing(type: string, coordinates: unknown): boolean {
+  if (
+    type === "Polygon" &&
+    Array.isArray(coordinates) &&
+    coordinates.length > 0 &&
+    Array.isArray(coordinates[0])
+  ) {
+    return isInvertedOuterRing(coordinates[0] as Position[]);
+  }
+  if (type === "MultiPolygon" && Array.isArray(coordinates)) {
+    for (let i = 0; i < coordinates.length; i++) {
+      const poly = coordinates[i];
+      if (
+        Array.isArray(poly) &&
+        poly.length > 0 &&
+        Array.isArray(poly[0]) &&
+        isInvertedOuterRing(poly[0] as Position[])
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -143,7 +264,11 @@ function buffer<T extends GeoJSON.GeoJSON>(
     case "GeometryCollection":
       geomEach(geojson, function (geometry) {
         var buffered = bufferFeature(geometry, radius, units, steps);
-        if (buffered) results.push(buffered);
+        if (buffered) {
+          featureEach(buffered as Feature, function (subBuffered) {
+            if (subBuffered) results.push(subBuffered);
+          });
+        }
       });
       return featureCollection(results) as any;
     case "FeatureCollection":
@@ -184,14 +309,35 @@ function bufferFeature(
   // Geometry Types faster than jsts
   if (geometry.type === "GeometryCollection") {
     var results: any[] = [];
-    geomEach(geojson, function (geometry) {
-      var buffered = bufferFeature(geometry, radius, units, steps);
-      if (buffered) results.push(buffered);
+    geomEach(geojson, function (geom, _featureIndex, featureProperties) {
+      var wrapped = geom
+        ? feature(
+            geom,
+            featureProperties ? { ...featureProperties } : undefined
+          )
+        : geom;
+      var buffered = bufferFeature(wrapped, radius, units, steps);
+      if (buffered) {
+        featureEach(buffered as Feature, function (subBuffered) {
+          if (subBuffered) results.push(subBuffered);
+        });
+      }
     });
     return featureCollection(results);
   }
 
   if (!hasValidCoordinates(geometry.coordinates)) return undefined;
+  validateGeometryStructure(geometry);
+
+  // JSTS buffer distance guard (before projection work when radius exceeds hemisphere/float limits)
+  var distance = radiansToLength(lengthToRadians(radius, units), "meters");
+  if (
+    !Number.isFinite(distance) ||
+    Math.abs(distance) > MAX_BUFFER_DISTANCE_METERS ||
+    distance >= MAX_BUFFER_RADIUS_METERS
+  ) {
+    return undefined;
+  }
 
   // Project GeoJSON to Azimuthal Equidistant projection (convert to Meters)
   var projection = defineProjection(geometry);
@@ -203,14 +349,6 @@ function bufferFeature(
   if (coordsIsNaN(projected.coordinates)) return undefined;
 
   // JSTS buffer operation
-  var distance = radiansToLength(lengthToRadians(radius, units), "meters");
-  if (
-    !Number.isFinite(distance) ||
-    Math.abs(distance) > MAX_BUFFER_DISTANCE_METERS ||
-    distance >= MAX_AZIMUTHAL_RADIUS_METERS
-  ) {
-    return undefined;
-  }
   var reader = new GeoJSONReader();
   var geom = reader.read(projected);
   var buffered = BufferOp.bufferOp(geom, distance, steps);
@@ -237,6 +375,7 @@ function bufferFeature(
   };
 
   if (coordsIsNaN(result.coordinates)) return undefined;
+  if (hasInvertedOuterRing(result.type, result.coordinates)) return undefined;
 
   return feature(result, properties);
 }

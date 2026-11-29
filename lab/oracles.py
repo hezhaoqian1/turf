@@ -21,6 +21,7 @@ from shapely.geometry import (
     shape,
 )
 from shapely.geometry.base import BaseGeometry
+from shapely.geometry.polygon import orient as shapely_orient
 from shapely.ops import transform as shapely_transform
 from shapely.validation import explain_validity
 
@@ -987,6 +988,160 @@ def units_to_meters(value: float, units: str) -> float:
     return value * factors[units]
 
 
+# Spherical buffer domain limits matching @turf/buffer:
+# - positive radius >= pi * R / 2 (~10,007.557 km) exceeds a hemisphere and inverts lon/lat winding
+# - AEQD open disk < pi * R (~20,015.114 km) avoids antipodal fold-over
+BUFFER_MAX_RADIUS_M = (math.pi * TURF_EARTH_RADIUS_M) / 2.0
+BUFFER_MAX_AZIMUTHAL_M = math.pi * TURF_EARTH_RADIUS_M
+BUFFER_MAX_DISTANCE_M = 1e12
+BUFFER_REL_SYM_DIFF_TOL = 1e-5
+BUFFER_MAX_RADIAL_REL_TOL = 1e-5
+
+
+def _aeqd_inverse(
+    x: float, y: float, lon0_deg: float, lat0_deg: float
+) -> tuple[float, float]:
+    """Inverse spherical Azimuthal Equidistant projection matching _aeqd_forward."""
+    rho = math.hypot(x, y)
+    if rho < 1e-12:
+        return (lon0_deg, lat0_deg)
+    c = rho / TURF_EARTH_RADIUS_M
+    sin_c = math.sin(c)
+    cos_c = math.cos(c)
+    phi0 = math.radians(lat0_deg)
+    sin_phi0 = math.sin(phi0)
+    cos_phi0 = math.cos(phi0)
+    sin_phi = max(-1.0, min(1.0, cos_c * sin_phi0 + (y * sin_c * cos_phi0) / rho))
+    phi = math.asin(sin_phi)
+    lam = math.atan2(x * sin_c, rho * cos_phi0 * cos_c - y * sin_phi0 * sin_c)
+    lon = ((lon0_deg + math.degrees(lam) + 180.0) % 360.0) - 180.0
+    return (lon, math.degrees(phi))
+
+
+def _aeqd_geom_within_disk(
+    geom: BaseGeometry, max_radius_m: float = BUFFER_MAX_AZIMUTHAL_M
+) -> bool:
+    """Return True iff every coordinate of geom lies strictly inside the AEQD open disk."""
+    if geom.is_empty:
+        return True
+    if isinstance(geom, Polygon):
+        rings = [geom.exterior, *geom.interiors]
+        return all(
+            math.hypot(float(x), float(y)) < max_radius_m
+            for ring in rings
+            for x, y, *_ in ring.coords
+        )
+    if isinstance(geom, (MultiPolygon, GeometryCollection)):
+        return all(_aeqd_geom_within_disk(sub, max_radius_m) for sub in geom.geoms)
+    if hasattr(geom, "coords"):
+        return all(
+            math.hypot(float(x), float(y)) < max_radius_m
+            for x, y, *_ in geom.coords
+        )
+    if hasattr(geom, "geoms"):
+        return all(_aeqd_geom_within_disk(sub, max_radius_m) for sub in geom.geoms)
+    return True
+
+
+def _signed_ring_area_local_2d(ring: list[list[float]]) -> float:
+    """Origin-translated 2D shoelace signed area (>0 CCW, <0 CW) avoiding float cancellation."""
+    if len(ring) < 4:
+        return 0.0
+    x0, y0 = float(ring[0][0]), float(ring[0][1])
+    total = 0.0
+    for i in range(len(ring) - 1):
+        x1, y1 = float(ring[i][0]) - x0, float(ring[i][1]) - y0
+        x2, y2 = float(ring[i + 1][0]) - x0, float(ring[i + 1][1]) - y0
+        total += x1 * y2 - x2 * y1
+    return 0.5 * total
+
+
+def _ring_max_lon_jump_single(ring: list[list[float]]) -> float:
+    max_jump = 0.0
+    for i in range(len(ring) - 1):
+        jump = abs(float(ring[i + 1][0]) - float(ring[i][0]))
+        if jump > max_jump:
+            max_jump = jump
+    return max_jump
+
+
+def _check_rfc7946_winding(geojson: Any) -> str | None:
+    """Verify RFC 7946 section 3.1.6 winding (outer CCW, holes CW) on non-antimeridian rings."""
+    if not isinstance(geojson, dict):
+        return None
+    gtype = geojson.get("type")
+    if gtype == "FeatureCollection":
+        for idx, feat in enumerate(geojson.get("features", [])):
+            err = _check_rfc7946_winding(feat)
+            if err:
+                return f"FeatureCollection[{idx}]: {err}"
+        return None
+    if gtype == "Feature":
+        return _check_rfc7946_winding(geojson.get("geometry"))
+    if gtype == "GeometryCollection":
+        for idx, sub in enumerate(geojson.get("geometries", [])):
+            err = _check_rfc7946_winding(sub)
+            if err:
+                return f"GeometryCollection[{idx}]: {err}"
+        return None
+    if gtype == "Polygon":
+        polys = [geojson.get("coordinates", [])]
+    elif gtype == "MultiPolygon":
+        polys = geojson.get("coordinates", [])
+    else:
+        return None
+
+    for p_idx, rings in enumerate(polys):
+        if not rings:
+            continue
+        outer = rings[0]
+        if _ring_max_lon_jump_single(outer) <= 180.0:
+            outer_area = _signed_ring_area_local_2d(outer)
+            if outer_area < 0.0:
+                prefix = f"MultiPolygon[{p_idx}]" if gtype == "MultiPolygon" else "Polygon"
+                return (
+                    f"{prefix} outer ring violates RFC 7946 winding "
+                    f"(CW signedArea={outer_area:.6g}, expected CCW > 0)"
+                )
+        for h_idx, hole in enumerate(rings[1:]):
+            if _ring_max_lon_jump_single(hole) <= 180.0:
+                hole_area = _signed_ring_area_local_2d(hole)
+                if hole_area > 0.0:
+                    prefix = f"MultiPolygon[{p_idx}]" if gtype == "MultiPolygon" else "Polygon"
+                    return (
+                        f"{prefix} hole[{h_idx}] violates RFC 7946 winding "
+                        f"(CCW signedArea={hole_area:.6g}, expected CW < 0)"
+                    )
+    return None
+
+
+def _expected_unprojects_inverted(
+    expected_proj: BaseGeometry, lon0: float, lat0: float
+) -> bool:
+    """Return True if any expected AEQD polygon outer ring unprojects CW around the antipode."""
+    if expected_proj.is_empty:
+        return False
+    polys = (
+        [expected_proj]
+        if isinstance(expected_proj, Polygon)
+        else (list(expected_proj.geoms) if isinstance(expected_proj, MultiPolygon) else [])
+    )
+    for poly in polys:
+        if poly.is_empty:
+            continue
+        ccw_poly = shapely_orient(poly, sign=1.0)
+        lonlat_ring = [
+            list(_aeqd_inverse(float(x), float(y), lon0, lat0))
+            for x, y, *_ in ccw_poly.exterior.coords
+        ]
+        if (
+            _ring_max_lon_jump_single(lonlat_ring) <= 180.0
+            and _signed_ring_area_local_2d(lonlat_ring) < 0.0
+        ):
+            return True
+    return False
+
+
 def evaluate_buffer(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
     geom_dict = payload["geom"]
     radius = float(payload["radius"])
@@ -1042,8 +1197,67 @@ def evaluate_buffer(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult
             ys.append(py)
         return (xs, ys)
 
-    orig_proj = shapely_transform(proj, orig)
-    expected_proj = orig_proj.buffer(dist_m, quad_segs=steps)
+    domain_reason = ""
+    expected_proj: BaseGeometry | None = None
+    if not math.isfinite(dist_m) or abs(dist_m) > BUFFER_MAX_DISTANCE_M:
+        domain_reason = f"|distance|={abs(dist_m):.3e} m exceeds cap ({BUFFER_MAX_DISTANCE_M:.0e} m)"
+    elif dist_m >= BUFFER_MAX_RADIUS_M:
+        domain_reason = (
+            f"positive radius {dist_m:.3e} m >= hemisphere limit pi*R/2 "
+            f"({BUFFER_MAX_RADIUS_M:.3e} m)"
+        )
+    else:
+        orig_proj = shapely_transform(proj, orig)
+        expected_proj = orig_proj.buffer(dist_m, quad_segs=steps)
+        if not _aeqd_geom_within_disk(expected_proj):
+            domain_reason = (
+                f"projected buffer leaves AEQD open disk (< pi*R = {BUFFER_MAX_AZIMUTHAL_M:.3e} m)"
+            )
+        elif _expected_unprojects_inverted(expected_proj, lon0, lat0):
+            domain_reason = (
+                "buffered outer ring overflows hemisphere and inverts CW around antipode in lon/lat"
+            )
+
+    if domain_reason:
+        if turf_res.result is UNDEFINED or turf_res.result is None:
+            return EvalResult(
+                verdict=Verdict.PASS,
+                summary=f"Buffer exceeds spherical/AEQD domain ({domain_reason}); returned undefined as expected",
+                metrics={"dist_m": dist_m, "out_of_domain": True},
+            )
+        struct_errs = validate_geojson_structure(turf_res.result)
+        if struct_errs:
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=f"Turf buffer returned invalid GeoJSON outside domain: {struct_errs[0]}",
+                metrics={"struct_errors": struct_errs, "dist_m": dist_m, "out_of_domain": True},
+                rationale=f"Input exceeded spherical/AEQD buffer domain ({domain_reason}).",
+            )
+        winding_err = _check_rfc7946_winding(turf_res.result)
+        if winding_err:
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=f"Turf buffer outside domain ({domain_reason}) produced {winding_err}",
+                turf_summary={"winding_error": winding_err},
+                metrics={"dist_m": dist_m, "out_of_domain": True},
+                rationale=(
+                    "Out-of-domain spherical buffers must return undefined instead of a CW-inverted "
+                    "antipodal complement ring."
+                ),
+            )
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"Turf buffer returned geometry despite exceeding spherical/AEQD domain ({domain_reason})"
+            ),
+            metrics={"dist_m": dist_m, "out_of_domain": True},
+            rationale=(
+                "Planar GeoJSON cannot represent spherical buffers exceeding pi*R/2 or the AEQD open disk "
+                "without antipodal complement or fold-over corruption."
+            ),
+        )
+
+    assert expected_proj is not None
 
     if turf_res.result is UNDEFINED or turf_res.result is None:
         if expected_proj.is_empty or expected_proj.area < 1e-9:
@@ -1118,6 +1332,20 @@ def evaluate_buffer(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult
             ),
         )
 
+    winding_err = _check_rfc7946_winding(turf_res.result)
+    if winding_err:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"Turf buffer {winding_err}",
+            turf_summary={"lonlat_valid": True, "winding_error": winding_err},
+            oracle_summary={"aeqd_area_m2": exp_area},
+            metrics={"max_radial_rel_err": max_radial_rel_err},
+            rationale=(
+                "RFC 7946 section 3.1.6 requires CCW exterior rings and CW interior holes on "
+                "non-antimeridian lon/lat polygons."
+            ),
+        )
+
     if not proj_valid:
         return EvalResult(
             verdict=Verdict.SUSPECTED_TURF_BUG,
@@ -1131,7 +1359,7 @@ def evaluate_buffer(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult
     sym_area = float(expected_proj.symmetric_difference(turf_proj).area)
     rel_err = sym_area / max(exp_area, turf_area, 1e-12)
 
-    if rel_err > 5e-3 or max_radial_rel_err > 1e-3:
+    if rel_err > BUFFER_REL_SYM_DIFF_TOL or max_radial_rel_err > BUFFER_MAX_RADIAL_REL_TOL:
         return EvalResult(
             verdict=Verdict.SUSPECTED_TURF_BUG,
             summary=(
