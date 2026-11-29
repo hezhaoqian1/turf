@@ -13,8 +13,8 @@ Other comparisons are not supported as they are outside the OpenGIS Simple Featu
 
 ### Parameters
 
-*   `feature1` **([Geometry][1] | [Feature][2]\<any>)** GeoJSON Feature or Geometry
-*   `feature2` **([Geometry][1] | [Feature][2]\<any>)** GeoJSON Feature or Geometry
+*   `feature1` **([Geometry][1] | [Feature][2]<([Geometry][1] | null)>)** GeoJSON Feature or Geometry
+*   `feature2` **([Geometry][1] | [Feature][2]<([Geometry][1] | null)>)** GeoJSON Feature or Geometry
 
 ### Examples
 
