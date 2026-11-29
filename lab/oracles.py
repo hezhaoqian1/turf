@@ -2201,38 +2201,55 @@ def _geodesic_ring_north_info(geod: Geodesic, ring: list[list[float]]) -> tuple[
     return float(area_north), net, float(poly.area0)
 
 
+def _close_ring_if_open(ring: list[list[float]]) -> list[list[float]]:
+    if (
+        len(ring) >= 3
+        and len(ring[0]) >= 2
+        and len(ring[-1]) >= 2
+        and (ring[0][0] != ring[-1][0] or ring[0][1] != ring[-1][1])
+    ):
+        return [*ring, ring[0]]
+    return ring
+
+
+def _geodesic_ring_south_area(geod: Geodesic, ring: list[list[float]]) -> float:
+    """Return exact South-side area in [0, area0) without area0 cancellation near the South Pole."""
+    pts = (
+        ring[:-1]
+        if len(ring) > 1 and ring[0][0] == ring[-1][0] and ring[0][1] == ring[-1][1]
+        else ring
+    )
+    m = len(pts)
+    net = (
+        sum(_wrap_dlon_deg(float(pts[i][0]), float(pts[(i + 1) % m][0])) for i in range(m))
+        if m >= 2
+        else 0.0
+    )
+    poly = geod.Polygon(False)
+    for pos in pts:
+        poly.AddPoint(float(pos[1]), float(pos[0]))
+    _, _, area_south = poly.Compute(net > 0.0, False)
+    return float(area_south)
+
+
 def _geodesic_polygon_area(geod: Geodesic, rings: list[list[list[float]]]) -> float:
     if not rings:
         return 0.0
     outer = rings[0]
     holes = rings[1:]
-    if _ring_is_polar_enclosing(outer):
-        polar_holes = [h for h in holes if _ring_is_polar_enclosing(h)]
-        non_polar_holes = [h for h in holes if not _ring_is_polar_enclosing(h)]
+    if _ring_is_polar_enclosing(_close_ring_if_open(outer)):
+        polar_holes = [h for h in holes if _ring_is_polar_enclosing(_close_ring_if_open(h))]
+        non_polar_holes = [h for h in holes if not _ring_is_polar_enclosing(_close_ring_if_open(h))]
         if len(polar_holes) == 1:
             outer_north, outer_net, area0 = _geodesic_ring_north_info(geod, outer)
             hole_north, _, _ = _geodesic_ring_north_info(geod, polar_holes[0])
-            half = 0.5 * area0
-            eq_eps = 1e-12 * area0
-            outer_hemi = (
-                0 if abs(outer_north - half) <= eq_eps else (1 if outer_north < half else -1)
-            )
-            hole_hemi = (
-                0 if abs(hole_north - half) <= eq_eps else (1 if hole_north < half else -1)
-            )
-            outer_cap = min(outer_north, area0 - outer_north)
-            hole_cap = min(hole_north, area0 - hole_north)
-            if outer_hemi != 0 and hole_hemi != 0 and outer_hemi != hole_hemi:
-                base = area0 - outer_cap - hole_cap
+            if outer_north > 0.5 * area0 and hole_north > 0.5 * area0:
+                outer_south = _geodesic_ring_south_area(geod, outer)
+                hole_south = _geodesic_ring_south_area(geod, polar_holes[0])
+                diff_north = hole_south - outer_south
             else:
-                outer_encloses_complement = (
-                    (outer_hemi == 1 and outer_net < 0.0)
-                    or (outer_hemi == -1 and outer_net > 0.0)
-                )
-                if outer_encloses_complement and hole_cap > outer_cap:
-                    base = hole_cap - outer_cap
-                else:
-                    base = outer_cap - hole_cap
+                diff_north = outer_north - hole_north
+            base = diff_north if outer_net > 0.0 else -diff_north
             return base - sum(_geodesic_ring_area(geod, h) for h in non_polar_holes)
     total = _geodesic_ring_area(geod, outer)
     for hole in holes:

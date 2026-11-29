@@ -714,20 +714,37 @@ test("turf-area -- unwrapped polar rings and same-winding complement zonal bands
     [360, 60],
   ];
 
-  // 1. Unwrapped polar ring [0,30]..[360,30] paired with -30S hole (wrapped & unwrapped)
-  const areaUnwrapCrossWrapHole = area(polygon([unwrap30N, wrapM30SCw]));
-  const areaUnwrapCrossUnwrapHole = area(polygon([unwrap30N, unwrapM30S]));
+  // 1. Unwrapped polar ring [360,30]..[0,30] CW (enclosing South complement) paired with -30S hole
+  const areaUnwrapCrossWrapHole = area(polygon([unwrap30NCw, wrapM30SCw]));
+  const areaUnwrapCrossUnwrapHole = area(polygon([unwrap30NCw, unwrapM30S]));
+  const areaUnwrapSouthCrossNorthHole = area(polygon([unwrapM30S, wrap30NCw]));
   t.true(
     Math.abs(areaUnwrapCrossWrapHole - expectedBand30N30S) /
       expectedBand30N30S <
       1e-9,
-    `unwrapped 30N + wrapped -30S band matches sphere within 1e-9 (got ${areaUnwrapCrossWrapHole})`
+    `unwrapped 30N CW + wrapped -30S band matches sphere within 1e-9 (got ${areaUnwrapCrossWrapHole})`
   );
   t.true(
     Math.abs(areaUnwrapCrossUnwrapHole - expectedBand30N30S) /
       expectedBand30N30S <
       1e-9,
-    `unwrapped 30N + unwrapped -30S band matches sphere within 1e-9 (got ${areaUnwrapCrossUnwrapHole})`
+    `unwrapped 30N CW + unwrapped -30S band matches sphere within 1e-9 (got ${areaUnwrapCrossUnwrapHole})`
+  );
+  t.true(
+    Math.abs(areaUnwrapSouthCrossNorthHole - expectedBand30N30S) /
+      expectedBand30N30S <
+      1e-9,
+    `unwrapped -30S CCW + wrapped 30N band matches sphere within 1e-9 (got ${areaUnwrapSouthCrossNorthHole})`
+  );
+  t.equal(
+    area(polygon([unwrap30N, wrapM30SCw])),
+    0,
+    "unwrapped 30N CCW (North cap) + oversized -30S hole returns 0 consistently across equator"
+  );
+  t.equal(
+    area(polygon([unwrap30N, unwrapM30S])),
+    0,
+    "unwrapped 30N CCW (North cap) + oversized unwrapped -30S hole returns 0 consistently"
   );
 
   // 2. Negative unwrapped polar ring [0,30]..[-360,30] (+360 wrap in analyzeRing & erikssonTotal)
@@ -1307,6 +1324,266 @@ test("turf-area -- near-full-globe / full-globe 4*pi wrap guard and near-equator
   t.true(
     Math.abs(compNearEq - expectedBandEq30) / expectedBandEq30 < 1e-9,
     `[30N CW, -5e-11 CCW] complement band stays accurate (${compNearEq})`
+  );
+
+  t.end();
+});
+
+test("turf-area -- equatorial continuity, hemisphere winding consistency, >180 lon-span shift invariance, and non-finite guards", (t) => {
+  const makeTri = (lat: number, cw = false): [number, number][] => {
+    const r: [number, number][] = [
+      [0, lat],
+      [120, lat],
+      [-120, lat],
+      [0, lat],
+    ];
+    return cw ? r.reverse() : r;
+  };
+
+  // C-4a: Strictly continuous across equator for both [30N CCW, lat] and [30N CW, lat] (zero 1.738e14 m^2 cliff)
+  const r30nCcw = makeTri(30, false);
+  const r30nCw = makeTri(30, true);
+  const lats = [1e-10, 0, -5e-11, -6e-11, -7e-11, -1e-10];
+  const valsCcw = lats.map((lat) =>
+    area(polygon([r30nCcw, makeTri(lat, true)]))
+  );
+  const valsCw = lats.map((lat) =>
+    area(polygon([r30nCw, makeTri(lat, false)]))
+  );
+  for (let i = 0; i < lats.length; i++) {
+    t.equal(
+      valsCcw[i],
+      0,
+      `[30N CCW, lat=${lats[i]} CW] stays smoothly 0 across equator`
+    );
+    if (i > 0) {
+      t.true(
+        valsCw[i] > valsCw[i - 1] && valsCw[i] - valsCw[i - 1] < 1e4,
+        `[30N CW, lat=${lats[i]} CCW] increases smoothly across equator (${valsCw[i - 1]} -> ${valsCw[i]})`
+      );
+    }
+  }
+
+  // C-4b: Same-hemisphere and opposite-hemisphere polar rings obey the exact same RFC 7946 outer-winding rule
+  const r60nCw = makeTri(60, true);
+  const r60nCcw = makeTri(60, false);
+  const r10sCw = makeTri(-10, true);
+  const r10sCcw = makeTri(-10, false);
+  t.true(
+    area(polygon([r60nCw, r30nCcw])) > 6.5e13,
+    "[60N CW, 30N CCW] encloses South complement band"
+  );
+  t.equal(
+    area(polygon([r60nCcw, r30nCw])),
+    0,
+    "[60N CCW, 30N CW] oversized hole returns 0"
+  );
+  t.true(
+    area(polygon([r30nCw, r10sCcw])) > 2.4e14,
+    "[30N CW, 10S CCW] encloses South complement band"
+  );
+  t.equal(
+    area(polygon([r30nCcw, r10sCw])),
+    0,
+    "[30N CCW, 10S CW] oversized opposite-hemisphere hole returns 0 consistently"
+  );
+  t.true(
+    area(polygon([r10sCcw, r30nCw])) > 2.4e14,
+    "[10S CCW, 30N CW] encloses North complement band"
+  );
+  t.equal(
+    area(polygon([r10sCw, r30nCcw])),
+    0,
+    "[10S CW, 30N CCW] oversized opposite-hemisphere hole returns 0 consistently"
+  );
+
+  // Micro South Pole annulus matches North Pole mirror without 4*pi cancellation
+  const southMicroAnn = area(
+    polygon([makeTri(-89.9999, true), makeTri(-89.99999, false)])
+  );
+  const northMicroAnn = area(
+    polygon([makeTri(89.9999, false), makeTri(89.99999, true)])
+  );
+  t.true(
+    Math.abs(southMicroAnn - northMicroAnn) / northMicroAnn < 1e-12,
+    `South pole micro annulus matches North pole mirror within 1e-12 (${southMicroAnn} vs ${northMicroAnn})`
+  );
+
+  // C-9a: +180 deg longitude shift invariance for >180 deg span polygons (zero +115% model cliff)
+  const band180 = polygon([
+    [
+      [-180, 60],
+      [-60, 60],
+      [60, 60],
+      [180, 60],
+      [180, 80],
+      [60, 80],
+      [-60, 80],
+      [-180, 80],
+      [-180, 60],
+    ],
+  ]);
+  const band360 = polygon([
+    [
+      [0, 60],
+      [120, 60],
+      [240, 60],
+      [360, 60],
+      [360, 80],
+      [240, 80],
+      [120, 80],
+      [0, 80],
+      [0, 60],
+    ],
+  ]);
+  const aBand180 = area(band180);
+  const aBand360 = area(band360);
+  t.true(
+    Math.abs(aBand180 - aBand360) / aBand360 < 1e-12 &&
+      Math.abs(aBand180 - 14064269194738.477) / 14064269194738.477 < 1e-9,
+    `band180 matches +180-shifted band360 exact sphere area (${aBand180} vs ${aBand360})`
+  );
+
+  const hugeNoAm = polygon([
+    [
+      [-170, -80],
+      [-60, -80],
+      [60, -80],
+      [170, -80],
+      [170, 80],
+      [60, 80],
+      [-60, 80],
+      [-170, 80],
+      [-170, -80],
+    ],
+  ]);
+  const hugeShift20 = polygon([
+    [
+      [-150, -80],
+      [-40, -80],
+      [80, -80],
+      [-170, -80],
+      [-170, 80],
+      [80, 80],
+      [-40, 80],
+      [-150, 80],
+      [-150, -80],
+    ],
+  ]);
+  const aHugeNoAm = area(hugeNoAm);
+  const aHugeShift20 = area(hugeShift20);
+  t.true(
+    Math.abs(aHugeNoAm - aHugeShift20) / aHugeShift20 < 1e-12,
+    `huge_no_am matches +20-shifted hugeCrossAM within 1e-12 (${aHugeNoAm} vs ${aHugeShift20})`
+  );
+
+  // C-9b: Non-finite coordinates (NaN / +-Infinity) throw clean domain Error instead of propagating NaN
+  const assertFiniteError = (fn: () => unknown, label: string) => {
+    try {
+      fn();
+      t.fail(`${label} should throw domain Error`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      t.true(
+        err instanceof Error &&
+          !(err instanceof TypeError) &&
+          /finite/i.test(msg),
+        `${label} throws clean domain Error (not TypeError): ${msg}`
+      );
+    }
+  };
+  assertFiniteError(
+    () =>
+      area({
+        type: "Polygon",
+        coordinates: [
+          [
+            [0, 0],
+            [Number.NaN, 0],
+            [1, 1],
+            [0, 1],
+            [0, 0],
+          ],
+        ],
+      }),
+    "NaN in outer ring"
+  );
+  assertFiniteError(
+    () =>
+      area({
+        type: "Polygon",
+        coordinates: [
+          [
+            [179, 0],
+            [-179, 0],
+            [-179, 1],
+            [179, 1],
+            [179, 0],
+          ],
+          [
+            [179.5, 0.2],
+            [Number.NaN, 0.2],
+            [-179.5, 0.8],
+            [179.5, 0.8],
+            [179.5, 0.2],
+          ],
+        ],
+      }),
+    "NaN in hole on antimeridian outer"
+  );
+  assertFiniteError(
+    () =>
+      area({
+        type: "Polygon",
+        coordinates: [
+          [
+            [400, 0],
+            [401, 0],
+            [Number.POSITIVE_INFINITY, 1],
+            [400, 1],
+            [400, 0],
+          ],
+        ],
+      }),
+    "Infinity after >360 vertex"
+  );
+  assertFiniteError(
+    () =>
+      area({
+        type: "Polygon",
+        coordinates: [
+          [
+            [0, 0],
+            [Number.NEGATIVE_INFINITY, 0],
+            [1, 1],
+          ],
+        ],
+      }),
+    "-Infinity in 3-vertex short ring"
+  );
+  assertFiniteError(
+    () =>
+      area({
+        type: "Polygon",
+        coordinates: [
+          [
+            [0, 0, Number.NaN],
+            [1, 0, 0],
+            [1, 1, 0],
+            [0, 1, 0],
+            [0, 0, Number.NaN],
+          ],
+        ],
+      }),
+    "NaN in 3D z coordinate"
+  );
+  t.equal(
+    area({
+      type: "Polygon",
+      coordinates: [[[], [1, 0], [1, 1], []]],
+    }),
+    0,
+    "malformed empty positions return 0 without TypeError"
   );
 
   t.end();

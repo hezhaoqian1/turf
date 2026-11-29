@@ -81,55 +81,102 @@ interface RingMeta {
   allInGeoRange: boolean;
   hasAntimeridianJump: boolean;
   isPolar: boolean;
-  crossesAntimeridian: boolean;
+  needsExactSphere: boolean;
   netWrappedLon: number;
 }
 
+function validatePositionFinite(pos: Position | undefined): boolean {
+  if (!Array.isArray(pos) || pos.length < 2) {
+    if (Array.isArray(pos)) {
+      for (let k = 0; k < pos.length; k++) {
+        if (typeof pos[k] === "number" && !Number.isFinite(pos[k])) {
+          throw new Error("coordinates must contain finite numbers");
+        }
+      }
+    }
+    return false;
+  }
+  for (let k = 0; k < pos.length; k++) {
+    if (typeof pos[k] === "number" && !Number.isFinite(pos[k])) {
+      throw new Error("coordinates must contain finite numbers");
+    }
+  }
+  return typeof pos[0] === "number" && typeof pos[1] === "number";
+}
+
 function analyzeRing(coords: Position[]): RingMeta {
-  if (!coords || coords.length < 4) {
+  if (!Array.isArray(coords) || coords.length === 0) {
     return {
       coords,
       n: 0,
       allInGeoRange: false,
       hasAntimeridianJump: false,
       isPolar: false,
-      crossesAntimeridian: false,
+      needsExactSphere: false,
+      netWrappedLon: 0,
+    };
+  }
+  if (coords.length < 4) {
+    for (let i = 0; i < coords.length; i++) {
+      validatePositionFinite(coords[i]);
+    }
+    return {
+      coords,
+      n: 0,
+      allInGeoRange: false,
+      hasAntimeridianJump: false,
+      isPolar: false,
+      needsExactSphere: false,
       netWrappedLon: 0,
     };
   }
   const last = coords.length - 1;
+  let allValidPos =
+    validatePositionFinite(coords[0]) && validatePositionFinite(coords[last]);
   const isClosed =
-    coords[0][0] === coords[last][0] && coords[0][1] === coords[last][1];
+    allValidPos &&
+    coords[0][0] === coords[last][0] &&
+    coords[0][1] === coords[last][1];
   const n = isClosed ? last : coords.length;
 
-  let allGeo360 = true;
-  let allInGeoRange = true;
+  let allGeo360 = allValidPos;
+  let allInGeoRange = allValidPos;
   let hasAntimeridianJump = false;
   let netWrappedLon = 0;
-  let unwrappedLon = coords[0][0];
+  let unwrappedLon = allValidPos ? coords[0][0] : 0;
   let minLon = unwrappedLon;
   let maxLon = unwrappedLon;
 
   for (let i = 0; i < n; i++) {
     const curr = coords[i];
+    if (!validatePositionFinite(curr)) {
+      allValidPos = false;
+      allGeo360 = false;
+      allInGeoRange = false;
+      continue;
+    }
+    if (!allGeo360) {
+      continue;
+    }
     const currLon = curr[0];
     const currLat = curr[1];
-    if (
-      !Number.isFinite(currLon) ||
-      !Number.isFinite(currLat) ||
-      Math.abs(currLon) > 360 ||
-      Math.abs(currLat) > 90
-    ) {
+    if (Math.abs(currLon) > 360 || Math.abs(currLat) > 90) {
       allGeo360 = false;
       allInGeoRange = false;
-      break;
+      continue;
     }
     const next = coords[i + 1 === n ? 0 : i + 1];
-    const nextLon = next[0];
-    if (!Number.isFinite(nextLon) || Math.abs(nextLon) > 360) {
+    if (!validatePositionFinite(next)) {
+      allValidPos = false;
       allGeo360 = false;
       allInGeoRange = false;
-      break;
+      continue;
+    }
+    const nextLon = next[0];
+    if (Math.abs(nextLon) > 360) {
+      allGeo360 = false;
+      allInGeoRange = false;
+      continue;
     }
     if (Math.abs(currLon) > 180 || Math.abs(nextLon) > 180) {
       allInGeoRange = false;
@@ -148,11 +195,24 @@ function analyzeRing(coords: Position[]): RingMeta {
     }
   }
 
+  if (!allValidPos) {
+    return {
+      coords,
+      n: 0,
+      allInGeoRange: false,
+      hasAntimeridianJump: false,
+      isPolar: false,
+      needsExactSphere: false,
+      netWrappedLon: 0,
+    };
+  }
+
   const isPolar = allGeo360 && Math.abs(netWrappedLon) > 180;
   const crossesAntimeridian =
     allGeo360 &&
     ((minLon < 180 && maxLon > 180) ||
       (minLon < -180 && maxLon > -180) ||
+      maxLon - minLon > 180 ||
       (!allInGeoRange && hasAntimeridianJump));
 
   return {
@@ -161,7 +221,7 @@ function analyzeRing(coords: Position[]): RingMeta {
     allInGeoRange,
     hasAntimeridianJump,
     isPolar,
-    crossesAntimeridian,
+    needsExactSphere: isPolar || crossesAntimeridian,
     netWrappedLon,
   };
 }
@@ -171,18 +231,17 @@ function polygonArea(coords: Position[][]): number {
     return 0;
   }
   const outer = analyzeRing(coords[0]);
-  if (outer.n === 0) {
-    return 0;
-  }
-
   const rings: RingMeta[] = [outer];
-  let needsExactSphere = outer.isPolar || outer.crossesAntimeridian;
+  let needsExactSphere = outer.needsExactSphere;
   for (let i = 1; i < coords.length; i++) {
     const hole = analyzeRing(coords[i]);
     rings.push(hole);
-    if (hole.isPolar || hole.crossesAntimeridian) {
+    if (hole.needsExactSphere) {
       needsExactSphere = true;
     }
+  }
+  if (outer.n === 0) {
+    return 0;
   }
 
   if (!needsExactSphere) {
@@ -230,22 +289,13 @@ function polygonArea(coords: Position[][]): number {
 
   let bandSolid: number;
   if (polarHoleCount === 1 && singlePolarHole !== null) {
-    if (
-      outerCap.hemi !== 0 &&
-      singlePolarHole.hemi !== 0 &&
-      outerCap.hemi !== singlePolarHole.hemi
-    ) {
-      bandSolid = FOUR_PI - outerCap.cap - singlePolarHole.cap;
-    } else {
-      const outerEnclosesComplement =
-        (outerCap.hemi === 1 && outerCap.netWrappedLon < 0) ||
-        (outerCap.hemi === -1 && outerCap.netWrappedLon > 0);
-      if (outerEnclosesComplement && singlePolarHole.cap > outerCap.cap) {
-        bandSolid = singlePolarHole.cap - outerCap.cap;
-      } else {
-        bandSolid = outerCap.cap - singlePolarHole.cap;
-      }
-    }
+    // Continuous RFC 7946 spherical-cap subtraction across all latitudes (no equator cliff):
+    // netWrappedLon > 0 (CCW around N pole) encloses North side; < 0 (CW) encloses South side.
+    const diffNorth =
+      outerCap.nearPole === -1 && singlePolarHole.nearPole === -1
+        ? singlePolarHole.south - outerCap.south
+        : outerCap.north - singlePolarHole.north;
+    bandSolid = outerCap.netWrappedLon > 0 ? diffNorth : -diffNorth;
   } else {
     bandSolid = outerCap.cap - polarHolesSolid;
   }
@@ -274,12 +324,13 @@ const PI_OVER_180 = Math.PI / 180;
 
 const TWO_PI = 2 * Math.PI;
 const FOUR_PI = 4 * Math.PI;
-const EQUATOR_CAP_EPS = 1e-12 * FOUR_PI;
 const SPHERE_RADIUS_SQ = earthRadius * earthRadius;
 
 interface PolarCapInfo {
+  north: number;
+  south: number;
   cap: number;
-  hemi: 1 | -1 | 0;
+  nearPole: 1 | -1;
   netWrappedLon: number;
 }
 
@@ -331,7 +382,7 @@ function erikssonTotal(coords: Position[], n: number, flip: 1 | -1): number {
   return total;
 }
 
-// Unique smaller polar cap solid angle in [0, 2*pi] and hemisphere (+1 north, -1 south, 0 equator).
+// Exact North/South solid angles in [0, 4*pi] and smaller cap in [0, 2*pi], anchored at the nearer pole.
 function polarCapInfo(
   coords: Position[],
   n: number,
@@ -340,18 +391,11 @@ function polarCapInfo(
   const flip = ringFlip(coords, n);
   let raw = (netWrappedLon > 0 ? 1 : -1) * erikssonTotal(coords, n, flip);
   raw = raw < 0 ? ((raw % FOUR_PI) + FOUR_PI) % FOUR_PI : raw % FOUR_PI;
-  let cap: number;
-  let isNorth: boolean;
-  if (raw > TWO_PI) {
-    cap = FOUR_PI - raw;
-    isNorth = flip !== 1;
-  } else {
-    cap = raw;
-    isNorth = flip === 1;
-  }
-  const hemi: 1 | -1 | 0 =
-    Math.abs(cap - TWO_PI) <= EQUATOR_CAP_EPS ? 0 : isNorth ? 1 : -1;
-  return { cap, hemi, netWrappedLon };
+  const north = flip === 1 ? raw : FOUR_PI - raw;
+  const south = flip === -1 ? raw : FOUR_PI - raw;
+  const nearPole: 1 | -1 = north <= TWO_PI ? 1 : -1;
+  const cap = nearPole === 1 ? north : south;
+  return { north, south, cap, nearPole, netWrappedLon };
 }
 
 // Non-polar rings have winding number 0 around both poles, so Stokes' theorem on S^2 \ {N, S}

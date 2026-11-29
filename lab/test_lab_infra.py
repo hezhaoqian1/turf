@@ -863,17 +863,23 @@ def test_geodesic_area_cross_equator_zonal_bands() -> None:
         f"[80,85]: got {got_p80_p85} vs {expected_p80_p85}"
     )
 
-    # All 4 winding combinations on [-10,+10] must produce identical area
-    for rev_outer in (False, True):
-        for rev_hole in (False, True):
-            combo = {
-                "type": "Polygon",
-                "coordinates": [_make_lat_ring_36(-10.0, rev_outer), _make_lat_ring_36(10.0, rev_hole)],
-            }
-            got_combo = _geodesic_geom_area(GEO_SPHERE, combo)
-            assert abs(got_combo - expected_m10_p10) / expected_m10_p10 < 1e-9, (
-                f"[-10,+10] rev=({rev_outer},{rev_hole}): got {got_combo}"
-            )
+    # Valid RFC 7946 band representations ([-10 CCW, +10 *] & [+10 CW, -10 *]) match expected_m10_p10,
+    # while oversized opposite-hemisphere outer windings ([-10 CW, +10 *] & [+10 CCW, -10 *]) are negative
+    for label, poly in [
+        ("[-10 CCW, +10 CW]", {"type": "Polygon", "coordinates": [_make_lat_ring_36(-10.0, False), _make_lat_ring_36(10.0, True)]}),
+        ("[-10 CCW, +10 CCW]", {"type": "Polygon", "coordinates": [_make_lat_ring_36(-10.0, False), _make_lat_ring_36(10.0, False)]}),
+        ("[+10 CW, -10 CCW]", {"type": "Polygon", "coordinates": [_make_lat_ring_36(10.0, True), _make_lat_ring_36(-10.0, False)]}),
+        ("[+10 CW, -10 CW]", {"type": "Polygon", "coordinates": [_make_lat_ring_36(10.0, True), _make_lat_ring_36(-10.0, True)]}),
+    ]:
+        got_combo = _geodesic_geom_area(GEO_SPHERE, poly)
+        assert abs(got_combo - expected_m10_p10) / expected_m10_p10 < 1e-9, f"{label}: got {got_combo}"
+    for label, poly in [
+        ("[-10 CW, +10 CCW]", {"type": "Polygon", "coordinates": [_make_lat_ring_36(-10.0, True), _make_lat_ring_36(10.0, False)]}),
+        ("[-10 CW, +10 CW]", {"type": "Polygon", "coordinates": [_make_lat_ring_36(-10.0, True), _make_lat_ring_36(10.0, True)]}),
+        ("[+10 CCW, -10 CW]", {"type": "Polygon", "coordinates": [_make_lat_ring_36(10.0, False), _make_lat_ring_36(-10.0, True)]}),
+    ]:
+        assert _geodesic_geom_area(GEO_SPHERE, poly) < -1e6, f"{label} should be negative oversized"
+        assert not _validate_area_input(poly, 350.0)[0], f"{label} should fail validation"
 
     # Validation must recognize all 5 valid zonal bands (never INVALID_INPUT_DIFF)
     for label, poly in [
@@ -1020,11 +1026,12 @@ def test_area_unwrapped_polar_rings_and_same_winding_complement_bands() -> None:
     assert _ring_is_polar_enclosing(unwrap_60n_cw)
     assert not _ring_is_polar_enclosing(half_hemi_rect)
 
-    # 2. Unwrapped 30N + -30S cross-equator band (~347.64e12 m^2)
+    # 2. Unwrapped 30N CW / -30S CCW cross-equator bands (~347.64e12 m^2), and oversized CCW 30N rejection
     expected_30n_30s = 347638756128004.56
     for label, poly in [
-        ("unwrap30N+wrapM30S", {"type": "Polygon", "coordinates": [unwrap_30n, wrap_m30s_cw]}),
-        ("unwrap30N+unwrapM30S", {"type": "Polygon", "coordinates": [unwrap_30n, unwrap_m30s]}),
+        ("unwrap30NCw+wrapM30S", {"type": "Polygon", "coordinates": [unwrap_30n_cw, wrap_m30s_cw]}),
+        ("unwrap30NCw+unwrapM30S", {"type": "Polygon", "coordinates": [unwrap_30n_cw, unwrap_m30s]}),
+        ("unwrapM30S+wrap30NCw", {"type": "Polygon", "coordinates": [unwrap_m30s, wrap_30n_cw]}),
     ]:
         got = _geodesic_geom_area(GEO_SPHERE, poly)
         assert abs(got - expected_30n_30s) / expected_30n_30s < 1e-9, f"{label}: got {got}"
@@ -1034,6 +1041,15 @@ def test_area_unwrapped_polar_rings_and_same_winding_complement_bands() -> None:
         assert ev_bug.verdict == Verdict.SUSPECTED_TURF_BUG
         ev_ok = evaluate_area({"geojson": poly}, TurfResult(ok=True, result=got))
         assert ev_ok.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF)
+
+    for label, poly in [
+        ("unwrap30NCcw+wrapM30S", {"type": "Polygon", "coordinates": [unwrap_30n, wrap_m30s_cw]}),
+        ("unwrap30NCcw+unwrapM30S", {"type": "Polygon", "coordinates": [unwrap_30n, unwrap_m30s]}),
+    ]:
+        assert _geodesic_geom_area(GEO_SPHERE, poly) < -1e6, f"{label} should be negative oversized"
+        assert not _validate_area_input(poly, 360.0)[0], f"{label} should fail validation"
+        ev_inv = evaluate_area({"geojson": poly}, TurfResult(ok=True, result=0.0))
+        assert ev_inv.verdict == Verdict.INVALID_INPUT_DIFF, f"{label}: expected INVALID_INPUT_DIFF, got {ev_inv.verdict}"
 
     # 3. Same-winding & unwrapped northern/southern complement zonal bands (~65.53e12, 2.89e12, 151.18e12)
     expected_30n_60n = 65528749560031.44
@@ -2074,3 +2090,48 @@ def test_finding1_standalone_polar_nearer_pole_winding() -> None:
     for pole_lat in (90.0, -90.0):
         degen = [[-170.0, pole_lat], [0.0, pole_lat], [170.0, pole_lat], [-170.0, pole_lat]]
         assert _check_rfc7946_winding(feature(polygon_geom([degen]))) is None
+
+
+def test_audit_c_area_equator_continuity_and_unclosed_polar_polygon() -> None:
+    """Audit C-4 (no equatorial cliff) & C-9c (unclosed 3-pt polar polygon parity)."""
+    from oracles import _geodesic_polygon_area
+
+    def make_tri(lat: float, cw: bool = False) -> list[list[float]]:
+        ring = [[0.0, lat], [120.0, lat], [-120.0, lat], [0.0, lat]]
+        if cw:
+            ring.reverse()
+        return ring
+
+    # C-4: Smooth continuity across equator for both [30N CCW, lat CW] and [30N CW, lat CCW]
+    r30n_ccw = make_tri(30.0, False)
+    r30n_cw = make_tri(30.0, True)
+    lats = [1e-10, 0.0, -5e-11, -6e-11, -7e-11, -1e-10]
+    vals_ccw = [_geodesic_polygon_area(GEO_SPHERE, [r30n_ccw, make_tri(lat, True)]) for lat in lats]
+    vals_cw = [_geodesic_polygon_area(GEO_SPHERE, [r30n_cw, make_tri(lat, False)]) for lat in lats]
+    for i in range(1, len(lats)):
+        assert abs(vals_ccw[i] - vals_ccw[i - 1]) < 1e4, f"CCW cliff at {lats[i]}: {vals_ccw}"
+        assert vals_ccw[i] < -1.7e14
+        assert vals_cw[i] > vals_cw[i - 1] and vals_cw[i] - vals_cw[i - 1] < 1e4, f"CW cliff at {lats[i]}: {vals_cw}"
+
+    # South pole micro-annulus matches North pole mirror without area0 cancellation
+    south_micro = _geodesic_polygon_area(GEO_SPHERE, [make_tri(-89.9999, True), make_tri(-89.99999, False)])
+    north_micro = _geodesic_polygon_area(GEO_SPHERE, [make_tri(89.9999, False), make_tri(89.99999, True)])
+    assert abs(south_micro - north_micro) / north_micro < 1e-12
+
+    # C-9c: Unclosed 3-vertex polar rings in _geodesic_polygon_area match closed equivalents
+    u30n_cw = [[0.0, 30.0], [-120.0, 30.0], [120.0, 30.0]]
+    u30s_ccw = [[0.0, -30.0], [120.0, -30.0], [-120.0, -30.0]]
+    c30n_cw = [*u30n_cw, u30n_cw[0]]
+    c30s_ccw = [*u30s_ccw, u30s_ccw[0]]
+    expected_30n_30s = 347638756128004.56
+    a_unclosed_pos = _geodesic_polygon_area(GEO_SPHERE, [u30n_cw, u30s_ccw])
+    a_closed_pos = _geodesic_polygon_area(GEO_SPHERE, [c30n_cw, c30s_ccw])
+    assert abs(a_unclosed_pos - a_closed_pos) < 1e-6
+    assert abs(a_unclosed_pos - expected_30n_30s) / expected_30n_30s < 1e-9
+
+    u30n_ccw = list(reversed(u30n_cw))
+    u30s_cw = list(reversed(u30s_ccw))
+    a_unclosed_neg = _geodesic_polygon_area(GEO_SPHERE, [u30n_ccw, u30s_cw])
+    a_closed_neg = _geodesic_polygon_area(GEO_SPHERE, [[*u30n_ccw, u30n_ccw[0]], [*u30s_cw, u30s_cw[0]]])
+    assert abs(a_unclosed_neg - a_closed_neg) < 1e-6
+    assert a_unclosed_neg < -3.4e14
