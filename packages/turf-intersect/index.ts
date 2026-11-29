@@ -9,6 +9,11 @@ import { multiPolygon, polygon } from "@turf/helpers";
 import { geomEach } from "@turf/meta";
 import * as polyclip from "polyclip-ts";
 
+const INVALID_GEOM =
+  "All features must contain valid Polygon or MultiPolygon geometries";
+const INVALID_COORDS =
+  "Coordinates must contain arrays of at least two finite numbers";
+
 /**
  * Takes {@link Polygon|polygon} or {@link MultiPolygon|multi-polygon} geometries and
  * finds their polygonal intersection. If they don't intersect, returns null.
@@ -50,9 +55,17 @@ function intersect<P extends GeoJsonProperties = GeoJsonProperties>(
     properties?: P;
   } = {}
 ): Feature<Polygon | MultiPolygon, P> | null {
+  validateInput(features);
+  if (!isRecord(options)) {
+    throw new Error("options must be an object");
+  }
   const geoms: polyclip.Geom[] = [];
 
   geomEach(features, (geom) => {
+    if (!geom || (geom.type !== "Polygon" && geom.type !== "MultiPolygon")) {
+      throw new Error(INVALID_GEOM);
+    }
+    validateCoords(geom.coordinates, geom.type);
     geoms.push(geom.coordinates as polyclip.Geom);
   });
 
@@ -64,6 +77,76 @@ function intersect<P extends GeoJsonProperties = GeoJsonProperties>(
   if (intersection.length === 1)
     return polygon(intersection[0], options.properties);
   return multiPolygon(intersection, options.properties);
+}
+
+function isRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+function validateGeomContainer(geom: unknown): void {
+  if (!isRecord(geom)) throw new Error(INVALID_GEOM);
+  if (geom.type !== "GeometryCollection") return;
+  if (!Array.isArray(geom.geometries)) {
+    throw new Error("Invalid GeometryCollection: geometries must be an array");
+  }
+  for (let i = 0; i < geom.geometries.length; i++) {
+    validateGeomContainer(geom.geometries[i]);
+  }
+}
+
+function validateInput(features: unknown): void {
+  if (!features) throw new Error("features is required");
+  if (!isRecord(features)) throw new Error("features must be a GeoJSON object");
+  if (features.type !== "FeatureCollection") {
+    validateGeomContainer(
+      features.type === "Feature" ? features.geometry : features
+    );
+    return;
+  }
+  if (!Array.isArray(features.features)) {
+    throw new Error("Invalid FeatureCollection: features must be an array");
+  }
+  for (let i = 0; i < features.features.length; i++) {
+    const feat = features.features[i];
+    if (!isRecord(feat) || feat.type !== "Feature") {
+      throw new Error("Invalid FeatureCollection: invalid Feature element");
+    }
+    validateGeomContainer(feat.geometry);
+  }
+}
+
+// Validate coordinate nesting and finite positions (Polygon also accepts 4D for issue 2705)
+function validateCoords(
+  coords: unknown,
+  geomType: "Polygon" | "MultiPolygon"
+): void {
+  if (!Array.isArray(coords)) throw new Error(INVALID_GEOM);
+  if (coords.length === 0) return;
+  const inner = Array.isArray(coords[0]) ? coords[0][0] : undefined;
+  if (!Array.isArray(inner) || inner.length === 0) {
+    throw new Error(INVALID_GEOM);
+  }
+  if (geomType === "MultiPolygon") {
+    if (!Array.isArray(inner[0])) throw new Error(INVALID_GEOM);
+    return validateCoordsDepth(coords, 3);
+  }
+  return validateCoordsDepth(coords, Array.isArray(inner[0]) ? 3 : 2);
+}
+
+function validateCoordsDepth(coords: unknown, depth: number): void {
+  if (!Array.isArray(coords) || coords.length === 0) {
+    throw new Error(depth === 0 ? INVALID_COORDS : INVALID_GEOM);
+  }
+  if (depth === 0) {
+    if (coords.length < 2) throw new Error(INVALID_COORDS);
+    for (let i = 0; i < coords.length; i++) {
+      if (!Number.isFinite(coords[i])) throw new Error(INVALID_COORDS);
+    }
+    return;
+  }
+  for (let i = 0; i < coords.length; i++) {
+    validateCoordsDepth(coords[i], depth - 1);
+  }
 }
 
 export { intersect };
