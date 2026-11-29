@@ -4,19 +4,17 @@ import { destination } from "@turf/destination";
 import { distance as measureDistance } from "@turf/distance";
 import { lengthToRadians, point, Units } from "@turf/helpers";
 
-// Validate a coordinate position and return a cloned Point feature without aliasing input.
-function clonePoint(coord: Position): Feature<Point> {
-  if (
-    !Array.isArray(coord) ||
-    coord.length < 2 ||
-    typeof coord[0] !== "number" ||
-    typeof coord[1] !== "number" ||
-    !Number.isFinite(coord[0]) ||
-    !Number.isFinite(coord[1])
-  ) {
-    throw new Error("line coordinates must contain finite numbers");
+// Validate a coordinate position (at least 2 elements, all finite numbers).
+function isValidCoord(coord: unknown): coord is Position {
+  if (!Array.isArray(coord) || coord.length < 2) {
+    return false;
   }
-  return point(coord.slice());
+  for (let i = 0; i < coord.length; i++) {
+    if (!Number.isFinite(coord[i])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -56,15 +54,25 @@ function along(
   if (typeof distance !== "number" || Number.isNaN(distance)) {
     throw new Error("distance must be a valid number");
   }
-  const opts =
-    options && typeof options === "object" && !Array.isArray(options)
-      ? options
-      : {};
-  if (opts.units !== undefined) {
-    lengthToRadians(0, opts.units);
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    Array.isArray(options)
+  ) {
+    throw new Error("options must be an object");
+  }
+  if (options.units !== undefined) {
+    if (!Number.isFinite(lengthToRadians(0, options.units))) {
+      throw new Error(`${options.units} units is invalid`);
+    }
+  }
+  for (let i = 0; i < coords.length; i++) {
+    if (!isValidCoord(coords[i])) {
+      throw new Error("line coordinates must contain finite numbers");
+    }
   }
   if (distance <= 0) {
-    return clonePoint(coords[0]);
+    return point(coords[0].slice());
   }
 
   let travelled = 0;
@@ -72,23 +80,28 @@ function along(
     if (travelled >= distance) {
       const overshot = distance - travelled;
       if (!overshot) {
-        return clonePoint(coords[i]);
+        return point(coords[i].slice());
       } else {
         const direction = bearing(coords[i], coords[i - 1]) - 180;
-        const interpolated = destination(coords[i], overshot, direction, opts);
+        const interpolated = destination(
+          coords[i],
+          overshot,
+          direction,
+          options
+        );
         return interpolated;
       }
     } else if (i === coords.length - 1) {
       break;
     } else {
-      const segDist = measureDistance(coords[i], coords[i + 1], opts);
+      const segDist = measureDistance(coords[i], coords[i + 1], options);
       if (!Number.isFinite(segDist)) {
         throw new Error("line coordinates must contain finite numbers");
       }
       travelled += segDist;
     }
   }
-  return clonePoint(coords[coords.length - 1]);
+  return point(coords[coords.length - 1].slice());
 }
 
 export { along };

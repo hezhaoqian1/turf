@@ -84,21 +84,26 @@ test("turf-along -- negative/non-finite distance, guards, options=null, 3D z, an
     /distance/i
   );
 
-  // 2. options = null and non-object primitives fall back to defaults without crashing in distance/destination
-  t.deepEqual(
-    along(seg, 50, null as unknown as Parameters<typeof along>[2]),
-    along(seg, 50),
-    "options = null falls back to default kilometers without throwing TypeError"
+  // 2. Non-object options (null, primitives) throw clean domain Error instead of silently ignoring options
+  assertCleanError(
+    () => along(seg, 50, null as unknown as Parameters<typeof along>[2]),
+    "options = null",
+    /options/i
   );
-  t.deepEqual(
-    along(seg, 50, 42 as unknown as Parameters<typeof along>[2]),
-    along(seg, 50),
-    "options = number safely falls back to default kilometers"
+  assertCleanError(
+    () => along(seg, 50, 42 as unknown as Parameters<typeof along>[2]),
+    "options = number",
+    /options/i
   );
-  t.deepEqual(
-    along(seg, 50, "miles" as unknown as Parameters<typeof along>[2]),
-    along(seg, 50),
-    "options = string safely falls back to default kilometers"
+  assertCleanError(
+    () => along(seg, 50, "miles" as unknown as Parameters<typeof along>[2]),
+    "options = string",
+    /options/i
+  );
+  assertCleanError(
+    () => along(seg, 50, true as unknown as Parameters<typeof along>[2]),
+    "options = boolean",
+    /options/i
   );
 
   // 3. null, Feature(null), empty LineString, and non-LineString throw clean domain Error
@@ -394,21 +399,99 @@ test("turf-along -- malformed/non-finite coordinates, interpolated 3D z, -0, Pol
     /LineString/i
   );
 
-  // 6. Array options are ignored and fall back to default kilometers
-  t.deepEqual(
-    along(seg, 50, [] as unknown as Parameters<typeof along>[2]),
-    along(seg, 50),
-    "options = [] falls back to default kilometers"
+  // 6. Array options throw clean domain Error
+  assertCleanError(
+    () => along(seg, 50, [] as unknown as Parameters<typeof along>[2]),
+    "options = []",
+    /options/i
   );
   const arrayWithUnits = Object.assign([] as unknown[], { units: "bogus" });
-  t.deepEqual(
-    along(seg, 50, arrayWithUnits as unknown as Parameters<typeof along>[2]),
-    along(seg, 50),
-    "options = Array with units property is ignored"
+  assertCleanError(
+    () =>
+      along(seg, 50, arrayWithUnits as unknown as Parameters<typeof along>[2]),
+    "options = Array with units property",
+    /options/i
   );
 
-  // 7. Invalid units consistently throw /units is invalid/ across all code paths
+  // 7. Eager coordinate validation rejects trailing invalid/non-finite positions even at distance <= 0 or < segLen
+  const eagerInvalidLines: Array<[string, LineString]> = [
+    [
+      "trailing NaN",
+      {
+        type: "LineString",
+        coordinates: [
+          [0, 0],
+          [1, 0],
+          [Number.NaN, 0],
+        ],
+      },
+    ],
+    [
+      "trailing Infinity",
+      {
+        type: "LineString",
+        coordinates: [
+          [0, 0],
+          [1, 0],
+          [Number.POSITIVE_INFINITY, 0],
+        ],
+      },
+    ],
+    [
+      "trailing null position",
+      {
+        type: "LineString",
+        coordinates: [
+          [0, 0],
+          [1, 0],
+          null,
+        ] as unknown as LineString["coordinates"],
+      },
+    ],
+    [
+      "trailing string coordinate",
+      {
+        type: "LineString",
+        coordinates: [
+          [0, 0],
+          ["1", 0],
+        ] as unknown as LineString["coordinates"],
+      },
+    ],
+    [
+      "trailing non-finite 3D z",
+      {
+        type: "LineString",
+        coordinates: [
+          [0, 0, 0],
+          [1, 0, Number.POSITIVE_INFINITY],
+        ],
+      },
+    ],
+  ];
+  for (const [label, badLine] of eagerInvalidLines) {
+    assertCleanError(
+      () => along(badLine, -5),
+      `${label} with distance = -5`,
+      /finite/i
+    );
+    assertCleanError(
+      () => along(badLine, 0),
+      `${label} with distance = 0`,
+      /finite/i
+    );
+    assertCleanError(
+      () => along(badLine, 10),
+      `${label} with distance = 10 (< segLen)`,
+      /finite/i
+    );
+  }
+
+  // 8. Invalid units (including Object.prototype keys) consistently throw /units is invalid/ across all code paths
   const bogusOpts = { units: "bogus" as unknown as Units };
+  const protoToStringOpts = { units: "toString" as unknown as Units };
+  const protoValueOfOpts = { units: "valueOf" as unknown as Units };
+  const protoConstructorOpts = { units: "constructor" as unknown as Units };
   const singlePt: LineString = {
     type: "LineString",
     coordinates: [[5, 6, 77]],
@@ -432,6 +515,108 @@ test("turf-along -- malformed/non-finite coordinates, interpolated 3D z, -0, Pol
     () => along(singlePt, 10, bogusOpts),
     "bogus units with 1-vertex line",
     /units is invalid/
+  );
+  assertCleanError(
+    () => along(seg, 0, protoToStringOpts),
+    "toString units with distance = 0",
+    /^toString units is invalid$/
+  );
+  assertCleanError(
+    () => along(seg, -5, protoToStringOpts),
+    "toString units with distance = -5",
+    /^toString units is invalid$/
+  );
+  assertCleanError(
+    () => along(seg, 50, protoToStringOpts),
+    "toString units with distance = 50",
+    /^toString units is invalid$/
+  );
+  assertCleanError(
+    () => along(singlePt, 10, protoToStringOpts),
+    "toString units with 1-vertex line",
+    /^toString units is invalid$/
+  );
+  assertCleanError(
+    () => along(seg, 0, protoValueOfOpts),
+    "valueOf units with distance = 0",
+    /^valueOf units is invalid$/
+  );
+  assertCleanError(
+    () => along(seg, 50, protoConstructorOpts),
+    "constructor units with distance = 50",
+    /^constructor units is invalid$/
+  );
+
+  // 9. BLOCKER-A1: 4D/5D non-finite/non-numeric & sparse 3D/5D coordinates at leading and trailing vertices
+  const sparse3dPos: unknown[] = new Array(3);
+  sparse3dPos[0] = 0;
+  sparse3dPos[1] = 0;
+  const sparse5dInfPos: unknown[] = new Array(5);
+  sparse5dInfPos[0] = 0;
+  sparse5dInfPos[1] = 0;
+  sparse5dInfPos[4] = Number.POSITIVE_INFINITY;
+
+  const badHigherDimCoords: Array<[string, unknown]> = [
+    ["4D NaN", [0, 0, 10, Number.NaN]],
+    ["4D +Infinity", [0, 0, 10, Number.POSITIVE_INFINITY]],
+    ["4D -Infinity", [0, 0, 10, Number.NEGATIVE_INFINITY]],
+    ['4D "bad"', [0, 0, 10, "bad"]],
+    ["sparse 3D [0, 0, <empty>]", sparse3dPos],
+    ["sparse 5D [0, 0, <2 empty>, Infinity]", sparse5dInfPos],
+    ["5D trailing Infinity", [0, 0, 1, 2, Number.POSITIVE_INFINITY]],
+    ["4D [0, 0, undefined, NaN]", [0, 0, undefined, Number.NaN]],
+    ["3D [0, 0, undefined]", [0, 0, undefined]],
+  ];
+  const probeDistances = [-5, 0, 10, Number.POSITIVE_INFINITY];
+  for (const [label, badPos] of badHigherDimCoords) {
+    const leadingBad: LineString = {
+      type: "LineString",
+      coordinates: [
+        badPos,
+        [1, 0, 10, 100],
+        [2, 0, 20, 200],
+      ] as unknown as LineString["coordinates"],
+    };
+    const trailingBad: LineString = {
+      type: "LineString",
+      coordinates: [
+        [0, 0, 0, 0],
+        [1, 0, 10, 100],
+        badPos,
+      ] as unknown as LineString["coordinates"],
+    };
+    for (const d of probeDistances) {
+      assertCleanError(
+        () => along(leadingBad, d),
+        `leading ${label} with distance = ${d}`,
+        /finite/i
+      );
+      assertCleanError(
+        () => along(trailingBad, d),
+        `trailing ${label} with distance = ${d}`,
+        /finite/i
+      );
+    }
+  }
+
+  // Valid finite 4D coordinates continue to succeed
+  const valid4d: LineString = {
+    type: "LineString",
+    coordinates: [
+      [0, 0, 10, 100],
+      [1, 0, 20, 200],
+      [2, 0, 30, 300],
+    ],
+  };
+  t.deepEqual(
+    along(valid4d, 0).geometry.coordinates,
+    [0, 0, 10, 100],
+    "valid finite 4D line succeeds at distance = 0"
+  );
+  t.deepEqual(
+    along(valid4d, Number.POSITIVE_INFINITY).geometry.coordinates,
+    [2, 0, 30, 300],
+    "valid finite 4D line succeeds at distance = Infinity"
   );
 
   t.end();
