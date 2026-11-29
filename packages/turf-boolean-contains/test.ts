@@ -18,6 +18,9 @@ import shapely from "boolean-shapely";
 import {
   booleanContains as contains,
   doBBoxOverlap,
+  isLineInPoly,
+  isMultiPointInPoly,
+  isMultiPointOnLine,
   isMultiPolyInPoly,
   isPolyInPoly,
 } from "./index.js";
@@ -1929,6 +1932,667 @@ test("turf-boolean-contains -- exact Shewchuk predicates, narrow notches/holes, 
       ])
     ),
     "v2 Positive 2: subnormal collinear LineString contains spanning segment"
+  );
+
+  t.end();
+});
+
+test("turf-boolean-contains -- Bug 1: exact Shewchuk/BigInt point-in-polygon (1-decimal diagonal hole, strict interior/exterior, extreme scales)", (t) => {
+  // 1A. 1-decimal diagonal hole penetration (point strictly inside hole)
+  const holedPoly = polygon([
+    [
+      [-1, -1],
+      [8, -1],
+      [8, 8],
+      [-1, 8],
+      [-1, -1],
+    ],
+    [
+      [0.1, 0.2],
+      [1.1, 6.2],
+      [0.1, 6.2],
+      [0.1, 0.2],
+    ],
+  ]);
+  const pInHole = point([0.6, 3.1999999999999997]);
+  t.false(
+    contains(holedPoly, pInHole),
+    "Bug 1A (Point): 1-decimal diagonal hole rejects point strictly inside hole"
+  );
+  t.false(
+    contains(
+      holedPoly,
+      multiPoint([
+        [5, 5],
+        [0.6, 3.1999999999999997],
+      ])
+    ),
+    "Bug 1A (MultiPoint): 1-decimal diagonal hole rejects MultiPoint with point inside hole"
+  );
+  t.false(
+    isMultiPointInPoly(
+      holedPoly.geometry,
+      multiPoint([
+        [5, 5],
+        [0.6, 3.1999999999999997],
+      ]).geometry
+    ),
+    "Bug 1A (isMultiPointInPoly): rejects MultiPoint entering diagonal hole"
+  );
+  t.false(
+    contains(
+      holedPoly,
+      lineString([
+        [5, 5],
+        [0.6, 3.1999999999999997],
+      ])
+    ),
+    "Bug 1A (LineString): 1-decimal diagonal hole rejects line terminating inside hole"
+  );
+
+  // 1B. Strict interior FN on slanted diagonal edge (point, line, polygon)
+  // Diagonal from [0.1, 0.2] to [1.1, 6.2]: at x = 0.6, exact y_edge = 3.2 - ...
+  // Check exact orientation: tri = [[0.1, 0.2], [1.1, 6.2], [0.1, 6.2], [0.1, 0.2]]
+  // Note: [0.6, 3.1999999999999997] is strictly ABOVE/LEFT of edge [0.1,0.2]->[1.1,6.2], i.e. strictly inside tri!
+  const tri = polygon([
+    [
+      [0.1, 0.2],
+      [1.1, 6.2],
+      [0.1, 6.2],
+      [0.1, 0.2],
+    ],
+  ]);
+  t.true(
+    contains(tri, pInHole),
+    "Bug 1B (Point): triangle contains strictly interior point near 1-decimal diagonal"
+  );
+  t.true(
+    contains(
+      tri,
+      lineString([
+        [0.2, 5],
+        [0.6, 3.1999999999999997],
+      ])
+    ),
+    "Bug 1B (LineString): triangle contains strictly interior line ending near diagonal"
+  );
+  t.true(
+    contains(
+      tri,
+      polygon([
+        [
+          [0.2, 5],
+          [0.6, 3.1999999999999997],
+          [0.2, 6],
+          [0.2, 5],
+        ],
+      ])
+    ),
+    "Bug 1B (Polygon): triangle contains polygon with vertex strictly inside near diagonal"
+  );
+  t.true(
+    contains(
+      tri,
+      lineString([
+        [0.6, 3.1999999999999997],
+        [0.6, 3.1999999999999997],
+      ])
+    ),
+    "Bug 1B (zero-length LineString): triangle contains degenerate line at strictly interior point"
+  );
+
+  // 1C. Strict exterior FP on slanted diagonal edge (tri2 vs pOut = [0.2, 0.3])
+  // For tri2 = [[-0.2, 0.1], [0.8, 0.6], [-0.2, 0.6], [-0.2, 0.1]]:
+  // exact det = -5.551e-18 (strictly exterior, GEOS False), while point-in-polygon-hao gives +1.388e-17 (interior True)!
+  const tri2 = polygon([
+    [
+      [-0.2, 0.1],
+      [0.8, 0.6],
+      [-0.2, 0.6],
+      [-0.2, 0.1],
+    ],
+  ]);
+  const pOut = point([0.2, 0.3]);
+  t.false(
+    contains(tri2, pOut),
+    "Bug 1C (Point): tri2 rejects strictly exterior [0.2, 0.3] where point-in-polygon-hao flips sign"
+  );
+  t.false(
+    contains(
+      tri2,
+      multiPoint([
+        [0, 0.5],
+        [0.2, 0.3],
+      ])
+    ),
+    "Bug 1C (MultiPoint): tri2 rejects MultiPoint containing strictly exterior [0.2, 0.3]"
+  );
+  t.false(
+    contains(
+      tri2,
+      lineString([
+        [0.2, 0.3],
+        [0.2, 0.3],
+      ])
+    ),
+    "Bug 1C (zero-length LineString): tri2 rejects degenerate line at strictly exterior [0.2, 0.3]"
+  );
+  t.false(
+    contains(
+      tri2,
+      lineString([
+        [0, 0.5],
+        [0.2, 0.3],
+      ])
+    ),
+    "Bug 1C (LineString): tri2 rejects line reaching strictly exterior [0.2, 0.3]"
+  );
+  t.false(
+    contains(
+      tri2,
+      polygon([
+        [
+          [0, 0.5],
+          [0.2, 0.3],
+          [0, 0.55],
+          [0, 0.5],
+        ],
+      ])
+    ),
+    "Bug 1C (Polygon): tri2 rejects polygon with strictly exterior vertex [0.2, 0.3]"
+  );
+  // Boundary-alias FP: [[0, 0], [1, 1.5], [0, 1.5], [0, 0]] vs MultiPoint with [0.2, 0.3] (hao_f === 0!)
+  const tri2Alias = polygon([
+    [
+      [0, 0],
+      [1, 1.5],
+      [0, 1.5],
+      [0, 0],
+    ],
+  ]);
+  t.false(
+    contains(
+      tri2Alias,
+      multiPoint([
+        [0.1, 1],
+        [0.2, 0.3],
+      ])
+    ),
+    "Bug 1C (boundary-alias MultiPoint): rejects MultiPoint where hao_f aliases exterior [0.2, 0.3] to boundary"
+  );
+
+  // 1D. Extreme scales (s = 1e-165 underflow and L = 1e160 overflow in float64 det)
+  for (const [label, scale] of [
+    ["tiny s=1e-165", 1e-165],
+    ["huge L=1e160", 1e160],
+  ] as const) {
+    const extTri = polygon([
+      [
+        [0, 0],
+        [2 * scale, 0],
+        [0, 2 * scale],
+        [0, 0],
+      ],
+    ]);
+    const extIn = point([0.5 * scale, 0.5 * scale]);
+    const extBnd = point([scale, scale]);
+    const extOut = point([1.1 * scale, 1.1 * scale]);
+    const extLine = lineString([
+      [0.2 * scale, 0.2 * scale],
+      [0.8 * scale, 0.8 * scale],
+    ]);
+    const extSubPoly = polygon([
+      [
+        [0.2 * scale, 0.2 * scale],
+        [0.8 * scale, 0.2 * scale],
+        [0.2 * scale, 0.8 * scale],
+        [0.2 * scale, 0.2 * scale],
+      ],
+    ]);
+    const extOutPoly = polygon([
+      [
+        [0.2 * scale, 0.2 * scale],
+        [1.2 * scale, 1.2 * scale],
+        [0.2 * scale, 0.8 * scale],
+        [0.2 * scale, 0.2 * scale],
+      ],
+    ]);
+
+    t.true(
+      contains(extTri, extIn),
+      `Bug 1D (${label}): triangle contains strictly interior Point`
+    );
+    t.false(
+      contains(extTri, extBnd),
+      `Bug 1D (${label}): triangle rejects boundary Point on hypotenuse`
+    );
+    t.false(
+      contains(extTri, extOut),
+      `Bug 1D (${label}): triangle rejects strictly exterior Point`
+    );
+    t.true(
+      contains(extTri, extLine),
+      `Bug 1D (${label}): triangle contains strictly interior LineString`
+    );
+    t.true(
+      contains(extTri, extSubPoly),
+      `Bug 1D (${label}): triangle contains strictly interior Polygon`
+    );
+    t.false(
+      contains(extTri, extOutPoly),
+      `Bug 1D (${label}): triangle rejects protruding Polygon`
+    );
+    t.true(
+      contains(
+        extTri,
+        multiPoint([extIn.geometry.coordinates, extBnd.geometry.coordinates])
+      ),
+      `Bug 1D (${label}): triangle contains MultiPoint (interior + boundary)`
+    );
+    t.false(
+      contains(
+        extTri,
+        multiPoint([extIn.geometry.coordinates, extOut.geometry.coordinates])
+      ),
+      `Bug 1D (${label}): triangle rejects MultiPoint with exterior point`
+    );
+  }
+
+  // 1E. Malformed unclosed ring contract parity with booleanPointInPolygon
+  const unclosedOuter: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+      ],
+    ],
+  };
+  const unclosedHole: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+      [
+        [2, 2],
+        [4, 2],
+        [4, 4],
+        [2, 4],
+      ],
+    ],
+  };
+  t.throws(
+    () => contains(unclosedOuter, point([5, 5])),
+    /First and last coordinates in a ring must be the same/,
+    "Bug 1E: unclosed outer ring preserves standard ring-closure error"
+  );
+  t.throws(
+    () => contains(unclosedHole, point([5, 5])),
+    /First and last coordinates in a ring must be the same/,
+    "Bug 1E: unclosed hole ring preserves standard ring-closure error"
+  );
+  const nullHolePoly = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+      null as unknown as number[][],
+    ],
+  } as Polygon;
+  t.true(
+    contains(nullHolePoly, point([5, 5])),
+    "Bug 1E (null hole): null hole is ignored cleanly without TypeError"
+  );
+  const malformedHolePoly: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+      [[], [2, 2], [4, 2], [4, 4], [2, 4], []],
+    ],
+  };
+  t.true(
+    contains(malformedHolePoly, point([1, 3])),
+    "Bug 1E (malformed-endpoint hole): hole with empty endpoints does not corrupt ray parity"
+  );
+
+  t.end();
+});
+
+test("turf-boolean-contains -- Bug 2: findPolygonInteriorPoint exact rational scanline for 1-ULP thin polygons and holes", (t) => {
+  const E = Number.EPSILON;
+  const big = polygon([
+    [
+      [0, 0],
+      [2, 0],
+      [2, 2],
+      [0, 2],
+      [0, 0],
+    ],
+  ]);
+
+  // 2A. 1-ULP thin horizontal rectangle
+  const thinY = polygon([
+    [
+      [0.5, 1.0],
+      [1.5, 1.0],
+      [1.5, 1.0 + E],
+      [0.5, 1.0 + E],
+      [0.5, 1.0],
+    ],
+  ]);
+  t.true(
+    contains(big, thinY),
+    "Bug 2A: big square contains 1-ULP thin horizontal polygon"
+  );
+  t.true(
+    contains(thinY, thinY),
+    "Bug 2A (self): 1-ULP thin horizontal polygon contains itself"
+  );
+  t.true(
+    isPolyInPoly(big, thinY),
+    "Bug 2A (isPolyInPoly): big square contains 1-ULP thin horizontal polygon"
+  );
+
+  // 2B. 1-ULP thin vertical rectangle
+  const thinX = polygon([
+    [
+      [1.0, 0.5],
+      [1.0 + E, 0.5],
+      [1.0 + E, 1.5],
+      [1.0, 1.5],
+      [1.0, 0.5],
+    ],
+  ]);
+  t.true(
+    contains(big, thinX),
+    "Bug 2B: big square contains 1-ULP thin vertical polygon"
+  );
+  t.true(
+    contains(thinX, thinX),
+    "Bug 2B (self): 1-ULP thin vertical polygon contains itself"
+  );
+
+  // 2C. 1-ULP x 1-ULP micro-triangle (both X and Y collapse in float64 midpoint!)
+  const thinXY = polygon([
+    [
+      [1.0, 1.0],
+      [1.0 + E, 1.0],
+      [1.0 + E, 1.0 + E],
+      [1.0, 1.0],
+    ],
+  ]);
+  t.true(
+    contains(big, thinXY),
+    "Bug 2C: big square contains 1-ULP x 1-ULP micro-triangle"
+  );
+  t.true(
+    contains(thinXY, thinXY),
+    "Bug 2C (self): 1-ULP x 1-ULP micro-triangle contains itself"
+  );
+
+  // 2D. 1-ULP thin hole in outer polygon rejects polygon equal to the hole (interiors disjoint)
+  const bigWithThinHole = polygon([
+    [
+      [0, 0],
+      [2, 0],
+      [2, 2],
+      [0, 2],
+      [0, 0],
+    ],
+    [
+      [0.5, 1.0],
+      [1.5, 1.0],
+      [1.5, 1.0 + E],
+      [0.5, 1.0 + E],
+      [0.5, 1.0],
+    ],
+  ]);
+  t.false(
+    contains(bigWithThinHole, thinY),
+    "Bug 2D: polygon with 1-ULP thin hole does not contain polygon filling that hole"
+  );
+  t.true(
+    contains(bigWithThinHole, bigWithThinHole),
+    "Bug 2D (self): polygon with 1-ULP thin hole contains itself"
+  );
+
+  // 2E. Zero-area degenerate polygon still returns false
+  const flatPoly = polygon([
+    [
+      [0.5, 1.0],
+      [1.5, 1.0],
+      [1.0, 1.0],
+      [0.5, 1.0],
+    ],
+  ]);
+  t.false(
+    contains(big, flatPoly),
+    "Bug 2E: zero-area collinear degenerate polygon has no interior -> false"
+  );
+
+  // 2F. Extreme-scale 1-ULP thin polygon (s = 1e-165)
+  const s = 1e-165;
+  const bigTiny = polygon([
+    [
+      [0, 0],
+      [2 * s, 0],
+      [2 * s, 2 * s],
+      [0, 2 * s],
+      [0, 0],
+    ],
+  ]);
+  const thinTiny = polygon([
+    [
+      [0.5 * s, s],
+      [1.5 * s, s],
+      [1.5 * s, s * (1 + E)],
+      [0.5 * s, s * (1 + E)],
+      [0.5 * s, s],
+    ],
+  ]);
+  t.true(
+    contains(bigTiny, thinTiny),
+    "Bug 2F: extreme-scale s=1e-165 square contains 1-ULP thin polygon"
+  );
+
+  t.end();
+});
+
+test("turf-boolean-contains -- Bug 3: exact segment membership for Point/MultiPoint on LineString", (t) => {
+  // 3A. Exact repro: line [[0,0],[10,3]] vs [1, 0.3] (fl(0.3)*10 rounds to 3.0 in float64)
+  const line = lineString([
+    [0, 0],
+    [10, 3],
+  ]);
+  const ptOff = point([1, 0.3]);
+  t.false(
+    contains(line, ptOff),
+    "Bug 3A (Point): [[0,0],[10,3]] rejects [1, 0.3] matching GEOS and LineString containment"
+  );
+  t.false(
+    contains(line, multiPoint([[1, 0.3]])),
+    "Bug 3A (MultiPoint): [[0,0],[10,3]] rejects MultiPoint([[1, 0.3]])"
+  );
+  t.false(
+    isMultiPointOnLine(line.geometry, multiPoint([[1, 0.3]]).geometry),
+    "Bug 3A (isMultiPointOnLine): rejects [1, 0.3] on [[0,0],[10,3]]"
+  );
+  t.false(
+    contains(
+      line,
+      lineString([
+        [0, 0],
+        [1, 0.3],
+      ])
+    ),
+    "Bug 3A (consistency): LineString([[0,0],[1,0.3]]) stays false"
+  );
+
+  // 3B. Exact collinear controls remain true (exact dyadic midpoint & closed ring)
+  t.true(
+    contains(line, point([5, 1.5])),
+    "Bug 3B (control): [[0,0],[10,3]] contains exact midpoint [5, 1.5]"
+  );
+  t.true(
+    contains(
+      line,
+      multiPoint([
+        [0, 0],
+        [5, 1.5],
+        [10, 3],
+      ])
+    ),
+    "Bug 3B (control MultiPoint): [[0,0],[10,3]] contains endpoints + exact interior [5, 1.5]"
+  );
+
+  // 3C. Extreme scale Point/MultiPoint on LineString (s = 1e-165, L = 1e160)
+  for (const [label, scale] of [
+    ["tiny s=1e-165", 1e-165],
+    ["huge L=1e160", 1e160],
+  ] as const) {
+    const extLine = lineString([
+      [0, 0],
+      [2 * scale, 2 * scale],
+    ]);
+    t.true(
+      contains(extLine, point([scale, scale])),
+      `Bug 3C (${label}): line contains exact interior midpoint`
+    );
+    t.false(
+      contains(extLine, point([scale, scale * (1 + Number.EPSILON)])),
+      `Bug 3C (${label}): line rejects 1-ULP off-line point`
+    );
+    t.false(
+      contains(extLine, point([0, 0])),
+      `Bug 3C (${label}): open line rejects boundary endpoint`
+    );
+    t.true(
+      contains(
+        extLine,
+        multiPoint([
+          [0, 0],
+          [scale, scale],
+        ])
+      ),
+      `Bug 3C (${label}): line contains MultiPoint with endpoint + exact interior`
+    );
+  }
+
+  // 3D. MultiPolygon + MultiLineString uses exact point/line checks too
+  const mp = multiPolygon([
+    [
+      [
+        [0, 0],
+        [1, 1.5],
+        [0, 1.5],
+        [0, 0],
+      ],
+    ],
+  ]);
+  t.false(
+    contains(
+      mp,
+      multiLineString([
+        [
+          [0.1, 1],
+          [0.2, 0.3],
+        ],
+      ])
+    ),
+    "Bug 3D (MultiPolygon/MultiLineString): rejects line ending at strictly exterior [0.2, 0.3]"
+  );
+  t.false(
+    isLineInPoly(
+      polygon([
+        [
+          [0, 0],
+          [1, 1.5],
+          [0, 1.5],
+          [0, 0],
+        ],
+      ]).geometry,
+      lineString([
+        [0.1, 1],
+        [0.2, 0.3],
+      ]).geometry
+    ),
+    "Bug 3D (isLineInPoly): rejects line ending at strictly exterior [0.2, 0.3]"
+  );
+
+  t.end();
+});
+
+test("turf-boolean-contains -- Bug 4: doBBoxOverlap unwrapped sub-bboxes inside antimeridian bbox", (t) => {
+  // 4A. East-unwrapped sub-bbox inside [170, 0, -170, 10] -> [170, 190]
+  t.true(
+    doBBoxOverlap([170, 0, -170, 10], [175, 1, 185, 9]),
+    "Bug 4A: east-unwrapped [175..185] is inside antimeridian [170..-170]"
+  );
+  t.true(
+    doBBoxOverlap([170, 0, -170, 10], [170, 0, 190, 10]),
+    "Bug 4A (exact bounds): east-unwrapped [170..190] equals antimeridian [170..-170]"
+  );
+  t.false(
+    doBBoxOverlap([170, 0, -170, 10], [175, 1, 191, 9]),
+    "Bug 4A (overshoot): east-unwrapped [175..191] overshoots [170..190]"
+  );
+
+  // 4B. West-unwrapped sub-bbox inside [170, 0, -170, 10] -> [-190, -170]
+  t.true(
+    doBBoxOverlap([170, 0, -170, 10], [-185, 1, -175, 9]),
+    "Bug 4B: west-unwrapped [-185..-175] is inside antimeridian [170..-170]"
+  );
+  t.true(
+    doBBoxOverlap([170, 0, -170, 10], [-190, 0, -170, 10]),
+    "Bug 4B (exact bounds): west-unwrapped [-190..-170] equals antimeridian [170..-170]"
+  );
+  t.false(
+    doBBoxOverlap([170, 0, -170, 10], [-191, 1, -175, 9]),
+    "Bug 4B (overshoot): west-unwrapped [-191..-175] overshoots [-190..-170]"
+  );
+
+  // 4C. Existing 6D antimeridian + east/west unwrapped
+  t.true(
+    doBBoxOverlap([170, 0, -100, -170, 10, 500], [175, 1, 0, 185, 9, 100]),
+    "Bug 4C (6D): east-unwrapped 6D bbox inside 6D antimeridian bbox"
+  );
+  t.false(
+    doBBoxOverlap([170, 0, -170, 10], [169, 1, 185, 9]),
+    "Bug 4C (west overshoot on east-unwrapped): [169..185] extends west of 170"
+  );
+  t.false(
+    doBBoxOverlap([170, 0, -170, 10], [-185, 1, -169, 9]),
+    "Bug 4C (east overshoot on west-unwrapped): [-185..-169] extends east of -170"
+  );
+  t.true(
+    doBBoxOverlap([170, 0, 190, 10], [175, 1, -175, 9]),
+    "Bug 4D (symmetric unwrapped outer): [170..190] contains antimeridian [175..-175]"
+  );
+  t.true(
+    doBBoxOverlap([-190, 0, -170, 10], [175, 1, -175, 9]),
+    "Bug 4D (symmetric west-unwrapped outer): [-190..-170] contains antimeridian [175..-175]"
+  );
+  t.false(
+    doBBoxOverlap([170, 0, 184, 10], [175, 1, -175, 9]),
+    "Bug 4D (symmetric unwrapped outer too narrow): [170..184] rejects antimeridian [175..-175]"
   );
 
   t.end();

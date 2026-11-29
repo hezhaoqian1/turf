@@ -11,8 +11,6 @@ import {
   Position,
 } from "geojson";
 import { bbox as calcBbox } from "@turf/bbox";
-import { booleanPointInPolygon } from "@turf/boolean-point-in-polygon";
-import { booleanPointOnLine as isPointOnLine } from "@turf/boolean-point-on-line";
 import { getGeom } from "@turf/invariant";
 
 const SPLITTER = 134217729;
@@ -93,7 +91,7 @@ function booleanContains(
         if (g2.type === "Point") {
           return (
             p1.coordinates.length > 0 &&
-            booleanPointInPolygon(g2, withoutBBox(p1), { ignoreBoundary: true })
+            classifyPointInPolygonal(g2.coordinates, p1) > 0
           );
         }
         if (g2.type === "MultiPoint") return isMultiPointInPoly(p1, g2);
@@ -217,23 +215,63 @@ function alignAntimeridianPair<
   return [s1 ? shift(geom1) : withoutBBox(geom1), s2 ? shift(geom2) : geom2];
 }
 
+function isFinitePos(p: Position): boolean {
+  return p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]);
+}
+
+function isPointOnSegmentExact(
+  pt: Position,
+  a: Position,
+  b: Position
+): boolean {
+  if (!isFinitePos(pt) || !isFinitePos(a) || !isFinitePos(b)) return false;
+  if (
+    pt[0] < Math.min(a[0], b[0]) ||
+    pt[0] > Math.max(a[0], b[0]) ||
+    pt[1] < Math.min(a[1], b[1]) ||
+    pt[1] > Math.max(a[1], b[1])
+  ) {
+    return false;
+  }
+  const safe =
+    isSafeFloatCoord(pt[0]) &&
+    isSafeFloatCoord(pt[1]) &&
+    isSafeFloatCoord(a[0]) &&
+    isSafeFloatCoord(a[1]) &&
+    isSafeFloatCoord(b[0]) &&
+    isSafeFloatCoord(b[1]);
+  return (safe ? orient2dSign(a, b, pt) : orient2dBigSign(a, b, pt)) === 0;
+}
+
+function isPointOnLineExact(pt: Position, coords: Position[]): boolean {
+  if (!isFinitePos(pt)) return false;
+  for (let i = 0; i < coords.length - 1; i++) {
+    if (isPointOnSegmentExact(pt, coords[i], coords[i + 1])) return true;
+  }
+  return false;
+}
+
+function isLineClosed(coords: Position[]): boolean {
+  return (
+    coords.length >= 3 &&
+    compareCoords(coords[0], coords[coords.length - 1]) &&
+    coords.some((c) => !compareCoords(c, coords[0]))
+  );
+}
+
 // OGC mod-2 boundary rule: closed non-degenerate lines have empty boundary;
 // open lines exclude start/end vertices even when revisited or repeated.
 function isPointInLineInterior(pt: Position, line: LineString): boolean {
   const coords = line.coordinates;
   if (pt.length < 2 || coords.length < 2) return false;
-  const closed =
-    coords.length >= 3 &&
-    compareCoords(coords[0], coords[coords.length - 1]) &&
-    coords.some((c) => !compareCoords(c, coords[0]));
   if (
-    !closed &&
+    !isLineClosed(coords) &&
     (compareCoords(pt, coords[0]) ||
       compareCoords(pt, coords[coords.length - 1]))
   ) {
     return false;
   }
-  return isPointOnLine(pt, line);
+  return isPointOnLineExact(pt, coords);
 }
 
 function isPolygonInMultiPolygon(
@@ -325,12 +363,18 @@ function isMultiPointOnLine(
   lineString: LineString,
   multiPoint: MultiPoint
 ): boolean {
-  if (lineString.coordinates.length < 2 || !multiPoint.coordinates.length)
-    return false;
+  const coords = lineString.coordinates;
+  if (coords.length < 2 || !multiPoint.coordinates.length) return false;
+  const closed = isLineClosed(coords);
   let haveFoundInteriorPoint = false;
   for (const coord of multiPoint.coordinates) {
-    if (coord.length < 2 || !isPointOnLine(coord, lineString)) return false;
-    if (!haveFoundInteriorPoint && isPointInLineInterior(coord, lineString)) {
+    if (!isPointOnLineExact(coord, coords)) return false;
+    if (
+      !haveFoundInteriorPoint &&
+      (closed ||
+        (!compareCoords(coord, coords[0]) &&
+          !compareCoords(coord, coords[coords.length - 1])))
+    ) {
       haveFoundInteriorPoint = true;
     }
   }
@@ -345,12 +389,12 @@ function isMultiPointInPoly(
     return false;
   const aligned = alignAntimeridianPair(polygonal, multiPoint);
   if (aligned === null) return false;
-  const poly = withoutBBox(aligned[0]);
+  const poly = aligned[0];
   let oneInside = false;
   for (const coord of aligned[1].coordinates) {
-    if (!booleanPointInPolygon(coord, poly)) return false;
-    if (!oneInside)
-      oneInside = booleanPointInPolygon(coord, poly, { ignoreBoundary: true });
+    const loc = classifyPointInPolygonal(coord, poly);
+    if (loc < 0) return false;
+    if (loc > 0) oneInside = true;
   }
   return oneInside;
 }
@@ -437,48 +481,100 @@ function orient2dSign(a: Position, b: Position, c: Position): -1 | 0 | 1 {
   return v > 0 ? 1 : v < 0 ? -1 : 0;
 }
 
+// Validates a linear ring per RFC 7946 §3.1.6 matching @turf/boolean-point-in-polygon.
+function isValidRing(ring: Position[]): boolean {
+  if (!Array.isArray(ring) || ring.length < 3) return false;
+  const first = ring[0];
+  const last = ring[ring.length - 1];
+  if (
+    !Array.isArray(first) ||
+    first.length < 2 ||
+    !Array.isArray(last) ||
+    last.length < 2
+  ) {
+    return false;
+  }
+  if (first[0] !== last[0] || first[1] !== last[1]) {
+    throw new Error("First and last coordinates in a ring must be the same");
+  }
+  return ring.length >= 4;
+}
+
 // Exact point-in-ring: 1 = interior, 0 = boundary, -1 = exterior.
 function classifyPointInRing(pt: Position, ring: Position[]): -1 | 0 | 1 {
+  const px = pt[0];
+  const py = pt[1];
+  const safePt = isSafeFloatCoord(px) && isSafeFloatCoord(py);
   let inside = false;
   for (let i = 0; ring.length >= 4 && i < ring.length - 1; i++) {
     const a = ring[i];
     const b = ring[i + 1];
-    const straddle = a[1] > pt[1] !== b[1] > pt[1];
+    if (!isFinitePos(a) || !isFinitePos(b)) continue;
+    const ax = a[0];
+    const ay = a[1];
+    const bx = b[0];
+    const by = b[1];
+    const maxX = ax >= bx ? ax : bx;
+    if (px > maxX) continue;
+    const straddle = ay > py !== by > py;
+    const minX = ax <= bx ? ax : bx;
     const inBox =
-      pt[0] >= Math.min(a[0], b[0]) &&
-      pt[0] <= Math.max(a[0], b[0]) &&
-      pt[1] >= Math.min(a[1], b[1]) &&
-      pt[1] <= Math.max(a[1], b[1]);
+      px >= minX && py >= (ay <= by ? ay : by) && py <= (ay >= by ? ay : by);
     if (!straddle && !inBox) continue;
-    const o = orient2dSign(a, b, pt);
+    if (straddle && px < minX) {
+      inside = !inside;
+      continue;
+    }
+    const safe =
+      safePt &&
+      isSafeFloatCoord(ax) &&
+      isSafeFloatCoord(ay) &&
+      isSafeFloatCoord(bx) &&
+      isSafeFloatCoord(by);
+    const o = safe ? orient2dSign(a, b, pt) : orient2dBigSign(a, b, pt);
     if (inBox && o === 0) return 0;
-    if (straddle && (a[1] < b[1] ? o > 0 : o < 0)) inside = !inside;
+    if (straddle && (ay < by ? o > 0 : o < 0)) inside = !inside;
   }
   return inside ? 1 : -1;
+}
+
+function classifyInPolygonal<T>(
+  pt: T,
+  polygonal: Polygon | MultiPolygon,
+  classifyRing: (p: T, ring: Position[]) => -1 | 0 | 1
+): -1 | 0 | 1 {
+  const polys =
+    polygonal.type === "Polygon"
+      ? [polygonal.coordinates]
+      : polygonal.coordinates;
+  if (!Array.isArray(polys)) return -1;
+  let onBoundary = false;
+  for (const rings of polys) {
+    if (!Array.isArray(rings) || !rings.length || !isValidRing(rings[0]))
+      continue;
+    for (let h = 1; h < rings.length; h++) isValidRing(rings[h]);
+    const outer = classifyRing(pt, rings[0]);
+    if (outer <= 0) {
+      if (outer === 0) onBoundary = true;
+      continue;
+    }
+    let holeLoc = -1;
+    for (let h = 1; h < rings.length && holeLoc <= 0; h++) {
+      if (isValidRing(rings[h]))
+        holeLoc = Math.max(holeLoc, classifyRing(pt, rings[h]));
+    }
+    if (holeLoc === 0) onBoundary = true;
+    else if (holeLoc < 0) return 1;
+  }
+  return onBoundary ? 0 : -1;
 }
 
 function classifyPointInPolygonal(
   pt: Position,
   polygonal: Polygon | MultiPolygon
 ): -1 | 0 | 1 {
-  const polys =
-    polygonal.type === "Polygon"
-      ? [polygonal.coordinates]
-      : polygonal.coordinates;
-  let onBoundary = false;
-  for (const rings of polys) {
-    const outer = rings.length ? classifyPointInRing(pt, rings[0]) : -1;
-    if (outer <= 0) {
-      if (outer === 0) onBoundary = true;
-      continue;
-    }
-    let holeLoc = -1;
-    for (let h = 1; h < rings.length && holeLoc <= 0; h++)
-      holeLoc = Math.max(holeLoc, classifyPointInRing(pt, rings[h]));
-    if (holeLoc === 0) onBoundary = true;
-    else if (holeLoc < 0) return 1;
-  }
-  return onBoundary ? 0 : -1;
+  if (!isFinitePos(pt)) return -1;
+  return classifyInPolygonal(pt, polygonal, classifyPointInRing);
 }
 
 // Exact 1D dominant-axis interval coverage of segment a->b by collinear segments of lineCoords.
@@ -769,24 +865,16 @@ function classifyRationalPointInPolygonal(
   pt: RationalPoint,
   polygonal: Polygon | MultiPolygon
 ): -1 | 0 | 1 {
-  const polys =
-    polygonal.type === "Polygon"
-      ? [polygonal.coordinates]
-      : polygonal.coordinates;
-  let onBoundary = false;
-  for (const rings of polys) {
-    const outer = rings.length ? classifyRationalPointInRing(pt, rings[0]) : -1;
-    if (outer <= 0) {
-      if (outer === 0) onBoundary = true;
-      continue;
-    }
-    let holeLoc = -1;
-    for (let h = 1; h < rings.length && holeLoc <= 0; h++)
-      holeLoc = Math.max(holeLoc, classifyRationalPointInRing(pt, rings[h]));
-    if (holeLoc === 0) onBoundary = true;
-    else if (holeLoc < 0) return 1;
-  }
-  return onBoundary ? 0 : -1;
+  return classifyInPolygonal(pt, polygonal, classifyRationalPointInRing);
+}
+
+function classifySampleInPolygonal(
+  sample: Position | RationalPoint,
+  polygonal: Polygon | MultiPolygon
+): -1 | 0 | 1 {
+  return Array.isArray(sample)
+    ? classifyPointInPolygonal(sample, polygonal)
+    : classifyRationalPointInPolygonal(sample, polygonal);
 }
 
 function classifyMidpointRational(
@@ -982,7 +1070,8 @@ function lineInPolygonal(
   ) {
     return "outside";
   }
-  if (!coords.every((pt) => booleanPointInPolygon(pt, geom))) return "outside";
+  if (!coords.every((pt) => classifyPointInPolygonal(pt, geom) >= 0))
+    return "outside";
 
   const rings =
     preRings ??
@@ -1003,60 +1092,170 @@ function lineInPolygonal(
     if (hasInterior) hasInteriorSegment = true;
   }
   if (!hasNonZeroEdge) {
-    return booleanPointInPolygon(coords[0], geom, { ignoreBoundary: true })
+    return classifyPointInPolygonal(coords[0], geom) > 0
       ? "interior"
       : "boundary";
   }
   return hasInteriorSegment ? "interior" : "boundary";
 }
 
+function findRationalInteriorOnSlab(
+  y0: number,
+  y1: number,
+  rings: Position[][],
+  poly: Polygon
+): RationalPoint | null {
+  const [m0, e0] = floatToDyadic(y0);
+  const [m1, e1] = floatToDyadic(y1);
+  const ey = m0 === 0n ? e1 : m1 === 0n || e0 <= e1 ? e0 : e1;
+  const myMidNum = scaleDyadic(m0, e0, ey) + scaleDyadic(m1, e1, ey);
+  const myMidExp = ey - 1;
+
+  const edges: [number, number, number, number][] = [];
+  let eXAll = Infinity;
+  for (const ring of rings) {
+    if (ring.length < 4) continue;
+    for (let i = 0; i < ring.length - 1; i++) {
+      const a = ring[i];
+      const b = ring[i + 1];
+      if (!isFinitePos(a) || !isFinitePos(b)) continue;
+      const [x1, ey1] = a;
+      const [x2, ey2] = b;
+      if ((ey1 <= y0 && ey2 >= y1) || (ey2 <= y0 && ey1 >= y1)) {
+        edges.push([x1, ey1, x2, ey2]);
+        const [mx1, ex1] = floatToDyadic(x1);
+        const [mx2, ex2] = floatToDyadic(x2);
+        if (mx1 !== 0n && ex1 < eXAll) eXAll = ex1;
+        if (mx2 !== 0n && ex2 < eXAll) eXAll = ex2;
+      }
+    }
+  }
+  if (edges.length < 2) return null;
+  if (eXAll === Infinity) eXAll = 0;
+
+  const crossings: { x: Rat; minX: number; maxX: number }[] = [];
+  for (const [x1, ey1, x2, ey2] of edges) {
+    const [y1m, y1e] = floatToDyadic(ey1);
+    const [y2m, y2e] = floatToDyadic(ey2);
+    let eY = myMidNum === 0n ? Infinity : myMidExp;
+    if (y1m !== 0n && y1e < eY) eY = y1e;
+    if (y2m !== 0n && y2e < eY) eY = y2e;
+    if (eY === Infinity) eY = 0;
+    const ymI = scaleDyadic(myMidNum, myMidExp, eY);
+    const y1I = scaleDyadic(y1m, y1e, eY);
+    const y2I = scaleDyadic(y2m, y2e, eY);
+    const [x1m, x1e] = floatToDyadic(x1);
+    const [x2m, x2e] = floatToDyadic(x2);
+    const x1I = scaleDyadic(x1m, x1e, eXAll);
+    const x2I = scaleDyadic(x2m, x2e, eXAll);
+    const num = (y2I - ymI) * x1I + (ymI - y1I) * x2I;
+    const den = y2I - y1I;
+    crossings.push({
+      x: makeRat(num, den),
+      minX: x1 <= x2 ? x1 : x2,
+      maxX: x1 >= x2 ? x1 : x2,
+    });
+  }
+  crossings.sort((a, b) => cmpRat(a.x, b.x));
+
+  for (let i = 0; i + 1 < crossings.length; i += 2) {
+    const c0 = crossings[i];
+    const c1 = crossings[i + 1];
+    if (cmpRat(c0.x, c1.x) >= 0) continue;
+    const [n0, d0] = c0.x;
+    const [n1, d1] = c1.x;
+    const den = d0 * d1;
+    const cand: RationalPoint = {
+      mxNum: n0 * d1 + n1 * d0,
+      mxExp: eXAll - 1,
+      myNum: myMidNum * den,
+      myExp: myMidExp,
+      den,
+      mxLo: c0.minX <= c1.minX ? c0.minX : c1.minX,
+      mxHi: c0.maxX >= c1.maxX ? c0.maxX : c1.maxX,
+      myLo: y0,
+      myHi: y1,
+    };
+    if (classifyRationalPointInPolygonal(cand, poly) > 0) return cand;
+  }
+  return null;
+}
+
 // Finds a strictly interior point of a Polygon by scanning vertex y-gaps in descending gap order.
-function findPolygonInteriorPoint(polygon: Polygon): Position | null {
+function findPolygonInteriorPoint(
+  polygon: Polygon
+): Position | RationalPoint | null {
   const poly = withoutBBox(polygon);
   const rings = poly.coordinates;
   if (!rings.length || rings[0].length < 4) return null;
   const ys: number[] = [];
   for (const ring of rings) {
-    for (let i = 0; i < ring.length - 1; i++) ys.push(ring[i][1]);
+    if (ring.length < 4) continue;
+    for (let i = 0; i < ring.length - 1; i++) {
+      const p = ring[i];
+      if (p.length >= 2 && Number.isFinite(p[1])) ys.push(p[1]);
+    }
   }
   if (ys.length < 3) return null;
   ys.sort((a, b) => a - b);
 
-  const gaps: { gap: number; ym: number }[] = [];
+  const gaps: { y0: number; y1: number; gap: number }[] = [];
   for (let i = 0; i < ys.length - 1; i++) {
-    const gap = ys[i + 1] - ys[i];
-    if (gap > 0) gaps.push({ gap, ym: (ys[i] + ys[i + 1]) / 2 });
+    if (ys[i + 1] > ys[i]) {
+      gaps.push({ y0: ys[i], y1: ys[i + 1], gap: ys[i + 1] - ys[i] });
+    }
   }
-  gaps.sort((a, b) => b.gap - a.gap);
+  gaps.sort((a, b) => (b.gap > a.gap ? 1 : b.gap < a.gap ? -1 : 0));
 
-  for (const { ym } of gaps) {
+  for (const { y0, y1, gap } of gaps) {
+    const ym = Number.isFinite(gap) ? y0 + gap * 0.5 : y0 * 0.5 + y1 * 0.5;
+    if (!(ym > y0 && ym < y1)) continue;
     const xs: number[] = [];
+    let validSlab = true;
     for (const ring of rings) {
+      if (ring.length < 4) continue;
       for (let i = 0; i < ring.length - 1; i++) {
-        const [x1, y1] = ring[i];
-        const [x2, y2] = ring[i + 1];
-        if ((y1 < ym && y2 > ym) || (y2 < ym && y1 > ym)) {
-          xs.push(x1 + ((ym - y1) / (y2 - y1)) * (x2 - x1));
+        const a = ring[i];
+        const b = ring[i + 1];
+        if (!isFinitePos(a) || !isFinitePos(b)) continue;
+        const [x1, ey1] = a;
+        const [x2, ey2] = b;
+        if ((ey1 < ym && ey2 > ym) || (ey2 < ym && ey1 > ym)) {
+          const x = x1 + ((ym - ey1) / (ey2 - ey1)) * (x2 - x1);
+          if (!Number.isFinite(x)) {
+            validSlab = false;
+            break;
+          }
+          xs.push(x);
         }
       }
+      if (!validSlab) break;
     }
+    if (!validSlab) continue;
     xs.sort((a, b) => a - b);
     let bestWidth = 0;
     let bestPoint: Position | null = null;
     for (let i = 0; i + 1 < xs.length; i += 2) {
       const width = xs[i + 1] - xs[i];
       if (width <= bestWidth) continue;
-      const xm = (xs[i] + xs[i + 1]) / 2;
+      const xm = Number.isFinite(width)
+        ? xs[i] + width * 0.5
+        : xs[i] * 0.5 + xs[i + 1] * 0.5;
       if (
         xm > xs[i] &&
         xm < xs[i + 1] &&
-        booleanPointInPolygon([xm, ym], poly, { ignoreBoundary: true })
+        classifyPointInPolygonal([xm, ym], poly) > 0
       ) {
         bestWidth = width;
         bestPoint = [xm, ym];
       }
     }
     if (bestPoint !== null) return bestPoint;
+  }
+
+  for (const { y0, y1 } of gaps) {
+    const pt = findRationalInteriorOnSlab(y0, y1, rings, poly);
+    if (pt !== null) return pt;
   }
   return null;
 }
@@ -1069,10 +1268,8 @@ function ringViolatesPolygonal(
 ): boolean {
   const forbidOutside = stopOn === "outside";
   for (const pt of ring) {
-    const violated = forbidOutside
-      ? !booleanPointInPolygon(pt, target)
-      : booleanPointInPolygon(pt, target, { ignoreBoundary: true });
-    if (violated) return true;
+    const loc = classifyPointInPolygonal(pt, target);
+    if (forbidOutside ? loc < 0 : loc > 0) return true;
   }
   for (let i = 0; i < ring.length - 1; i++) {
     const a = ring[i];
@@ -1119,7 +1316,7 @@ function isPolyInPoly(
   const poly2Interior = findPolygonInteriorPoint(poly2);
   if (
     poly2Interior === null ||
-    !booleanPointInPolygon(poly2Interior, poly1, { ignoreBoundary: true })
+    classifySampleInPolygonal(poly2Interior, poly1) <= 0
   ) {
     return false;
   }
@@ -1134,7 +1331,7 @@ function isPolyInPoly(
     });
     if (
       holeInterior !== null &&
-      booleanPointInPolygon(holeInterior, poly2, { ignoreBoundary: true })
+      classifySampleInPolygonal(holeInterior, poly2) > 0
     ) {
       return false;
     }
@@ -1159,12 +1356,19 @@ function doBBoxOverlap(bbox1: BBox, bbox2: BBox): boolean {
   const wraps2 = minX2 > maxX2;
   if (wraps1 === wraps2) return minX1 <= minX2 && maxX1 >= maxX2;
   if (wraps1) {
-    // RFC 7946 §5.2 antimeridian bbox covers [minX1, 180] U [-180, maxX1].
+    // RFC 7946 §5.2 antimeridian bbox covers [minX1, maxX1 + 360] and [minX1 - 360, maxX1].
     return (
-      (minX2 >= minX1 && maxX2 <= 180) || (minX2 >= -180 && maxX2 <= maxX1)
+      (minX2 >= minX1 && maxX2 <= maxX1 + 360) ||
+      (minX2 >= minX1 - 360 && maxX2 <= maxX1)
     );
   }
-  return minX1 <= -180 && maxX1 >= 180;
+  return (
+    (minX1 <= -180 && maxX1 >= 180) ||
+    (minX2 <= 180 &&
+      maxX2 >= -180 &&
+      ((minX1 <= minX2 && maxX1 >= maxX2 + 360) ||
+        (minX1 <= minX2 - 360 && maxX1 >= maxX2)))
+  );
 }
 
 function compareCoords(pair1: number[], pair2: number[]): boolean {
