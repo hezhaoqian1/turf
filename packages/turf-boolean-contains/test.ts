@@ -23,6 +23,7 @@ import {
   isMultiPointOnLine,
   isMultiPolyInPoly,
   isPolyInPoly,
+  isPolygonInMultiPolygon,
 } from "./index.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -2593,6 +2594,1410 @@ test("turf-boolean-contains -- Bug 4: doBBoxOverlap unwrapped sub-bboxes inside 
   t.false(
     doBBoxOverlap([170, 0, 184, 10], [175, 1, -175, 9]),
     "Bug 4D (symmetric unwrapped outer too narrow): [170..184] rejects antimeridian [175..-175]"
+  );
+
+  t.end();
+});
+
+test("turf-boolean-contains -- RFC 7946 §3.1.9 antimeridian-split MultiPolygon seam stitching", (t) => {
+  // Standard RFC 7946 §3.1.9 antimeridian-split MultiPolygon: [170..180] U [-180..-170] x [-10..10]
+  const amMP = multiPolygon(
+    [
+      [
+        [
+          [170, -10],
+          [180, -10],
+          [180, 10],
+          [170, 10],
+          [170, -10],
+        ],
+      ],
+      [
+        [
+          [-180, -10],
+          [-170, -10],
+          [-170, 10],
+          [-180, 10],
+          [-180, -10],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+
+  // 1. Points on/near antimeridian seam
+  t.true(
+    contains(amMP, point([180, 0])),
+    "amMP contains Point([180, 0]) on stitched seam interior"
+  );
+  t.true(
+    contains(amMP, point([-180, 0])),
+    "amMP contains Point([-180, 0]) on stitched seam interior"
+  );
+  t.false(
+    contains(amMP, point([180, 10])),
+    "amMP rejects Point([180, 10]) on outer boundary corner"
+  );
+  t.false(
+    contains(amMP, point([180, -10])),
+    "amMP rejects Point([180, -10]) on south outer boundary"
+  );
+  t.false(
+    contains(amMP, point([180, 11])),
+    "amMP rejects Point([180, 11]) strictly outside"
+  );
+
+  // 2. MultiPoint on/across seam (both contains and direct isMultiPointInPoly)
+  t.true(
+    contains(
+      amMP,
+      multiPoint([
+        [180, 0],
+        [180, 1],
+      ])
+    ),
+    "amMP contains MultiPoint([[180, 0], [180, 1]]) along seam"
+  );
+  t.true(
+    contains(
+      amMP,
+      multiPoint([
+        [175, 0],
+        [180, 0],
+        [-175, 0],
+      ])
+    ),
+    "amMP contains MultiPoint spanning east, seam, and west"
+  );
+  t.false(
+    contains(
+      amMP,
+      multiPoint([
+        [180, 10],
+        [180, -10],
+      ])
+    ),
+    "amMP rejects MultiPoint with all points on outer boundary"
+  );
+  const amMPGeom: MultiPolygon = {
+    ...amMP.geometry,
+    bbox: [170, -10, -170, 10],
+  };
+  t.true(
+    isMultiPointInPoly(
+      amMPGeom,
+      multiPoint([
+        [180, 0],
+        [180, 1],
+      ]).geometry
+    ),
+    "direct isMultiPointInPoly accepts seam MultiPoint on Geometry.bbox"
+  );
+
+  // 3. LineString / MultiLineString crossing & lying along seam
+  t.true(
+    contains(
+      amMP,
+      lineString([
+        [175, 0],
+        [-175, 0],
+      ])
+    ),
+    "amMP contains horizontal LineString crossing seam"
+  );
+  t.true(
+    contains(
+      amMP,
+      lineString([
+        [180, -5],
+        [180, 5],
+      ])
+    ),
+    "amMP contains vertical LineString strictly inside seam"
+  );
+  t.true(
+    contains(
+      amMP,
+      multiLineString([
+        [
+          [180, -5],
+          [180, 5],
+        ],
+        [
+          [175, 0],
+          [-175, 0],
+        ],
+      ])
+    ),
+    "amMP contains MultiLineString with seam and crossing segments"
+  );
+
+  // 4. Polygon (wrapped and continuous) & MultiPolygon across seam
+  const wrappedInnerPoly = polygon([
+    [
+      [175, -5],
+      [-175, -5],
+      [-175, 5],
+      [175, 5],
+      [175, -5],
+    ],
+  ]);
+  const continuousInnerPoly = polygon([
+    [
+      [175, -5],
+      [185, -5],
+      [185, 5],
+      [175, 5],
+      [175, -5],
+    ],
+  ]);
+  const extendingPoly = polygon([
+    [
+      [165, -5],
+      [-175, -5],
+      [-175, 5],
+      [165, 5],
+      [165, -5],
+    ],
+  ]);
+  t.true(
+    contains(amMP, wrappedInnerPoly),
+    "amMP contains wrapped antimeridian-crossing Polygon [175..-175]"
+  );
+  t.true(
+    contains(amMP, continuousInnerPoly),
+    "amMP contains continuous unwrapped Polygon [175..185]"
+  );
+  t.true(
+    isPolygonInMultiPolygon(amMPGeom, wrappedInnerPoly.geometry),
+    "direct isPolygonInMultiPolygon accepts wrapped crossing Polygon"
+  );
+  t.false(
+    contains(amMP, extendingPoly),
+    "amMP rejects Polygon extending outside west/east bounds [165..-175]"
+  );
+  t.true(contains(amMP, amMP), "amMP contains itself");
+
+  // 5A. Antimeridian-split MultiPolygon WITH seam-split hole (Rep A: RFC 7946 C-shape + reverse C-shape)
+  const amMPHoleRepA = multiPolygon(
+    [
+      [
+        [
+          [170, -10],
+          [180, -10],
+          [180, -2],
+          [178, -2],
+          [178, 2],
+          [180, 2],
+          [180, 10],
+          [170, 10],
+          [170, -10],
+        ],
+      ],
+      [
+        [
+          [-180, -10],
+          [-170, -10],
+          [-170, 10],
+          [-180, 10],
+          [-180, 2],
+          [-178, 2],
+          [-178, -2],
+          [-180, -2],
+          [-180, -10],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+
+  // 5B. Antimeridian-split MultiPolygon WITH seam-split hole (Rep B: two half-holes [178..180,-2..2] + [-180..-178,-2..2])
+  const amMPHoleRepB = multiPolygon(
+    [
+      [
+        [
+          [170, -10],
+          [180, -10],
+          [180, 10],
+          [170, 10],
+          [170, -10],
+        ],
+        [
+          [178, -2],
+          [178, 2],
+          [180, 2],
+          [180, -2],
+          [178, -2],
+        ],
+      ],
+      [
+        [
+          [-180, -10],
+          [-170, -10],
+          [-170, 10],
+          [-180, 10],
+          [-180, -10],
+        ],
+        [
+          [-180, -2],
+          [-180, 2],
+          [-178, 2],
+          [-178, -2],
+          [-180, -2],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+
+  const polyAvoidingHole = polygon([
+    [
+      [175, 4],
+      [-175, 4],
+      [-175, 8],
+      [175, 8],
+      [175, 4],
+    ],
+  ]);
+  const polyOverlappingHole = polygon([
+    [
+      [175, -5],
+      [-175, -5],
+      [-175, 5],
+      [175, 5],
+      [175, -5],
+    ],
+  ]);
+  const lineCrossingHole = lineString([
+    [175, 0],
+    [-175, 0],
+  ]);
+  const lineAvoidingHole = lineString([
+    [175, 5],
+    [-175, 5],
+  ]);
+
+  for (const [label, mpHole] of [
+    ["seam-split hole (C-shape)", amMPHoleRepA],
+    ["seam-split hole (half-holes)", amMPHoleRepB],
+  ] as const) {
+    t.false(
+      contains(mpHole, point([180, 0])),
+      `${label}: Point([180, 0]) inside hole -> false`
+    );
+    t.false(
+      contains(mpHole, point([-180, 0])),
+      `${label}: Point([-180, 0]) inside hole -> false`
+    );
+    t.true(
+      contains(mpHole, point([180, 5])),
+      `${label}: Point([180, 5]) outside hole on seam -> true`
+    );
+    t.true(
+      contains(mpHole, polyAvoidingHole),
+      `${label}: Polygon covering seam avoiding hole -> true`
+    );
+    t.false(
+      contains(mpHole, polyOverlappingHole),
+      `${label}: Polygon overlapping seam-split hole -> false`
+    );
+    t.false(
+      contains(mpHole, lineCrossingHole),
+      `${label}: LineString crossing seam-split hole -> false`
+    );
+    t.true(
+      contains(mpHole, lineAvoidingHole),
+      `${label}: LineString crossing seam above hole -> true`
+    );
+  }
+
+  // 6. Reversed windings (CW outer / CCW hole) -> winding invariance
+  const amMPReversed = multiPolygon(
+    [
+      [
+        [
+          [170, -10],
+          [170, 10],
+          [180, 10],
+          [180, -10],
+          [170, -10],
+        ],
+        [
+          [178, -2],
+          [180, -2],
+          [180, 2],
+          [178, 2],
+          [178, -2],
+        ],
+      ],
+      [
+        [
+          [-180, -10],
+          [-180, 10],
+          [-170, 10],
+          [-170, -10],
+          [-180, -10],
+        ],
+        [
+          [-180, -2],
+          [-178, -2],
+          [-178, 2],
+          [-180, 2],
+          [-180, -2],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -50, -170, 10, 50] }
+  );
+  t.false(
+    contains(amMPReversed, point([180, 0])),
+    "reversed CW outer / CCW hole (6D bbox): Point inside hole -> false"
+  );
+  t.true(
+    contains(amMPReversed, point([180, 5])),
+    "reversed CW outer / CCW hole (6D bbox): Point on seam outside hole -> true"
+  );
+  t.true(
+    contains(amMPReversed, polyAvoidingHole),
+    "reversed CW outer / CCW hole (6D bbox): Polygon avoiding hole -> true"
+  );
+  t.false(
+    contains(amMPReversed, polyOverlappingHole),
+    "reversed CW outer / CCW hole (6D bbox): Polygon overlapping hole -> false"
+  );
+
+  // 7. Nested island inside seam-split hole (plus hole inside island!)
+  const amMPNestedIsland = multiPolygon(
+    [
+      [
+        [
+          [170, -10],
+          [180, -10],
+          [180, -5],
+          [175, -5],
+          [175, 5],
+          [180, 5],
+          [180, 10],
+          [170, 10],
+          [170, -10],
+        ],
+      ],
+      [
+        [
+          [-180, -10],
+          [-170, -10],
+          [-170, 10],
+          [-180, 10],
+          [-180, 5],
+          [-175, 5],
+          [-175, -5],
+          [-180, -5],
+          [-180, -10],
+        ],
+      ],
+      [
+        [
+          [177, -3],
+          [180, -3],
+          [180, -1],
+          [179, -1],
+          [179, 1],
+          [180, 1],
+          [180, 3],
+          [177, 3],
+          [177, -3],
+        ],
+      ],
+      [
+        [
+          [-180, -3],
+          [-177, -3],
+          [-177, 3],
+          [-180, 3],
+          [-180, 1],
+          [-179, 1],
+          [-179, -1],
+          [-180, -1],
+          [-180, -3],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  t.true(
+    contains(amMPNestedIsland, point([180, 7])),
+    "nested island: Point on outer ring seam -> true"
+  );
+  t.false(
+    contains(amMPNestedIsland, point([180, 4])),
+    "nested island: Point in outer hole -> false"
+  );
+  t.true(
+    contains(amMPNestedIsland, point([180, 2])),
+    "nested island: Point on inner island seam -> true"
+  );
+  t.false(
+    contains(amMPNestedIsland, point([180, 0])),
+    "nested island: Point in island inner hole -> false"
+  );
+
+  // 8. Two seam-split holes touching at a single vertex [180, 0] (pinch vertex test)
+  const amMPTouchingHoles = multiPolygon(
+    [
+      [
+        [
+          [170, -10],
+          [180, -10],
+          [180, -4],
+          [178, -2],
+          [180, 0],
+          [178, 2],
+          [180, 4],
+          [180, 10],
+          [170, 10],
+          [170, -10],
+        ],
+      ],
+      [
+        [
+          [-180, -10],
+          [-170, -10],
+          [-170, 10],
+          [-180, 10],
+          [-180, 4],
+          [-178, 2],
+          [-180, 0],
+          [-178, -2],
+          [-180, -4],
+          [-180, -10],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  t.false(
+    contains(amMPTouchingHoles, point([180, 0])),
+    "touching holes pinch: Point at shared hole vertex [180, 0] -> false"
+  );
+  t.false(
+    contains(amMPTouchingHoles, point([180, 2])),
+    "touching holes pinch: Point inside upper diamond hole -> false"
+  );
+  t.false(
+    contains(amMPTouchingHoles, point([180, -2])),
+    "touching holes pinch: Point inside lower diamond hole -> false"
+  );
+  t.true(
+    contains(amMPTouchingHoles, point([180, 6])),
+    "touching holes pinch: Point on seam outside holes -> true"
+  );
+
+  // 9. Partial seam overlap (L-shaped stitched result: east [-10..10], west [-2..10])
+  const amMPPartial = multiPolygon(
+    [
+      [
+        [
+          [170, -10],
+          [180, -10],
+          [180, 10],
+          [170, 10],
+          [170, -10],
+        ],
+      ],
+      [
+        [
+          [-180, -2],
+          [-170, -2],
+          [-170, 10],
+          [-180, 10],
+          [-180, -2],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  t.true(
+    contains(amMPPartial, point([180, 5])),
+    "partial seam L-shape: Point on shared interior seam [180, 5] -> true"
+  );
+  t.false(
+    contains(amMPPartial, point([180, -2])),
+    "partial seam L-shape: Point at reflex corner [180, -2] -> false"
+  );
+  t.false(
+    contains(amMPPartial, point([180, -6])),
+    "partial seam L-shape: Point on exposed vertical boundary [180, -6] -> false"
+  );
+
+  // 10. Disjoint antimeridian MultiPolygon (gap around x = 180) -> unchanged!
+  const amMPDisjoint = multiPolygon(
+    [
+      [
+        [
+          [170, -10],
+          [179, -10],
+          [179, 10],
+          [170, 10],
+          [170, -10],
+        ],
+      ],
+      [
+        [
+          [-179, -10],
+          [-170, -10],
+          [-170, 10],
+          [-179, 10],
+          [-179, -10],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  t.false(
+    contains(amMPDisjoint, point([180, 0])),
+    "disjoint antimeridian MultiPolygon rejects Point([180, 0]) in gap"
+  );
+  t.false(
+    contains(amMPDisjoint, wrappedInnerPoly),
+    "disjoint antimeridian MultiPolygon rejects Polygon bridging gap"
+  );
+  t.true(
+    contains(amMPDisjoint, point([175, 0])),
+    "disjoint antimeridian MultiPolygon contains east interior Point"
+  );
+  t.true(
+    contains(amMPDisjoint, point([-175, 0])),
+    "disjoint antimeridian MultiPolygon contains west interior Point"
+  );
+
+  // 11. Vertex-touching-only antimeridian MultiPolygon at [180, 0] -> NOT stitched!
+  const amMPVertexTouch = multiPolygon(
+    [
+      [
+        [
+          [170, -10],
+          [180, -10],
+          [180, 0],
+          [170, 0],
+          [170, -10],
+        ],
+      ],
+      [
+        [
+          [-180, 0],
+          [-170, 0],
+          [-170, 10],
+          [-180, 10],
+          [-180, 0],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  t.false(
+    contains(amMPVertexTouch, point([180, 0])),
+    "vertex-touching-only antimeridian MultiPolygon rejects shared corner [180, 0]"
+  );
+
+  // 12. Non-antimeridian edge-sharing MultiPolygon ([0..10] + [10..20]) -> MUST NOT stitch!
+  const nonAmEdgeShare = multiPolygon([
+    [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+    ],
+    [
+      [
+        [10, 0],
+        [20, 0],
+        [20, 10],
+        [10, 10],
+        [10, 0],
+      ],
+    ],
+  ]);
+  t.false(
+    contains(nonAmEdgeShare, point([10, 5])),
+    "non-antimeridian edge-sharing MultiPolygon keeps x=10 as boundary (false)"
+  );
+  t.false(
+    contains(
+      nonAmEdgeShare,
+      polygon([
+        [
+          [5, 2],
+          [15, 2],
+          [15, 8],
+          [5, 8],
+          [5, 2],
+        ],
+      ])
+    ),
+    "non-antimeridian edge-sharing MultiPolygon rejects Polygon spanning shared edge"
+  );
+
+  // 13. Malformed overlapping same-side seam safely falls back without throwing
+  const malformedOverlap: MultiPolygon = {
+    type: "MultiPolygon",
+    bbox: [170, -10, -170, 10],
+    coordinates: [
+      [
+        [
+          [170, -10],
+          [180, -10],
+          [180, 10],
+          [170, 10],
+          [170, -10],
+        ],
+      ],
+      [
+        [
+          [172, -5],
+          [180, -5],
+          [180, 5],
+          [172, 5],
+          [172, -5],
+        ],
+      ],
+      [
+        [
+          [-180, -10],
+          [-170, -10],
+          [-170, 10],
+          [-180, 10],
+          [-180, -10],
+        ],
+      ],
+    ],
+  };
+  t.true(
+    contains(malformedOverlap, point([175, 0])),
+    "malformed overlapping same-side seam falls back safely and still contains interior point"
+  );
+  t.false(
+    contains(malformedOverlap, point([180, 0])),
+    "malformed overlapping same-side seam genuinely falls back (seam x=180 not falsely stitched)"
+  );
+
+  // 14. Interior non-seam holes on east & west halves PLUS a seam-split hole
+  const amMPMultiHoles = multiPolygon(
+    [
+      [
+        [
+          [170, -10],
+          [180, -10],
+          [180, -2],
+          [178, -2],
+          [178, 2],
+          [180, 2],
+          [180, 10],
+          [170, 10],
+          [170, -10],
+        ],
+        [
+          [172, -3],
+          [172, 3],
+          [176, 3],
+          [176, -3],
+          [172, -3],
+        ],
+      ],
+      [
+        [
+          [-180, -10],
+          [-170, -10],
+          [-170, 10],
+          [-180, 10],
+          [-180, 2],
+          [-178, 2],
+          [-178, -2],
+          [-180, -2],
+          [-180, -10],
+        ],
+        [
+          [-176, -3],
+          [-176, 3],
+          [-172, 3],
+          [-172, -3],
+          [-176, -3],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  t.false(
+    contains(amMPMultiHoles, point([174, 0])),
+    "multi-hole stitched MP preserves east interior non-seam hole -> false"
+  );
+  t.false(
+    contains(amMPMultiHoles, point([-174, 0])),
+    "multi-hole stitched MP preserves west interior non-seam hole -> false"
+  );
+  t.false(
+    contains(amMPMultiHoles, point([180, 0])),
+    "multi-hole stitched MP preserves seam-split hole -> false"
+  );
+  t.true(
+    contains(amMPMultiHoles, point([180, 5])),
+    "multi-hole stitched MP contains seam point outside all holes -> true"
+  );
+  t.false(
+    contains(
+      amMPMultiHoles,
+      polygon([
+        [
+          [173, -4],
+          [-173, -4],
+          [-173, 4],
+          [173, 4],
+          [173, -4],
+        ],
+      ])
+    ),
+    "multi-hole stitched MP rejects Polygon overlapping holes -> false"
+  );
+  t.true(
+    contains(
+      amMPMultiHoles,
+      polygon([
+        [
+          [173, 5],
+          [-173, 5],
+          [-173, 8],
+          [173, 8],
+          [173, 5],
+        ],
+      ])
+    ),
+    "multi-hole stitched MP contains Polygon crossing seam above all holes -> true"
+  );
+
+  // 15. Interior hole touching seam x=180 at a single vertex [180, 0]
+  const amMPHoleTouchSeamVertex = multiPolygon(
+    [
+      [
+        [
+          [170, -10],
+          [180, -10],
+          [180, 10],
+          [170, 10],
+          [170, -10],
+        ],
+        [
+          [180, 0],
+          [176, -2],
+          [174, 0],
+          [176, 2],
+          [180, 0],
+        ],
+      ],
+      [
+        [
+          [-180, -10],
+          [-170, -10],
+          [-170, 10],
+          [-180, 10],
+          [-180, -10],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  t.false(
+    contains(amMPHoleTouchSeamVertex, point([180, 0])),
+    "hole touching seam at vertex: Point([180, 0]) on hole vertex -> false"
+  );
+  t.false(
+    contains(amMPHoleTouchSeamVertex, point([176, 0])),
+    "hole touching seam at vertex: Point([176, 0]) inside hole -> false"
+  );
+  t.true(
+    contains(amMPHoleTouchSeamVertex, point([180, 5])),
+    "hole touching seam at vertex: Point([180, 5]) on stitched seam -> true"
+  );
+  t.true(
+    contains(amMPHoleTouchSeamVertex, point([180, -5])),
+    "hole touching seam at vertex: Point([180, -5]) on stitched seam -> true"
+  );
+  t.false(
+    contains(
+      amMPHoleTouchSeamVertex,
+      lineString([
+        [173, 0],
+        [-175, 0],
+      ])
+    ),
+    "hole touching seam at vertex: LineString crossing through hole -> false"
+  );
+
+  // 16. Seam-split hole touching outer boundary at a single vertex [180, 0]
+  const amMPHoleTouchOuterSeam = multiPolygon(
+    [
+      [
+        [
+          [170, 0],
+          [180, 0],
+          [178, 2],
+          [180, 4],
+          [180, 10],
+          [170, 10],
+          [170, 0],
+        ],
+      ],
+      [
+        [
+          [-180, 0],
+          [-170, 0],
+          [-170, 10],
+          [-180, 10],
+          [-180, 4],
+          [-178, 2],
+          [-180, 0],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, 0, -170, 10] }
+  );
+  t.false(
+    contains(amMPHoleTouchOuterSeam, point([180, 0])),
+    "hole touching outer edge at [180, 0]: pinch vertex -> false"
+  );
+  t.false(
+    contains(amMPHoleTouchOuterSeam, point([180, 2])),
+    "hole touching outer edge at [180, 0]: inside diamond hole -> false"
+  );
+  t.true(
+    contains(amMPHoleTouchOuterSeam, point([180, 7])),
+    "hole touching outer edge at [180, 0]: seam above hole -> true"
+  );
+  t.true(
+    contains(amMPHoleTouchOuterSeam, point([175, 2])),
+    "hole touching outer edge at [180, 0]: east interior -> true"
+  );
+  t.true(
+    contains(amMPHoleTouchOuterSeam, point([-175, 2])),
+    "hole touching outer edge at [180, 0]: west interior -> true"
+  );
+
+  // 17. Multi-band antimeridian split (2 separate stitched bands with holes) + 2-prong C-shape
+  const amMPMultiBand = multiPolygon(
+    [
+      [
+        [
+          [170, 2],
+          [180, 2],
+          [180, 10],
+          [170, 10],
+          [170, 2],
+        ],
+        [
+          [172, 4],
+          [172, 8],
+          [176, 8],
+          [176, 4],
+          [172, 4],
+        ],
+      ],
+      [
+        [
+          [-180, 2],
+          [-170, 2],
+          [-170, 10],
+          [-180, 10],
+          [-180, 2],
+        ],
+      ],
+      [
+        [
+          [170, -10],
+          [180, -10],
+          [180, -8],
+          [178, -8],
+          [178, -4],
+          [180, -4],
+          [180, -2],
+          [170, -2],
+          [170, -10],
+        ],
+      ],
+      [
+        [
+          [-180, -10],
+          [-170, -10],
+          [-170, -2],
+          [-180, -2],
+          [-180, -4],
+          [-178, -4],
+          [-178, -8],
+          [-180, -8],
+          [-180, -10],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  t.true(
+    contains(amMPMultiBand, point([180, 6])),
+    "multi-band: Point on north band stitched seam -> true"
+  );
+  t.false(
+    contains(amMPMultiBand, point([174, 6])),
+    "multi-band: Point in north band east hole -> false"
+  );
+  t.false(
+    contains(amMPMultiBand, point([180, -6])),
+    "multi-band: Point in south band seam-split hole -> false"
+  );
+  t.true(
+    contains(amMPMultiBand, point([180, -3])),
+    "multi-band: Point on south band seam above hole -> true"
+  );
+  t.false(
+    contains(amMPMultiBand, point([180, 0])),
+    "multi-band: Point in gap between bands -> false"
+  );
+
+  const amMPTwoProngC = multiPolygon(
+    [
+      [
+        [
+          [170, -10],
+          [180, -10],
+          [180, -2],
+          [170, -2],
+          [170, -10],
+        ],
+      ],
+      [
+        [
+          [170, 2],
+          [180, 2],
+          [180, 10],
+          [170, 10],
+          [170, 2],
+        ],
+      ],
+      [
+        [
+          [-180, -10],
+          [-170, -10],
+          [-170, 10],
+          [-180, 10],
+          [-180, -10],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  t.true(
+    contains(amMPTwoProngC, point([180, 5])),
+    "2-prong C-shape: Point on upper stitched seam -> true"
+  );
+  t.true(
+    contains(amMPTwoProngC, point([180, -5])),
+    "2-prong C-shape: Point on lower stitched seam -> true"
+  );
+  t.false(
+    contains(amMPTwoProngC, point([180, 0])),
+    "2-prong C-shape: Point on exposed bay edge [180, 0] -> false"
+  );
+  t.true(
+    contains(amMPTwoProngC, point([-175, 0])),
+    "2-prong C-shape: Point in continuous west spine -> true"
+  );
+
+  // 18. Two stitched outer diamonds pinching at single vertex [180, 0] (figure-8 outer pinch)
+  const amMPOuterPinchDiamonds = multiPolygon(
+    [
+      [
+        [
+          [175, 5],
+          [180, 0],
+          [180, 10],
+          [175, 5],
+        ],
+      ],
+      [
+        [
+          [-180, 0],
+          [-175, 5],
+          [-180, 10],
+          [-180, 0],
+        ],
+      ],
+      [
+        [
+          [175, -5],
+          [180, -10],
+          [180, 0],
+          [175, -5],
+        ],
+      ],
+      [
+        [
+          [-180, -10],
+          [-175, -5],
+          [-180, 0],
+          [-180, -10],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [175, -10, -175, 10] }
+  );
+  t.true(
+    contains(amMPOuterPinchDiamonds, point([180, 5])),
+    "figure-8 outer pinch: Point on upper diamond seam -> true"
+  );
+  t.true(
+    contains(amMPOuterPinchDiamonds, point([180, -5])),
+    "figure-8 outer pinch: Point on lower diamond seam -> true"
+  );
+  t.false(
+    contains(amMPOuterPinchDiamonds, point([180, 0])),
+    "figure-8 outer pinch: Point at shared pinch vertex [180, 0] -> false"
+  );
+
+  // 19. geom2 itself is an RFC 7946 §3.1.9 seam-split MultiPolygon
+  const innerSplitMP = multiPolygon(
+    [
+      [
+        [
+          [175, -5],
+          [180, -5],
+          [180, 5],
+          [175, 5],
+          [175, -5],
+        ],
+      ],
+      [
+        [
+          [-180, -5],
+          [-175, -5],
+          [-175, 5],
+          [-180, 5],
+          [-180, -5],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [175, -5, -175, 5] }
+  );
+  const amOuterPoly = polygon(
+    [
+      [
+        [170, -10],
+        [-170, -10],
+        [-170, 10],
+        [170, 10],
+        [170, -10],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  t.true(
+    contains(amMP, innerSplitMP),
+    "stitched amMP contains inner RFC 7946 split MultiPolygon -> true"
+  );
+  t.true(
+    contains(amOuterPoly, innerSplitMP),
+    "antimeridian Polygon contains inner RFC 7946 split MultiPolygon -> true"
+  );
+  t.true(
+    contains(amMPHoleRepA, amMPHoleRepA),
+    "seam-split holed MP (Rep A) contains itself -> true"
+  );
+  t.false(
+    contains(amMPHoleRepA, innerSplitMP),
+    "seam-split holed MP rejects inner split MultiPolygon overlapping hole -> false"
+  );
+
+  // 20. Extreme scale (1e-165 / 1e160) and 1-ULP thin seam-split hole (RationalPoint!)
+  const amMPTinyY = multiPolygon(
+    [
+      [
+        [
+          [170, -1e-165],
+          [180, -1e-165],
+          [180, 1e-165],
+          [170, 1e-165],
+          [170, -1e-165],
+        ],
+      ],
+      [
+        [
+          [-180, -1e-165],
+          [-170, -1e-165],
+          [-170, 1e-165],
+          [-180, 1e-165],
+          [-180, -1e-165],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -1e-165, -170, 1e-165] }
+  );
+  t.true(
+    contains(amMPTinyY, point([180, 0])),
+    "extreme 1e-165 scale seam MP contains Point([180, 0])"
+  );
+  t.false(
+    contains(amMPTinyY, point([180, 1e-165])),
+    "extreme 1e-165 scale seam MP rejects boundary Point([180, 1e-165])"
+  );
+
+  const amMPHugeY = multiPolygon(
+    [
+      [
+        [
+          [170, -1e160],
+          [180, -1e160],
+          [180, -1e159],
+          [178, -1e159],
+          [178, 1e159],
+          [180, 1e159],
+          [180, 1e160],
+          [170, 1e160],
+          [170, -1e160],
+        ],
+      ],
+      [
+        [
+          [-180, -1e160],
+          [-170, -1e160],
+          [-170, 1e160],
+          [-180, 1e160],
+          [-180, 1e159],
+          [-178, 1e159],
+          [-178, -1e159],
+          [-180, -1e159],
+          [-180, -1e160],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -1e160, -170, 1e160] }
+  );
+  t.false(
+    contains(amMPHugeY, point([180, 0])),
+    "extreme 1e160 scale holed seam MP rejects Point inside hole"
+  );
+  t.true(
+    contains(amMPHugeY, point([180, 5e159])),
+    "extreme 1e160 scale holed seam MP contains Point on seam outside hole"
+  );
+
+  const y1Ulp = 1 + Number.EPSILON;
+  const amMP1UlpHole = multiPolygon(
+    [
+      [
+        [
+          [170, -10],
+          [180, -10],
+          [180, 1],
+          [178, 1],
+          [178, y1Ulp],
+          [180, y1Ulp],
+          [180, 10],
+          [170, 10],
+          [170, -10],
+        ],
+      ],
+      [
+        [
+          [-180, -10],
+          [-170, -10],
+          [-170, 10],
+          [-180, 10],
+          [-180, y1Ulp],
+          [-178, y1Ulp],
+          [-178, 1],
+          [-180, 1],
+          [-180, -10],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  t.true(
+    contains(amMP1UlpHole, point([180, 0])),
+    "1-ULP thin seam-split hole (RationalPoint): Point([180, 0]) outside hole -> true"
+  );
+  t.false(
+    contains(amMP1UlpHole, point([180, 1])),
+    "1-ULP thin seam-split hole (RationalPoint): Point([180, 1]) on hole boundary -> false"
+  );
+  t.false(
+    contains(
+      amMP1UlpHole,
+      polygon([
+        [
+          [179, 0],
+          [-179, 0],
+          [-179, 2],
+          [179, 2],
+          [179, 0],
+        ],
+      ])
+    ),
+    "1-ULP thin seam-split hole (RationalPoint): Polygon crossing 1-ULP hole -> false"
+  );
+  t.true(
+    contains(
+      amMP1UlpHole,
+      polygon([
+        [
+          [179, 2],
+          [-179, 2],
+          [-179, 5],
+          [179, 5],
+          [179, 2],
+        ],
+      ])
+    ),
+    "1-ULP thin seam-split hole (RationalPoint): Polygon above 1-ULP hole -> true"
+  );
+
+  // 21. Negative zero (-0) on seam + deepFreeze immutability
+  const deepFreeze = <T>(obj: T): T => {
+    if (obj && typeof obj === "object" && !Object.isFrozen(obj)) {
+      Object.freeze(obj);
+      for (const val of Object.values(obj as Record<string, unknown>))
+        deepFreeze(val);
+    }
+    return obj;
+  };
+  const amMPNegZero = deepFreeze(
+    multiPolygon(
+      [
+        [
+          [
+            [170, -10],
+            [180, -10],
+            [180, -0],
+            [180, 10],
+            [170, 10],
+            [170, -10],
+          ],
+        ],
+        [
+          [
+            [-180, -10],
+            [-170, -10],
+            [-170, 10],
+            [-180, 10],
+            [-180, 0],
+            [-180, -10],
+          ],
+        ],
+      ],
+      {},
+      { bbox: [170, -10, -170, 10] }
+    )
+  );
+  const frozenInnerPoly = deepFreeze(wrappedInnerPoly);
+  t.true(
+    contains(amMPNegZero, deepFreeze(point([180, -0]))),
+    "negative-zero seam & deepFreeze: Point([180, -0]) -> true without mutation"
+  );
+  t.true(
+    contains(amMPNegZero, frozenInnerPoly),
+    "negative-zero seam & deepFreeze: wrapped Polygon -> true without mutation"
+  );
+
+  // 22. Planar MultiPolygon touching at x=180 with normal bbox (s1 === false) -> MUST NOT stitch!
+  const planarTouch180 = multiPolygon(
+    [
+      [
+        [
+          [170, -10],
+          [180, -10],
+          [180, 10],
+          [170, 10],
+          [170, -10],
+        ],
+      ],
+      [
+        [
+          [180, -10],
+          [190, -10],
+          [190, 10],
+          [180, 10],
+          [180, -10],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, 190, 10] }
+  );
+  t.false(
+    contains(planarTouch180, point([180, 0])),
+    "planar MultiPolygon touching at x=180 with normal bbox [170..190] MUST NOT stitch -> false"
+  );
+  t.false(
+    contains(planarTouch180, continuousInnerPoly),
+    "planar MultiPolygon touching at x=180 rejects Polygon spanning shared edge -> false"
+  );
+
+  // 23. Single-side east half-hole + disjoint west half (no cross-antimeridian seam!) -> MUST NOT cancel
+  const singleSideHalfHoleDisjoint = multiPolygon(
+    [
+      [
+        [
+          [170, -10],
+          [180, -10],
+          [180, 10],
+          [170, 10],
+          [170, -10],
+        ],
+        [
+          [178, -2],
+          [178, 2],
+          [180, 2],
+          [180, -2],
+          [178, -2],
+        ],
+      ],
+      [
+        [
+          [-175, -10],
+          [-170, -10],
+          [-170, 10],
+          [-175, 10],
+          [-175, -10],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  t.false(
+    contains(singleSideHalfHoleDisjoint, point([180, 5])),
+    "single-side half-hole + disjoint west half does not falsely stitch x=180"
+  );
+  t.true(
+    contains(singleSideHalfHoleDisjoint, point([175, 0])),
+    "single-side half-hole + disjoint west half still contains east interior point"
   );
 
   t.end();

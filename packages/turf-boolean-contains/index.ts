@@ -177,6 +177,237 @@ function shiftCoords(node: CoordTree, splitLon: number): CoordTree {
   return arr.map((c) => shiftCoords(c, splitLon)) as CoordTree;
 }
 
+function ringArea2Exact(ring: Position[]): Dyadic {
+  let ex = Infinity;
+  let ey = Infinity;
+  const n = ring.length - 1;
+  const dx: Dyadic[] = new Array<Dyadic>(n);
+  const dy: Dyadic[] = new Array<Dyadic>(n);
+  for (let i = 0; i < n; i++) {
+    const px = floatToDyadic(ring[i][0]);
+    const py = floatToDyadic(ring[i][1]);
+    dx[i] = px;
+    dy[i] = py;
+    if (px[0] !== 0n && px[1] < ex) ex = px[1];
+    if (py[0] !== 0n && py[1] < ey) ey = py[1];
+  }
+  if (ex === Infinity || ey === Infinity) return [0n, 0];
+  const x0 = scaleDyadic(dx[0][0], dx[0][1], ex);
+  const y0 = scaleDyadic(dy[0][0], dy[0][1], ey);
+  let sum = 0n;
+  let px = scaleDyadic(dx[1][0], dx[1][1], ex) - x0;
+  let py = scaleDyadic(dy[1][0], dy[1][1], ey) - y0;
+  for (let i = 2; i < n; i++) {
+    const nx = scaleDyadic(dx[i][0], dx[i][1], ex) - x0;
+    const ny = scaleDyadic(dy[i][0], dy[i][1], ey) - y0;
+    sum += px * ny - nx * py;
+    px = nx;
+    py = ny;
+  }
+  return sum === 0n ? [0n, 0] : [sum, ex + ey];
+}
+
+function cmpDyadic(a: Dyadic, b: Dyadic): -1 | 0 | 1 {
+  if (a[0] === 0n) return b[0] === 0n ? 0 : b[0] > 0n ? -1 : 1;
+  if (b[0] === 0n) return a[0] > 0n ? 1 : -1;
+  const e = a[1] < b[1] ? a[1] : b[1];
+  const av = a[0] << BigInt(a[1] - e);
+  const bv = b[0] << BigInt(b[1] - e);
+  return av < bv ? -1 : av > bv ? 1 : 0;
+}
+
+function seamKey(p: Position): string {
+  return `${p[0] || 0},${p[1] || 0}`;
+}
+
+function orient2dExact(a: Position, b: Position, c: Position): -1 | 0 | 1 {
+  return isSafeFloatCoord(a[0]) &&
+    isSafeFloatCoord(a[1]) &&
+    isSafeFloatCoord(b[0]) &&
+    isSafeFloatCoord(b[1]) &&
+    isSafeFloatCoord(c[0]) &&
+    isSafeFloatCoord(c[1])
+    ? orient2dSign(a, b, c)
+    : orient2dBigSign(a, b, c);
+}
+
+// Ranks outgoing ray v->w by CCW angle from back-ray v->u in (0, 2*pi].
+function turnRank(v: Position, u: Position, w: Position): number {
+  const o = orient2dExact(v, u, w);
+  if (o !== 0) return o > 0 ? 0 : 2;
+  const opp =
+    u[0] !== v[0] ? u[0] < v[0] !== w[0] < v[0] : u[1] < v[1] !== w[1] < v[1];
+  return opp ? 1 : 3;
+}
+
+// Stitches RFC 7946 §3.1.9 antimeridian-split MultiPolygon halves along x = 180
+// by canceling opposing positive-length vertical seam segments and re-chaining rings.
+function stitchAntimeridianSeam(mp: MultiPolygon): MultiPolygon {
+  if (mp.coordinates.length < 2) return mp;
+  const edges: [Position, Position][] = [];
+  const seamSegs: [number, number, boolean][] = [];
+  const seamYSet = new Set<number>();
+  for (const poly of mp.coordinates) {
+    if (!poly.length) return mp;
+    for (let r = 0; r < poly.length; r++) {
+      const ring = poly[r];
+      if (ring.length < 4 || !compareCoords(ring[0], ring[ring.length - 1]))
+        return mp;
+      for (const p of ring) {
+        if (p.length < 2 || !Number.isFinite(p[0]) || !Number.isFinite(p[1]))
+          return mp;
+        if (p[0] === 180) seamYSet.add(p[1] || 0);
+      }
+      const area = ringArea2Exact(ring);
+      if (area[0] === 0n) return mp;
+      const isHole = r > 0;
+      const rev = isHole ? area[0] > 0n : area[0] < 0n;
+      for (let i = 0; i < ring.length - 1; i++) {
+        const a = rev ? ring[ring.length - 1 - i] : ring[i];
+        const b = rev ? ring[ring.length - 2 - i] : ring[i + 1];
+        if (a[0] === b[0] && a[1] === b[1]) continue;
+        if (a[0] === 180 && b[0] === 180)
+          seamSegs.push([a[1] || 0, b[1] || 0, isHole]);
+        else edges.push([a, b]);
+      }
+    }
+  }
+  if (seamSegs.length < 2 || seamYSet.size < 2) return mp;
+
+  const seamYs = Array.from(seamYSet).sort((a, b) => a - b);
+  const yIdx = new Map(seamYs.map((y, i) => [y, i]));
+  const eastDiff = new Int32Array(seamYs.length);
+  const westDiff = new Int32Array(seamYs.length);
+  for (const [y0, y1, isHole] of seamSegs) {
+    const i0 = yIdx.get(y0);
+    const i1 = yIdx.get(y1);
+    if (i0 === undefined || i1 === undefined) return mp;
+    const up = i1 > i0;
+    const diff = up !== isHole ? eastDiff : westDiff;
+    const delta = isHole ? -1 : 1;
+    diff[up ? i0 : i1] += delta;
+    diff[up ? i1 : i0] -= delta;
+  }
+  let canceled = false;
+  let east = 0;
+  let west = 0;
+  for (let k = 0; k < seamYs.length - 1; k++) {
+    east += eastDiff[k];
+    west += westDiff[k];
+    if (east < 0 || east > 1 || west < 0 || west > 1) return mp;
+    if (east === 1 && west === 1) canceled = true;
+    const net = east - west;
+    if (net === 1)
+      edges.push([
+        [180, seamYs[k]],
+        [180, seamYs[k + 1]],
+      ]);
+    else if (net === -1)
+      edges.push([
+        [180, seamYs[k + 1]],
+        [180, seamYs[k]],
+      ]);
+  }
+  if (!canceled) return mp;
+
+  const adj = new Map<string, [number[], number[]]>();
+  const addAdj = (k: string, slot: 0 | 1, idx: number): void => {
+    let pair = adj.get(k);
+    if (!pair) adj.set(k, (pair = [[], []]));
+    pair[slot].push(idx);
+  };
+  for (let i = 0; i < edges.length; i++) {
+    addAdj(seamKey(edges[i][1]), 0, i);
+    addAdj(seamKey(edges[i][0]), 1, i);
+  }
+  const nextEdge = new Int32Array(edges.length).fill(-1);
+  for (const [ins, outs] of adj.values()) {
+    if (ins.length !== outs.length) return mp;
+    if (outs.length === 1) {
+      nextEdge[ins[0]] = outs[0];
+      continue;
+    }
+    const paired = new Set<number>();
+    for (const eIn of ins) {
+      const [u, v] = edges[eIn];
+      let best = outs[0];
+      let bestRank = turnRank(v, u, edges[best][1]);
+      for (let i = 1; i < outs.length; i++) {
+        const w = edges[outs[i]][1];
+        const r = turnRank(v, u, w);
+        if (
+          r < bestRank ||
+          (r === bestRank &&
+            (r === 0 || r === 2) &&
+            orient2dExact(v, w, edges[best][1]) > 0)
+        ) {
+          best = outs[i];
+          bestRank = r;
+        }
+      }
+      if (paired.has(best)) return mp;
+      paired.add(best);
+      nextEdge[eIn] = best;
+    }
+  }
+
+  const outers: { ring: Position[]; area: Dyadic; rings: Position[][] }[] = [];
+  const holes: { ring: Position[]; area: Dyadic }[] = [];
+  const addRing = (ring: Position[]): boolean => {
+    const area: Dyadic = ring.length >= 4 ? ringArea2Exact(ring) : [0n, 0];
+    if (area[0] > 0n) outers.push({ ring, area, rings: [ring] });
+    else if (area[0] < 0n) holes.push({ ring, area });
+    else return false;
+    return true;
+  };
+  const used = new Uint8Array(edges.length);
+  for (let s = 0; s < edges.length; s++) {
+    if (used[s]) continue;
+    const stack: Position[] = [];
+    const stackIdx = new Map<string, number>();
+    let cur = s;
+    while (!used[cur]) {
+      used[cur] = 1;
+      const pt = edges[cur][0];
+      const key = seamKey(pt);
+      const prev = stackIdx.get(key);
+      if (prev !== undefined) {
+        const sub = [...stack.slice(prev), pt];
+        for (let i = prev + 1; i < stack.length; i++)
+          stackIdx.delete(seamKey(stack[i]));
+        stack.length = prev + 1;
+        if (!addRing(sub)) return mp;
+      } else {
+        stackIdx.set(key, stack.length);
+        stack.push(pt);
+      }
+      cur = nextEdge[cur];
+    }
+    if (cur !== s || !addRing([...stack, stack[0]])) return mp;
+  }
+  if (!outers.length) return mp;
+  if (holes.length) {
+    outers.sort((a, b) => cmpDyadic(a.area, b.area));
+    for (const hole of holes) {
+      const pt = findPolygonInteriorPoint({
+        type: "Polygon",
+        coordinates: [hole.ring],
+      });
+      const holeArea: Dyadic = [-hole.area[0], hole.area[1]];
+      const parent =
+        pt &&
+        outers.find(
+          (o) =>
+            cmpDyadic(o.area, holeArea) > 0 &&
+            classifySampleInRing(pt, o.ring) === 1
+        );
+      if (!parent) return mp;
+      parent.rings.push(hole.ring);
+    }
+  }
+  return { type: "MultiPolygon", coordinates: outers.map((o) => o.rings) };
+}
+
 // Aligns a polygonal container carrying an RFC 7946 §5.2 antimeridian bbox and
 // its child geometry into continuous [minX, maxX + 360] space. Returns null if
 // geom2 enters the excluded (maxX, minX) gap (cannot be contained).
@@ -212,7 +443,15 @@ function alignAntimeridianPair<
       type: g.type,
       coordinates: shiftCoords(g.coordinates, splitLon),
     }) as T;
-  return [s1 ? shift(geom1) : withoutBBox(geom1), s2 ? shift(geom2) : geom2];
+  const shifted1: Polygon | MultiPolygon = s1
+    ? shift(geom1)
+    : withoutBBox(geom1);
+  const g1 = (
+    s1 && shifted1.type === "MultiPolygon"
+      ? stitchAntimeridianSeam(shifted1)
+      : shifted1
+  ) as G1;
+  return [g1, s2 ? shift(geom2) : geom2];
 }
 
 function isFinitePos(p: Position): boolean {
@@ -866,6 +1105,15 @@ function classifyRationalPointInPolygonal(
   polygonal: Polygon | MultiPolygon
 ): -1 | 0 | 1 {
   return classifyInPolygonal(pt, polygonal, classifyRationalPointInRing);
+}
+
+function classifySampleInRing(
+  sample: Position | RationalPoint,
+  ring: Position[]
+): -1 | 0 | 1 {
+  return Array.isArray(sample)
+    ? classifyPointInRing(sample, ring)
+    : classifyRationalPointInRing(sample, ring);
 }
 
 function classifySampleInPolygonal(
