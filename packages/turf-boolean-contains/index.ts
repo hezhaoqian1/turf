@@ -149,12 +149,15 @@ function scanAntimeridian(
   maxX: number,
   splitLon: number
 ): -1 | 0 | 1 {
-  if (!node.length) return 0;
+  if (!Array.isArray(node) || !node.length) return 0;
   if (typeof node[0] === "number") {
     const pos = node as Position;
     if (pos.length < 2) return 0;
     const x = pos[0];
-    if (!((x >= minX && x <= maxX + 360) || (x >= minX - 360 && x <= maxX)))
+    if (
+      !Number.isFinite(pos[1]) ||
+      !((x >= minX && x <= maxX + 360) || (x >= minX - 360 && x <= maxX))
+    )
       return -1;
     return x < splitLon ? 1 : 0;
   }
@@ -168,7 +171,7 @@ function scanAntimeridian(
 }
 
 function shiftCoords(node: CoordTree, splitLon: number): CoordTree {
-  if (!node.length) return node;
+  if (!Array.isArray(node) || !node.length) return node;
   if (typeof node[0] === "number") {
     const pos = node as Position;
     return pos.length >= 2 && pos[0] < splitLon ? [pos[0] + 360, pos[1]] : pos;
@@ -248,14 +251,12 @@ function stitchAntimeridianSeam(mp: MultiPolygon): MultiPolygon {
   const seamSegs: [number, number, boolean][] = [];
   const seamYSet = new Set<number>();
   for (const poly of mp.coordinates) {
-    if (!poly.length) return mp;
+    if (!Array.isArray(poly) || !poly.length) return mp;
     for (let r = 0; r < poly.length; r++) {
       const ring = poly[r];
-      if (ring.length < 4 || !compareCoords(ring[0], ring[ring.length - 1]))
+      if (!isFiniteRing(ring) || !compareCoords(ring[0], ring[ring.length - 1]))
         return mp;
       for (const p of ring) {
-        if (p.length < 2 || !Number.isFinite(p[0]) || !Number.isFinite(p[1]))
-          return mp;
         if (p[0] === 180) seamYSet.add(p[1] || 0);
       }
       const area = ringArea2Exact(ring);
@@ -433,9 +434,11 @@ function alignAntimeridianPair<
   ) {
     return [geom1, geom2];
   }
+  const clean1 = filterValidPolygonal(withoutBBox(geom1));
+  if (!clean1) return null;
   const splitLon = (minX + maxX) / 2;
-  const s1 = scanAntimeridian(geom1.coordinates, minX, maxX, splitLon);
-  if (s1 < 0) return [withoutBBox(geom1), geom2];
+  const s1 = scanAntimeridian(clean1.coordinates, minX, maxX, splitLon);
+  if (s1 < 0) return [clean1 as G1, geom2];
   const s2 = scanAntimeridian(geom2.coordinates, minX, maxX, splitLon);
   if (s2 < 0) return null;
   const shift = <T extends SimpleGeometry>(g: T): T =>
@@ -443,9 +446,7 @@ function alignAntimeridianPair<
       type: g.type,
       coordinates: shiftCoords(g.coordinates, splitLon),
     }) as T;
-  const shifted1: Polygon | MultiPolygon = s1
-    ? shift(geom1)
-    : withoutBBox(geom1);
+  const shifted1: Polygon | MultiPolygon = s1 ? shift(clean1) : clean1;
   const g1 = (
     s1 && shifted1.type === "MultiPolygon"
       ? stitchAntimeridianSeam(shifted1)
@@ -455,7 +456,12 @@ function alignAntimeridianPair<
 }
 
 function isFinitePos(p: Position): boolean {
-  return p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]);
+  return (
+    Array.isArray(p) &&
+    p.length >= 2 &&
+    Number.isFinite(p[0]) &&
+    Number.isFinite(p[1])
+  );
 }
 
 function isPointOnSegmentExact(
@@ -522,9 +528,16 @@ function isPolygonInMultiPolygon(
   const aligned = alignAntimeridianPair(multiPolygon, polygon);
   if (aligned === null) return false;
   const poly = withoutBBox(aligned[1]);
-  const polygonBbox = calcBbox(poly);
+  const polyRings = validatePolygonRings(poly.coordinates);
+  if (!polyRings) return false;
+  const cleanPoly: Polygon = { type: "Polygon", coordinates: polyRings };
+  const polygonBbox = calcBbox(cleanPoly);
   return aligned[0].coordinates.some((coords) =>
-    isPolyInPoly({ type: "Polygon", coordinates: coords }, poly, polygonBbox)
+    isPolyInPoly(
+      { type: "Polygon", coordinates: coords },
+      cleanPoly,
+      polygonBbox
+    )
   );
 }
 
@@ -536,14 +549,15 @@ function isMultiLineStringInMultiPolygon(
     return false;
   const aligned = alignAntimeridianPair(multiPolygon, multiLineString);
   if (aligned === null) return false;
-  const mp = withoutBBox(aligned[0]);
-  const mpBbox = calcBbox(mp);
-  const allRings = mp.coordinates.flat(1);
+  const cleanMp = filterValidPolygonal(withoutBBox(aligned[0]));
+  if (!cleanMp || cleanMp.type !== "MultiPolygon") return false;
+  const mpBbox = calcBbox(cleanMp);
+  const allRings = cleanMp.coordinates.flat(1);
   let oneInterior = false;
   for (const coordinates of aligned[1].coordinates) {
     if (coordinates.length < 2) return false;
     const status = lineInPolygonal(
-      mp,
+      cleanMp,
       { type: "LineString", coordinates },
       allRings,
       mpBbox
@@ -720,9 +734,34 @@ function orient2dSign(a: Position, b: Position, c: Position): -1 | 0 | 1 {
   return v > 0 ? 1 : v < 0 ? -1 : 0;
 }
 
+function isFiniteRing(ring: Position[]): boolean {
+  if (!Array.isArray(ring) || ring.length < 4) return false;
+  for (let i = 0; i < ring.length; i++) {
+    if (!isFinitePos(ring[i])) return false;
+  }
+  return true;
+}
+
+function hasNonFiniteCoord(ring: Position[]): boolean {
+  if (!Array.isArray(ring)) return false;
+  for (let i = 0; i < ring.length; i++) {
+    const p = ring[i];
+    if (
+      Array.isArray(p) &&
+      p.length >= 2 &&
+      (!Number.isFinite(p[0]) || !Number.isFinite(p[1]))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Validates a linear ring per RFC 7946 §3.1.6 matching @turf/boolean-point-in-polygon.
-function isValidRing(ring: Position[]): boolean {
-  if (!Array.isArray(ring) || ring.length < 3) return false;
+function validateRing(ring: Position[]): "valid" | "ignore" | "invalid" {
+  if (!Array.isArray(ring) || ring.length < 3) {
+    return hasNonFiniteCoord(ring) ? "invalid" : "ignore";
+  }
   const first = ring[0];
   const last = ring[ring.length - 1];
   if (
@@ -731,24 +770,64 @@ function isValidRing(ring: Position[]): boolean {
     !Array.isArray(last) ||
     last.length < 2
   ) {
-    return false;
+    return hasNonFiniteCoord(ring) ? "invalid" : "ignore";
   }
-  if (first[0] !== last[0] || first[1] !== last[1]) {
+  if (
+    isFinitePos(first) &&
+    isFinitePos(last) &&
+    (first[0] !== last[0] || first[1] !== last[1])
+  ) {
     throw new Error("First and last coordinates in a ring must be the same");
   }
-  return ring.length >= 4;
+  if (ring.length < 4) {
+    return hasNonFiniteCoord(ring) ? "invalid" : "ignore";
+  }
+  return isFiniteRing(ring) ? "valid" : "invalid";
+}
+
+// Validates all rings of a single polygon; returns valid finite rings, or null if
+// the outer ring is invalid or any hole contains non-finite or broken vertices.
+function validatePolygonRings(rings: Position[][]): Position[][] | null {
+  if (!Array.isArray(rings) || !rings.length) return null;
+  if (validateRing(rings[0]) !== "valid") return null;
+  const valid: Position[][] = [rings[0]];
+  let ok = true;
+  for (let h = 1; h < rings.length; h++) {
+    const status = validateRing(rings[h]);
+    if (status === "invalid") ok = false;
+    else if (status === "valid") valid.push(rings[h]);
+  }
+  return ok ? valid : null;
+}
+
+function filterValidPolygonal(
+  polygonal: Polygon | MultiPolygon
+): Polygon | MultiPolygon | null {
+  if (polygonal.type === "Polygon") {
+    const rings = validatePolygonRings(polygonal.coordinates);
+    return rings ? { type: "Polygon", coordinates: rings } : null;
+  }
+  if (!Array.isArray(polygonal.coordinates)) return null;
+  const validPolys: Position[][][] = [];
+  for (const poly of polygonal.coordinates) {
+    const rings = validatePolygonRings(poly);
+    if (rings) validPolys.push(rings);
+  }
+  return validPolys.length
+    ? { type: "MultiPolygon", coordinates: validPolys }
+    : null;
 }
 
 // Exact point-in-ring: 1 = interior, 0 = boundary, -1 = exterior.
 function classifyPointInRing(pt: Position, ring: Position[]): -1 | 0 | 1 {
+  if (!isFinitePos(pt) || !isFiniteRing(ring)) return -1;
   const px = pt[0];
   const py = pt[1];
   const safePt = isSafeFloatCoord(px) && isSafeFloatCoord(py);
   let inside = false;
-  for (let i = 0; ring.length >= 4 && i < ring.length - 1; i++) {
+  for (let i = 0; i < ring.length - 1; i++) {
     const a = ring[i];
     const b = ring[i + 1];
-    if (!isFinitePos(a) || !isFinitePos(b)) continue;
     const ax = a[0];
     const ay = a[1];
     const bx = b[0];
@@ -789,18 +868,16 @@ function classifyInPolygonal<T>(
   if (!Array.isArray(polys)) return -1;
   let onBoundary = false;
   for (const rings of polys) {
-    if (!Array.isArray(rings) || !rings.length || !isValidRing(rings[0]))
-      continue;
-    for (let h = 1; h < rings.length; h++) isValidRing(rings[h]);
-    const outer = classifyRing(pt, rings[0]);
+    const validRings = validatePolygonRings(rings);
+    if (!validRings) continue;
+    const outer = classifyRing(pt, validRings[0]);
     if (outer <= 0) {
       if (outer === 0) onBoundary = true;
       continue;
     }
     let holeLoc = -1;
-    for (let h = 1; h < rings.length && holeLoc <= 0; h++) {
-      if (isValidRing(rings[h]))
-        holeLoc = Math.max(holeLoc, classifyRing(pt, rings[h]));
+    for (let h = 1; h < validRings.length && holeLoc <= 0; h++) {
+      holeLoc = Math.max(holeLoc, classifyRing(pt, validRings[h]));
     }
     if (holeLoc === 0) onBoundary = true;
     else if (holeLoc < 0) return 1;
@@ -1027,23 +1104,16 @@ function classifyRationalPointInRing(
   pt: RationalPoint,
   ring: Position[]
 ): -1 | 0 | 1 {
+  if (!isFiniteRing(ring)) return -1;
   let inside = false;
   const { mxNum, mxExp, myNum, myExp, den, mxLo, mxHi, myLo, myHi } = pt;
-  for (let i = 0; ring.length >= 4 && i < ring.length - 1; i++) {
+  for (let i = 0; i < ring.length - 1; i++) {
     const r0 = ring[i];
     const r1 = ring[i + 1];
-    if (r0.length < 2 || r1.length < 2) continue;
     const x0 = r0[0];
     const y0 = r0[1];
     const x1 = r1[0];
     const y1 = r1[1];
-    if (
-      !Number.isFinite(x0) ||
-      !Number.isFinite(y0) ||
-      !Number.isFinite(x1) ||
-      !Number.isFinite(y1)
-    )
-      continue;
     if (
       (y0 < myLo && y1 < myLo) ||
       (y0 > myHi && y1 > myHi) ||
@@ -1162,15 +1232,7 @@ function classifyEdgeInPolygonal(
   rings: Position[][],
   stopOn: "outside" | "interior"
 ): { hasInterior: boolean; hasOutside: boolean } {
-  if (
-    a.length < 2 ||
-    b.length < 2 ||
-    !Number.isFinite(a[0]) ||
-    !Number.isFinite(a[1]) ||
-    !Number.isFinite(b[0]) ||
-    !Number.isFinite(b[1]) ||
-    (a[0] === b[0] && a[1] === b[1])
-  ) {
+  if (!isFinitePos(a) || !isFinitePos(b) || (a[0] === b[0] && a[1] === b[1])) {
     return { hasInterior: false, hasOutside: false };
   }
   const ax = Math.abs(b[0] - a[0]) >= Math.abs(b[1] - a[1]) ? 0 : 1;
@@ -1186,21 +1248,10 @@ function classifyEdgeInPolygonal(
   const boundary: [Rat, Rat][] = [];
 
   for (const ring of rings) {
-    if (ring.length < 4) continue;
+    if (!isFiniteRing(ring)) continue;
     for (let i = 0; i < ring.length - 1; i++) {
       const c = ring[i];
       const d = ring[i + 1];
-      if (
-        c.length < 2 ||
-        d.length < 2 ||
-        !Number.isFinite(c[0]) ||
-        !Number.isFinite(c[1]) ||
-        !Number.isFinite(d[0]) ||
-        !Number.isFinite(d[1])
-      ) {
-        safeRings = false;
-        continue;
-      }
       const safeCD =
         isSafeFloatCoord(c[0]) &&
         isSafeFloatCoord(c[1]) &&
@@ -1306,7 +1357,9 @@ function lineInPolygonal(
   if (!preRings) {
     const aligned = alignAntimeridianPair(polygonal, linestring);
     if (aligned === null) return "outside";
-    geom = withoutBBox(aligned[0]);
+    const clean = filterValidPolygonal(withoutBBox(aligned[0]));
+    if (!clean) return "outside";
+    geom = clean;
     line = aligned[1];
   }
   const coords = line.coordinates;
@@ -1362,13 +1415,10 @@ function findRationalInteriorOnSlab(
   const edges: [number, number, number, number][] = [];
   let eXAll = Infinity;
   for (const ring of rings) {
-    if (ring.length < 4) continue;
+    if (!isFiniteRing(ring)) continue;
     for (let i = 0; i < ring.length - 1; i++) {
-      const a = ring[i];
-      const b = ring[i + 1];
-      if (!isFinitePos(a) || !isFinitePos(b)) continue;
-      const [x1, ey1] = a;
-      const [x2, ey2] = b;
+      const [x1, ey1] = ring[i];
+      const [x2, ey2] = ring[i + 1];
       if ((ey1 <= y0 && ey2 >= y1) || (ey2 <= y0 && ey1 >= y1)) {
         edges.push([x1, ey1, x2, ey2]);
         const [mx1, ex1] = floatToDyadic(x1);
@@ -1434,14 +1484,13 @@ function findPolygonInteriorPoint(
   polygon: Polygon
 ): Position | RationalPoint | null {
   const poly = withoutBBox(polygon);
-  const rings = poly.coordinates;
-  if (!rings.length || rings[0].length < 4) return null;
+  const rings = validatePolygonRings(poly.coordinates);
+  if (!rings) return null;
+  const cleanPoly: Polygon = { type: "Polygon", coordinates: rings };
   const ys: number[] = [];
   for (const ring of rings) {
-    if (ring.length < 4) continue;
     for (let i = 0; i < ring.length - 1; i++) {
-      const p = ring[i];
-      if (p.length >= 2 && Number.isFinite(p[1])) ys.push(p[1]);
+      ys.push(ring[i][1]);
     }
   }
   if (ys.length < 3) return null;
@@ -1461,13 +1510,9 @@ function findPolygonInteriorPoint(
     const xs: number[] = [];
     let validSlab = true;
     for (const ring of rings) {
-      if (ring.length < 4) continue;
       for (let i = 0; i < ring.length - 1; i++) {
-        const a = ring[i];
-        const b = ring[i + 1];
-        if (!isFinitePos(a) || !isFinitePos(b)) continue;
-        const [x1, ey1] = a;
-        const [x2, ey2] = b;
+        const [x1, ey1] = ring[i];
+        const [x2, ey2] = ring[i + 1];
         if ((ey1 < ym && ey2 > ym) || (ey2 < ym && ey1 > ym)) {
           const x = x1 + ((ym - ey1) / (ey2 - ey1)) * (x2 - x1);
           if (!Number.isFinite(x)) {
@@ -1492,7 +1537,7 @@ function findPolygonInteriorPoint(
       if (
         xm > xs[i] &&
         xm < xs[i + 1] &&
-        classifyPointInPolygonal([xm, ym], poly) > 0
+        classifyPointInPolygonal([xm, ym], cleanPoly) > 0
       ) {
         bestWidth = width;
         bestPoint = [xm, ym];
@@ -1502,7 +1547,7 @@ function findPolygonInteriorPoint(
   }
 
   for (const { y0, y1 } of gaps) {
-    const pt = findRationalInteriorOnSlab(y0, y1, rings, poly);
+    const pt = findRationalInteriorOnSlab(y0, y1, rings, cleanPoly);
     if (pt !== null) return pt;
   }
   return null;
@@ -1540,18 +1585,19 @@ function isPolyInPoly(
     return false;
   const aligned = alignAntimeridianPair(raw1, raw2, feature1);
   if (aligned === null) return false;
-  const poly1 = withoutBBox(aligned[0]);
-  const poly2 = withoutBBox(aligned[1]);
-  const rings1 = poly1.coordinates;
-  const rings2 = poly2.coordinates;
+  const rawPoly1 = withoutBBox(aligned[0]);
+  const rawPoly2 = withoutBBox(aligned[1]);
+  const rings1 = validatePolygonRings(rawPoly1.coordinates);
+  const rings2 = validatePolygonRings(rawPoly2.coordinates);
+  if (!rings1 || !rings2) return false;
+  const poly1: Polygon = { type: "Polygon", coordinates: rings1 };
+  const poly2: Polygon = { type: "Polygon", coordinates: rings2 };
   if (
-    !rings1.length ||
-    !rings2.length ||
-    rings1[0].length < 4 ||
-    rings2[0].length < 4 ||
     !doBBoxOverlap(
       calcBbox(poly1),
-      aligned[1] === raw2 ? (feature2Bbox ?? calcBbox(poly2)) : calcBbox(poly2)
+      aligned[1] === raw2 && rings2.length === rawPoly2.coordinates.length
+        ? (feature2Bbox ?? calcBbox(poly2))
+        : calcBbox(poly2)
     )
   ) {
     return false;

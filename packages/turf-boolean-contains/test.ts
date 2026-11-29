@@ -4002,3 +4002,470 @@ test("turf-boolean-contains -- RFC 7946 §3.1.9 antimeridian-split MultiPolygon 
 
   t.end();
 });
+
+test("turf-boolean-contains -- reject polygons with non-finite (NaN/Infinity) ring or hole vertices", (t) => {
+  const polyInf = polygon([
+    [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [Infinity, 10],
+      [0, 0],
+    ],
+  ]);
+  const polyNaN = polygon([
+    [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [NaN, 10],
+      [0, 0],
+    ],
+  ]);
+  const innerLine = lineString([
+    [1, 5],
+    [9, 5],
+  ]);
+  const innerPoly = polygon([
+    [
+      [0.5, 4],
+      [2, 4],
+      [2, 6],
+      [0.5, 6],
+      [0.5, 4],
+    ],
+  ]);
+
+  // 1. Polygon with Infinity vertex must not break ring closure and return true
+  t.false(
+    contains(polyInf, point([5, 5])),
+    "Polygon with Infinity vertex rejects interior Point([5, 5])"
+  );
+  t.false(
+    contains(polyInf, point([5, 0])),
+    "Polygon with Infinity vertex rejects Point on earlier finite edge"
+  );
+  t.false(
+    contains(polyInf, multiPoint([[5, 5]])),
+    "Polygon with Infinity vertex rejects MultiPoint([[5, 5]])"
+  );
+  t.false(
+    contains(polyInf, innerLine),
+    "Polygon with Infinity vertex rejects LineString"
+  );
+  t.false(
+    contains(polyInf, innerPoly),
+    "Polygon with Infinity vertex rejects Polygon"
+  );
+
+  // 2. Polygon with NaN vertex rejects Point, LineString, Polygon, MultiPolygon
+  t.false(
+    contains(polyNaN, point([5, 5])),
+    "Polygon with NaN vertex rejects Point([5, 5])"
+  );
+  t.false(
+    contains(polyNaN, innerLine),
+    "Polygon with NaN vertex rejects LineString([[1,5],[9,5]])"
+  );
+  t.false(
+    contains(polyNaN, innerPoly),
+    "Polygon with NaN vertex rejects Polygon([0.5..2, 4..6])"
+  );
+  t.false(
+    contains(polyNaN, multiPolygon([innerPoly.geometry.coordinates])),
+    "Polygon with NaN vertex rejects MultiPolygon"
+  );
+  t.false(
+    isPolyInPoly(polyNaN, innerPoly),
+    "isPolyInPoly directly rejects outer Polygon with NaN vertex"
+  );
+
+  // 3. Holed Polygon with NaN / ±Infinity in hole rejects entire polygon (no parity corruption, no silent hole drop)
+  const cleanOuter = [
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+  ];
+  const badHoles = [
+    {
+      label: "NaN hole",
+      hole: [
+        [3, 3],
+        [7, 3],
+        [7, 7],
+        [NaN, 7],
+        [3, 3],
+      ],
+    },
+    {
+      label: "Infinity hole",
+      hole: [
+        [3, 3],
+        [7, 3],
+        [7, 7],
+        [Infinity, 7],
+        [3, 3],
+      ],
+    },
+    {
+      label: "-Infinity hole",
+      hole: [
+        [3, 3],
+        [7, 3],
+        [7, 7],
+        [-Infinity, 7],
+        [3, 3],
+      ],
+    },
+    {
+      label: "NaN endpoint hole",
+      hole: [
+        [NaN, 3],
+        [7, 3],
+        [7, 7],
+        [3, 7],
+        [NaN, 3],
+      ],
+    },
+  ];
+  const cornerPoly = polygon([
+    [
+      [0.5, 0.5],
+      [2, 0.5],
+      [2, 2],
+      [0.5, 2],
+      [0.5, 0.5],
+    ],
+  ]);
+  for (const { label, hole } of badHoles) {
+    const holed: Polygon = { type: "Polygon", coordinates: [cleanOuter, hole] };
+    t.false(
+      contains(holed, point([1, 5])),
+      `Holed Polygon (${label}) rejects Point([1, 5])`
+    );
+    t.false(
+      contains(holed, point([5, 5])),
+      `Holed Polygon (${label}) rejects Point([5, 5])`
+    );
+    t.false(
+      contains(holed, point([8, 5])),
+      `Holed Polygon (${label}) rejects Point([8, 5])`
+    );
+    t.false(
+      contains(holed, point([1, 1])),
+      `Holed Polygon (${label}) rejects Point([1, 1])`
+    );
+    t.false(
+      contains(
+        holed,
+        lineString([
+          [1, 1],
+          [9, 1],
+        ])
+      ),
+      `Holed Polygon (${label}) rejects LineString([[1,1],[9,1]])`
+    );
+    t.false(
+      contains(holed, cornerPoly),
+      `Holed Polygon (${label}) rejects Polygon([0.5..2, 0.5..2])`
+    );
+  }
+
+  // 4. MultiPolygon with clean member + non-finite member keeps clean member valid and rejects bad member
+  const mpCleanAndInf = multiPolygon([
+    [cleanOuter],
+    [
+      [
+        [20, 0],
+        [30, 0],
+        [30, 10],
+        [Infinity, 10],
+        [20, 0],
+      ],
+    ],
+  ]);
+  const mpBadHoleThenClean = multiPolygon([
+    [
+      [
+        [20, 0],
+        [30, 0],
+        [30, 10],
+        [20, 10],
+        [20, 0],
+      ],
+      [
+        [23, 3],
+        [27, 3],
+        [27, 7],
+        [NaN, 7],
+        [23, 3],
+      ],
+    ],
+    [cleanOuter],
+  ]);
+  t.true(
+    contains(mpCleanAndInf, point([5, 5])),
+    "MP(clean + Inf member) still contains Point([5, 5]) in clean member"
+  );
+  t.false(
+    contains(mpCleanAndInf, point([25, 5])),
+    "MP(clean + Inf member) rejects Point([25, 5]) in Inf member"
+  );
+  t.true(
+    contains(mpCleanAndInf, innerLine),
+    "MP(clean + Inf member) still contains LineString in clean member"
+  );
+  t.false(
+    contains(
+      mpCleanAndInf,
+      lineString([
+        [21, 5],
+        [29, 5],
+      ])
+    ),
+    "MP(clean + Inf member) rejects LineString in Inf member"
+  );
+  t.true(
+    contains(mpCleanAndInf, multiLineString([innerLine.geometry.coordinates])),
+    "MP(clean + Inf member) still contains MultiLineString in clean member"
+  );
+  t.true(
+    contains(mpCleanAndInf, innerPoly),
+    "MP(clean + Inf member) still contains Polygon in clean member"
+  );
+  t.true(
+    contains(mpBadHoleThenClean, point([5, 5])),
+    "MP(NaN-hole member + clean member) still contains Point([5, 5]) in clean member"
+  );
+  t.false(
+    contains(mpBadHoleThenClean, point([21, 1])),
+    "MP(NaN-hole member + clean member) rejects Point([21, 1]) in NaN-hole member"
+  );
+
+  // 5. Clean outer Polygon rejects inner Polygon with NaN/Infinity in outer ring or hole
+  const cleanPoly = polygon([cleanOuter]);
+  t.false(
+    contains(
+      cleanPoly,
+      polygon([
+        [
+          [2, 2],
+          [8, 2],
+          [8, 8],
+          [NaN, 8],
+          [2, 2],
+        ],
+      ])
+    ),
+    "clean Polygon rejects inner Polygon with NaN outer vertex"
+  );
+  t.false(
+    contains(
+      cleanPoly,
+      polygon([
+        [
+          [1, 1],
+          [9, 1],
+          [9, 9],
+          [1, 9],
+          [1, 1],
+        ],
+        [
+          [3, 3],
+          [7, 3],
+          [7, 7],
+          [Infinity, 7],
+          [3, 3],
+        ],
+      ])
+    ),
+    "clean Polygon rejects inner Polygon with Infinity hole vertex"
+  );
+
+  // 6. Antimeridian-bbox Polygon with NaN vertex is rejected cleanly without stitching
+  const amBadPoly = polygon(
+    [
+      [
+        [170, -10],
+        [-170, -10],
+        [-170, 10],
+        [170, NaN],
+        [170, -10],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  t.false(
+    contains(amBadPoly, point([175, 0])),
+    "antimeridian-bbox Polygon with NaN vertex rejects Point([175, 0])"
+  );
+
+  // 7. Unclosed finite-endpoint ring (length >= 3) still preserves standard ring-closure Error
+  const unclosed3: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+      ],
+    ],
+  };
+  t.throws(
+    () => contains(unclosed3, point([5, 5])),
+    /First and last coordinates in a ring must be the same/,
+    "unclosed 3-vertex finite ring preserves standard ring-closure error"
+  );
+
+  // 8. Antimeridian MultiPolygon with clean Pacific member + NaN/Infinity member keeps AM alignment & seam stitching
+  const amMpCleanAndNaN = multiPolygon(
+    [
+      [
+        [
+          [170, -10],
+          [-170, -10],
+          [-170, 10],
+          [170, 10],
+          [170, -10],
+        ],
+      ],
+      [
+        [
+          [175, -5],
+          [176, -5],
+          [176, 5],
+          [NaN, 5],
+          [175, -5],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  t.false(
+    contains(amMpCleanAndNaN, point([0, 0])),
+    "AM MP(clean + NaN) rejects Prime Meridian Point([0, 0])"
+  );
+  t.false(
+    contains(
+      amMpCleanAndNaN,
+      lineString([
+        [0, 0],
+        [1, 0],
+      ])
+    ),
+    "AM MP(clean + NaN) rejects Prime Meridian LineString"
+  );
+  t.false(
+    contains(
+      amMpCleanAndNaN,
+      polygon([
+        [
+          [0, 0],
+          [1, 0],
+          [1, 1],
+          [0, 1],
+          [0, 0],
+        ],
+      ])
+    ),
+    "AM MP(clean + NaN) rejects Prime Meridian Polygon"
+  );
+  t.true(
+    contains(amMpCleanAndNaN, point([175, 0])),
+    "AM MP(clean + NaN) still contains Pacific Point([175, 0])"
+  );
+
+  const amSeamSplitPlusInf = multiPolygon(
+    [
+      [
+        [
+          [170, -10],
+          [180, -10],
+          [180, 10],
+          [170, 10],
+          [170, -10],
+        ],
+      ],
+      [
+        [
+          [-180, -10],
+          [-170, -10],
+          [-170, 10],
+          [-180, 10],
+          [-180, -10],
+        ],
+      ],
+      [
+        [
+          [175, -5],
+          [176, -5],
+          [176, 5],
+          [Infinity, 5],
+          [175, -5],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  t.true(
+    contains(amSeamSplitPlusInf, point([180, 0])),
+    "AM seam-split MP + Infinity member still stitches seam for Point([180, 0])"
+  );
+
+  // 9. Antimeridian Polygon with Bug 1E null hole (container or containee) does not throw TypeError
+  const amNullHole = {
+    type: "Polygon",
+    bbox: [170, -10, -170, 10],
+    coordinates: [
+      [
+        [170, -10],
+        [-170, -10],
+        [-170, 10],
+        [170, 10],
+        [170, -10],
+      ],
+      null,
+    ],
+  } as unknown as Polygon;
+  t.true(
+    contains(amNullHole, point([175, 0])),
+    "AM Polygon with null hole does not throw TypeError"
+  );
+  const amCleanPoly = polygon(
+    [
+      [
+        [170, -10],
+        [-170, -10],
+        [-170, 10],
+        [170, 10],
+        [170, -10],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  const innerNullHole = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [172, -2],
+        [174, -2],
+        [174, 2],
+        [172, 2],
+        [172, -2],
+      ],
+      null,
+    ],
+  } as unknown as Polygon;
+  t.true(
+    contains(amCleanPoly, innerNullHole),
+    "AM clean Polygon vs inner Polygon with null hole does not throw TypeError"
+  );
+
+  t.end();
+});
