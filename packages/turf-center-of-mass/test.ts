@@ -1025,3 +1025,275 @@ test("center-of-mass -- WGS84 decimal collinear polygons and holes", (t) => {
 
   t.end();
 });
+
+test("center-of-mass -- reject non-finite ±Infinity/NaN coordinates and bound near-100% hole cancellation", (t) => {
+  const assertFiniteError = (fn: () => unknown, label: string) => {
+    try {
+      fn();
+      t.fail(`${label} should throw clean domain Error`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      t.true(
+        err instanceof Error &&
+          !(err instanceof TypeError) &&
+          /finite/i.test(msg),
+        `${label} throws clean domain Error (not TypeError): ${msg}`
+      );
+    }
+  };
+
+  assertFiniteError(
+    () => centerOfMass(point([Number.POSITIVE_INFINITY, 0])),
+    "Point([Infinity, 0])"
+  );
+  assertFiniteError(
+    () => centerOfMass(point([Number.NEGATIVE_INFINITY, 0])),
+    "Point([-Infinity, 0])"
+  );
+  assertFiniteError(
+    () => centerOfMass({ type: "Point", coordinates: [Number.NaN, 0] }),
+    "Point([NaN, 0])"
+  );
+  assertFiniteError(
+    () => centerOfMass(point([1, 2, Number.POSITIVE_INFINITY])),
+    "Point([1, 2, Infinity])"
+  );
+  assertFiniteError(
+    () =>
+      centerOfMass(
+        lineString([
+          [0, 0],
+          [Number.POSITIVE_INFINITY, 0],
+        ])
+      ),
+    "LineString with Infinity"
+  );
+  assertFiniteError(
+    () =>
+      centerOfMass(
+        polygon([
+          [
+            [0, 0],
+            [1, 0],
+            [Number.POSITIVE_INFINITY, 1],
+            [0, 0],
+          ],
+        ])
+      ),
+    "Polygon with Infinity"
+  );
+  assertFiniteError(
+    () =>
+      centerOfMass(
+        polygon([
+          [
+            [0, 0],
+            [10, 0],
+            [10, 10],
+            [0, 10],
+            [0, 0],
+          ],
+          [
+            [1, 1],
+            [1, 5],
+            [Number.NEGATIVE_INFINITY, 5],
+            [1, 1],
+          ],
+        ])
+      ),
+    "Polygon with -Infinity in hole"
+  );
+  assertFiniteError(
+    () =>
+      centerOfMass(
+        multiPolygon([
+          [
+            [
+              [0, 0],
+              [2, 0],
+              [2, 2],
+              [0, 2],
+              [0, 0],
+            ],
+          ],
+          [
+            [
+              [Number.POSITIVE_INFINITY, 0],
+              [1, 0],
+              [1, 1],
+              [Number.POSITIVE_INFINITY, 0],
+            ],
+          ],
+        ])
+      ),
+    "MultiPolygon with valid member + Infinity member"
+  );
+  assertFiniteError(
+    () =>
+      centerOfMass(
+        featureCollection([point([Number.POSITIVE_INFINITY, 0]), point([1, 2])])
+      ),
+    "FeatureCollection with Infinity point + valid point"
+  );
+  assertFiniteError(
+    () =>
+      centerOfMass({
+        type: "Point",
+        coordinates: [1, 2, 3, Number.POSITIVE_INFINITY],
+      }),
+    "4D Point([1, 2, 3, Infinity])"
+  );
+  assertFiniteError(
+    () =>
+      centerOfMass({
+        type: "MultiPoint",
+        coordinates: [
+          [null as unknown as number, null as unknown as number, Infinity],
+          [1, 2],
+        ],
+      }),
+    "Malformed MultiPoint with non-finite z"
+  );
+
+  // Near-100% hole slivers (eps=1e-7..1e-12) must compute exact strip COM without cancellation overshoot or false fallback
+  for (const eps of [1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12]) {
+    const nearFullHole = polygon([
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+      [
+        [0, 0],
+        [0, 10],
+        [10 - eps, 10],
+        [10 - eps, 0],
+        [0, 0],
+      ],
+    ]);
+    const [sx, sy] = centerOfMass(nearFullHole).geometry.coordinates;
+    const expectedX = 10 - eps / 2;
+    t.true(
+      Math.abs(sx - expectedX) < 1e-12 && Math.abs(sy - 5) < 1e-12,
+      `near-100% hole sliver (eps=${eps}) matches exact strip COM [${expectedX}, 5] (got [${sx}, ${sy}])`
+    );
+    const [mx, my] = centerOfMass(
+      multiPolygon([nearFullHole.geometry.coordinates])
+    ).geometry.coordinates;
+    t.true(
+      Math.abs(mx - sx) < 1e-12 && Math.abs(my - sy) < 1e-12,
+      `Polygon/MultiPolygon parity on thin-strip sliver (eps=${eps})`
+    );
+  }
+
+  // Below COLLINEAR_EPS (eps=1e-13, 1e-14) falls back cleanly inside outer bbox [0, 10]^2
+  for (const eps of [1e-13, 1e-14]) {
+    const nearFullHole = polygon([
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+      [
+        [0, 0],
+        [0, 10],
+        [10 - eps, 10],
+        [10 - eps, 0],
+        [0, 0],
+      ],
+    ]);
+    const [sx, sy] = centerOfMass(nearFullHole).geometry.coordinates;
+    t.true(
+      Number.isFinite(sx) &&
+        Number.isFinite(sy) &&
+        sx >= 0 &&
+        sx <= 10 &&
+        sy >= 0 &&
+        sy <= 10,
+      `sub-threshold hole sliver (eps=${eps}) stays finite inside outer bbox [0,10]^2 (got [${sx}, ${sy}])`
+    );
+  }
+
+  // Dominant 10:1 holed thin-strip member in MultiPolygon must be retained accurately (no silent drop)
+  const x0 = -137.5;
+  const y0 = -20;
+  const stripEps = 1e-9;
+  const hx = x0 + 10 - stripEps;
+  const actualEps = x0 + 10 - hx;
+  const w2 = Math.sqrt(1e-9);
+  const actualW2 = 100 + w2 - 100;
+  const dominantMp = multiPolygon([
+    [
+      [
+        [x0, y0],
+        [x0 + 10, y0],
+        [x0 + 10, y0 + 10],
+        [x0, y0 + 10],
+        [x0, y0],
+      ],
+      [
+        [x0, y0],
+        [x0, y0 + 10],
+        [hx, y0 + 10],
+        [hx, y0],
+        [x0, y0],
+      ],
+    ],
+    [
+      [
+        [100, 100],
+        [100 + w2, 100],
+        [100 + w2, 100 + w2],
+        [100, 100 + w2],
+        [100, 100],
+      ],
+    ],
+  ]);
+  const [dmx, dmy] = centerOfMass(dominantMp).geometry.coordinates;
+  const a1 = 10 * actualEps;
+  const a2 = actualW2 * actualW2;
+  const expDmx =
+    (a1 * (x0 + 10 - actualEps / 2) + a2 * (100 + actualW2 / 2)) / (a1 + a2);
+  const expDmy = (a1 * (y0 + 5) + a2 * (100 + actualW2 / 2)) / (a1 + a2);
+  t.true(
+    Math.abs(dmx - expDmx) < 1e-11 && Math.abs(dmy - expDmy) < 1e-11,
+    `MultiPolygon retains 10:1 dominant thin-strip member (got [${dmx}, ${dmy}] vs [${expDmx}, ${expDmy}])`
+  );
+
+  // High-vertex-count hole at 1e305 coordinates must not overflow ringMean and silently drop the hole
+  const base = 1e305;
+  const span = 1e295;
+  const h = 1e-300;
+  const m0Ring: number[][] = [];
+  for (let i = 0; i < 1000; i++) m0Ring.push([-base, i * 1e-303]);
+  m0Ring.push([-base, 0]);
+  const outer1 = [
+    [base, 0],
+    [base + span, 0],
+    [base + span, h],
+    [base, h],
+    [base, 0],
+  ];
+  const hole1: number[][] = [];
+  for (let i = 0; i < 1000; i++) {
+    hole1.push([base + span * 0.5 + (span * 0.5 * i) / 999, 0]);
+  }
+  for (let i = 0; i < 1000; i++) {
+    hole1.push([base + span - (span * 0.5 * i) / 999, h]);
+  }
+  hole1.push(hole1[0]);
+  const [hx305] = centerOfMass(multiPolygon([[m0Ring], [outer1, hole1]]))
+    .geometry.coordinates;
+  const [noHx305] = centerOfMass(multiPolygon([[m0Ring], [outer1]])).geometry
+    .coordinates;
+  t.true(
+    hx305 !== noHx305 && Math.abs(hx305 - (base + span * 0.25)) < span * 1e-4,
+    `2000-vertex hole at 1e305 is preserved without ringMean overflow (got ${hx305} vs no-hole ${noHx305})`
+  );
+
+  t.end();
+});
