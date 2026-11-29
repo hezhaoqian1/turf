@@ -1297,3 +1297,222 @@ test("center-of-mass -- reject non-finite ±Infinity/NaN coordinates and bound n
 
   t.end();
 });
+
+test("center-of-mass -- preserve micro-scale holes, eccentric thin-strip DD centroids, and micro trapezoids", (t) => {
+  const sq = (x0: number, y0: number, s: number): number[][] => [
+    [x0, y0],
+    [x0 + s, y0],
+    [x0 + s, y0 + s],
+    [x0, y0 + s],
+    [x0, y0],
+  ];
+
+  // 1. Micro-scale holed squares at [170, 80] (49%, 36%, 21.8% area holes) must NOT silently drop holes
+  const cases = [
+    {
+      label: "49% area hole (os=1e-11, hs=7e-12 @ [170,80])",
+      os: 1e-11,
+      hs: 7e-12,
+      expected: [170.00000000000645, 80.00000000000644],
+    },
+    {
+      label: "36% area hole (os=1e-11, hs=6e-12 @ [170,80])",
+      os: 1e-11,
+      hs: 6e-12,
+      expected: [170.00000000000614, 80.00000000000612],
+    },
+    {
+      label: "21.8% area hole (os=1.5e-11, hs=7e-12 @ [170,80])",
+      os: 1.5e-11,
+      hs: 7e-12,
+      expected: [170.0000000000086, 80.00000000000861],
+    },
+  ];
+  for (const c of cases) {
+    const outer = sq(170, 80, c.os);
+    const hole = sq(170, 80, c.hs);
+    const holeCw = [...hole].reverse();
+    const unholed = centerOfMass(polygon([outer])).geometry.coordinates;
+    const [px, py] = centerOfMass(polygon([outer, hole])).geometry.coordinates;
+    const [pcwx, pcwy] = centerOfMass(polygon([outer, holeCw])).geometry
+      .coordinates;
+    const [mpx, mpy] = centerOfMass(multiPolygon([[outer, hole]])).geometry
+      .coordinates;
+    t.true(
+      (px !== unholed[0] || py !== unholed[1]) &&
+        Math.abs(px - c.expected[0]) < 1e-13 &&
+        Math.abs(py - c.expected[1]) < 1e-13,
+      `${c.label} preserves hole contribution (got [${px}, ${py}] vs expected [${c.expected[0]}, ${c.expected[1]}])`
+    );
+    t.true(
+      Math.abs(pcwx - px) < 1e-15 && Math.abs(pcwy - py) < 1e-15,
+      `${c.label} CW vs CCW hole parity`
+    );
+    t.true(
+      Math.abs(mpx - px) < 1e-15 && Math.abs(mpy - py) < 1e-15,
+      `${c.label} Polygon vs MultiPolygon parity`
+    );
+  }
+
+  // 2. Eccentric near-100% holes leaving thin strips must keep exact 16-digit DD COM (never 0.5-deg fallback)
+  const strip170Rings = [
+    [
+      [170, 80],
+      [171, 80],
+      [171, 81],
+      [170, 81],
+      [170, 80],
+    ],
+    [
+      [170, 80],
+      [171 - 1e-11, 80],
+      [171 - 1e-11, 81],
+      [170, 81],
+      [170, 80],
+    ],
+  ];
+  const [s170x, s170y] = centerOfMass(polygon(strip170Rings)).geometry
+    .coordinates;
+  t.true(
+    Math.abs(s170x - 170.999999999995) < 1e-12 &&
+      Math.abs(s170y - 80.5) < 1e-12,
+    `eccentric 1e-11 strip @ [170,80] Polygon yields exact [170.999999999995, 80.5] (got [${s170x}, ${s170y}])`
+  );
+  const [mp170x, mp170y] = centerOfMass(multiPolygon([strip170Rings])).geometry
+    .coordinates;
+  t.true(
+    Math.abs(mp170x - 170.999999999995) < 1e-12 &&
+      Math.abs(mp170y - 80.5) < 1e-12,
+    `eccentric 1e-11 strip @ [170,80] MultiPolygon yields exact [170.999999999995, 80.5] (got [${mp170x}, ${mp170y}])`
+  );
+
+  const strip0Rings = [
+    [
+      [0, 0],
+      [1, 0],
+      [1, 1],
+      [0, 1],
+      [0, 0],
+    ],
+    [
+      [0, 0],
+      [1 - 1e-14, 0],
+      [1 - 1e-14, 1],
+      [0, 1],
+      [0, 0],
+    ],
+  ];
+  const [s0x, s0y] = centerOfMass(polygon(strip0Rings)).geometry.coordinates;
+  t.true(
+    Math.abs(s0x - 0.999999999999995) < 1e-12 && Math.abs(s0y - 0.5) < 1e-12,
+    `eccentric 1e-14 strip @ [0,0] Polygon yields exact [0.999999999999995, 0.5] (got [${s0x}, ${s0y}])`
+  );
+  const [mp0x, mp0y] = centerOfMass(multiPolygon([strip0Rings])).geometry
+    .coordinates;
+  t.true(
+    Math.abs(mp0x - 0.999999999999995) < 1e-12 && Math.abs(mp0y - 0.5) < 1e-12,
+    `eccentric 1e-14 strip @ [0,0] MultiPolygon yields exact [0.999999999999995, 0.5] (got [${mp0x}, ${mp0y}])`
+  );
+
+  // 3. Single-ring 1e-12 trapezoid at [100, 50] computes area COM instead of vertex centroid fallback
+  const microTrap = polygon([
+    [
+      [100, 50],
+      [100 + 1e-12, 50],
+      [100 + 1e-12, 50 + 2e-12],
+      [100, 50 + 1e-12],
+      [100, 50],
+    ],
+  ]);
+  const [tx, ty] = centerOfMass(microTrap).geometry.coordinates;
+  const [cx, cy] = centroid(microTrap).geometry.coordinates;
+  t.true(
+    tx !== cx &&
+      ty !== cy &&
+      Math.abs(tx - 100.00000000000055) < 2e-14 &&
+      Math.abs(ty - 50.000000000000774) < 2e-14,
+    `single-ring 1e-12 trapezoid @ [100,50] yields area COM [100.00000000000055, 50.000000000000774] (got [${tx}, ${ty}])`
+  );
+
+  // 4. Non-regression: coincident rotated hole at [170, 80] and collinear outer+hole still fall back cleanly
+  const coincident170 = polygon([
+    [
+      [170.1, 80.2],
+      [180.3, 80.7],
+      [175.9, 88.3],
+      [170.1, 80.2],
+    ],
+    [
+      [180.3, 80.7],
+      [175.9, 88.3],
+      [170.1, 80.2],
+      [180.3, 80.7],
+    ],
+  ]);
+  t.deepEqual(
+    centerOfMass(coincident170),
+    centroid(coincident170),
+    "coincident rotated hole at [170, 80] falls back cleanly to centroid"
+  );
+
+  const sfCollinear = [
+    [-122.44, 37.75],
+    [-122.43, 37.76],
+    [-122.42, 37.77],
+    [-122.41, 37.78],
+    [-122.4, 37.79],
+    [-122.44, 37.75],
+  ];
+  const holedCollinearOuter = polygon([sfCollinear, sfCollinear]);
+  t.deepEqual(
+    centerOfMass(holedCollinearOuter),
+    centroid(holedCollinearOuter),
+    "holed polygon with decimal-collinear outer ring falls back cleanly to centroid"
+  );
+
+  // Pure-decimal 100%-tiled 2-hole quad & subdivided coincident hole must fall back cleanly (no 34.9-deg blowup)
+  const qA = [170.1, 80.1];
+  const qB = [171.1, 80.2];
+  const qC = [171.3, 81.9];
+  const qD = [170.3, 81.1];
+  const qM1 = [170.6, 80.15];
+  const qM2 = [171.2, 81.82];
+  const tiledDecimalQuad = polygon([
+    [qA, qB, qC, qD, qA],
+    [qA, qM1, qM2, qD, qA],
+    [qM1, qB, qC, qM2, qM1],
+  ]);
+  t.deepEqual(
+    centerOfMass(tiledDecimalQuad),
+    centroid(tiledDecimalQuad),
+    "pure-decimal 100%-tiled 2-hole quad falls back cleanly to centroid"
+  );
+  const subdividedCoincident = polygon([
+    [qA, qB, qC, qD, qA],
+    [qA, qM1, qB, qC, qM2, qD, qA],
+  ]);
+  t.deepEqual(
+    centerOfMass(subdividedCoincident),
+    centroid(subdividedCoincident),
+    "pure-decimal 1-hole subdivided coincident quad falls back cleanly to centroid"
+  );
+  const mpUnpoisoned = multiPolygon([
+    subdividedCoincident.geometry.coordinates,
+    [
+      [
+        [10, 10],
+        [10 + 1e-8, 10],
+        [10 + 1e-8, 10 + 1e-8],
+        [10, 10 + 1e-8],
+        [10, 10],
+      ],
+    ],
+  ]);
+  const [upx, upy] = centerOfMass(mpUnpoisoned).geometry.coordinates;
+  t.true(
+    Math.abs(upx - (10 + 5e-9)) < 1e-12 && Math.abs(upy - (10 + 5e-9)) < 1e-12,
+    `zero-area subdivided decimal member does not poison 1e-8 MultiPolygon island (got [${upx}, ${upy}])`
+  );
+
+  t.end();
+});
