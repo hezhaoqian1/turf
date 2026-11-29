@@ -1754,3 +1754,323 @@ def test_audit_o7_reference_kinks_dup_vertex_and_boolean_valid_nested_gc() -> No
         TurfResult(ok=False, error="nested GC not supported", error_type="Error"),
     )
     assert ev_rejected_err.verdict == Verdict.EXPECTED_MODEL_DIFF
+
+
+def test_finding1_buffer_longitude_invariant_hemisphere_overflow_and_spherical_winding() -> None:
+    """Finding 1: longitude-invariant hemisphere overflow & antimeridian/polar spherical winding."""
+    from oracles import _aeqd_forward, _aeqd_inverse, _bbox_center, _check_rfc7946_winding, to_shapely
+    from shapely.geometry import LineString as ShpLineString
+    from shapely.geometry import Point as ShpPoint
+    from shapely.geometry import Polygon as ShpPolygon
+    from shapely.geometry.polygon import orient as shapely_orient
+
+    def make_rect(lon0: float, half_w: float, half_h: float) -> dict:
+        return polygon_geom(
+            [
+                [
+                    [lon0 - half_w, -half_h],
+                    [lon0 + half_w, -half_h],
+                    [lon0 + half_w, half_h],
+                    [lon0 - half_w, half_h],
+                    [lon0 - half_w, -half_h],
+                ]
+            ]
+        )
+
+    def synth_aeqd_buffer(geom_dict: dict, rad_km: float, steps: int = 16, cw: bool = False) -> dict:
+        orig = to_shapely(geom_dict)
+        lon0, lat0 = _bbox_center(orig)
+        if isinstance(orig, ShpPoint):
+            proj_geom = ShpPoint(_aeqd_forward(float(orig.x), float(orig.y), lon0, lat0))
+        elif isinstance(orig, ShpLineString):
+            proj_geom = ShpLineString([_aeqd_forward(float(x), float(y), lon0, lat0) for x, y in orig.coords])
+        else:
+            assert isinstance(orig, ShpPolygon)
+            proj_geom = ShpPolygon(
+                [_aeqd_forward(float(x), float(y), lon0, lat0) for x, y in orig.exterior.coords]
+            )
+        pbuf = shapely_orient(proj_geom.buffer(rad_km * 1000.0, quad_segs=steps), sign=1.0)
+        ring = [list(_aeqd_inverse(float(x), float(y), lon0, lat0)) for x, y, *_ in pbuf.exterior.coords]
+        if cw:
+            ring.reverse()
+        return feature(polygon_geom([ring]))
+
+    all_lons = [-180.0, -135.0, -90.0, -45.0, 0.0, 10.0, 45.0, 60.0, 90.0, 135.0, 179.0]
+
+    # 1. sq60_lon0_r9500 (steps=16 & 64), sq20_r9500, and rect120_r8000 (incl. lon0=60) across ALL longitudes:
+    #    - Any returned geometry MUST be flagged SUSPECTED_TURF_BUG (with spherical winding violation)
+    #    - Returning UNDEFINED MUST PASS at every longitude shift
+    for steps in (16, 64):
+        sq60_lon0 = make_rect(0.0, 30.0, 30.0)
+        corrupted_sq60 = synth_aeqd_buffer(sq60_lon0, 9500.0, steps=steps)
+        ev_bad = evaluate_buffer(
+            {"geom": sq60_lon0, "radius": 9500.0, "units": "kilometers", "steps": steps},
+            TurfResult(ok=True, result=corrupted_sq60),
+        )
+        assert ev_bad.verdict == Verdict.SUSPECTED_TURF_BUG, f"sq60 steps={steps} slipped: {ev_bad.summary}"
+        assert "winding" in ev_bad.summary.lower()
+
+        ev_undef = evaluate_buffer(
+            {"geom": sq60_lon0, "radius": 9500.0, "units": "kilometers", "steps": steps},
+            TurfResult(ok=True, result=UNDEFINED),
+        )
+        assert ev_undef.verdict == Verdict.PASS, f"sq60 steps={steps} undef failed: {ev_undef.summary}"
+
+    for label, hw, hh, rad in [
+        ("sq60_r9500", 30.0, 30.0, 9500.0),
+        ("sq20_r9500", 10.0, 10.0, 9500.0),
+        ("rect120_r8000", 60.0, 10.0, 8000.0),
+        ("sq0.4_r10000_coarse", 0.2, 0.2, 10000.0),
+    ]:
+        steps = 8 if label == "sq0.4_r10000_coarse" else 16
+        for lon0 in all_lons:
+            geom = make_rect(lon0, hw, hh)
+            ev_u = evaluate_buffer(
+                {"geom": geom, "radius": rad, "units": "kilometers", "steps": steps},
+                TurfResult(ok=True, result=UNDEFINED),
+            )
+            assert ev_u.verdict == Verdict.PASS, f"{label} lon0={lon0} UNDEFINED failed: {ev_u.summary}"
+
+            corrupted = synth_aeqd_buffer(geom, rad, steps=steps)
+            ev_c = evaluate_buffer(
+                {"geom": geom, "radius": rad, "units": "kilometers", "steps": steps},
+                TurfResult(ok=True, result=corrupted),
+            )
+            assert ev_c.verdict == Verdict.SUSPECTED_TURF_BUG, (
+                f"{label} lon0={lon0} corrupted geom slipped: {ev_c.summary}"
+            )
+
+    # 2. Standalone _check_rfc7946_winding catches antimeridian-crossing overflow & reversed polar/AM rings,
+    #    while accepting valid CCW antimeridian and polar rings
+    sq60_bad = synth_aeqd_buffer(make_rect(0.0, 30.0, 30.0), 9500.0, steps=16)
+    rect120_bad = synth_aeqd_buffer(make_rect(60.0, 60.0, 10.0), 8000.0, steps=16)
+    assert _check_rfc7946_winding(sq60_bad) is not None
+    assert _check_rfc7946_winding(rect120_bad) is not None
+
+    am_ccw = synth_aeqd_buffer(point_geom(179.9, 0.0), 500.0, steps=16, cw=False)
+    am_cw = synth_aeqd_buffer(point_geom(179.9, 0.0), 500.0, steps=16, cw=True)
+    assert _check_rfc7946_winding(am_ccw) is None
+    assert _check_rfc7946_winding(am_cw) is not None
+
+    np_ccw = synth_aeqd_buffer(point_geom(0.0, 89.0), 500.0, steps=16, cw=False)
+    np_cw = synth_aeqd_buffer(point_geom(0.0, 89.0), 500.0, steps=16, cw=True)
+    assert _check_rfc7946_winding(np_ccw) is None
+    assert _check_rfc7946_winding(np_cw) is not None
+
+    sp_ccw = synth_aeqd_buffer(point_geom(0.0, -89.0), 500.0, steps=16, cw=False)
+    sp_cw = synth_aeqd_buffer(point_geom(0.0, -89.0), 500.0, steps=16, cw=True)
+    assert _check_rfc7946_winding(sp_ccw) is None
+    assert _check_rfc7946_winding(sp_cw) is not None
+
+    # Antimeridian and polar holes: CW hole passes, CCW hole caught
+    am_outer_ring = synth_aeqd_buffer(point_geom(179.9, 0.0), 500.0, steps=16, cw=False)["geometry"]["coordinates"][0]
+    am_hole_cw = synth_aeqd_buffer(point_geom(179.9, 0.0), 100.0, steps=16, cw=True)["geometry"]["coordinates"][0]
+    am_hole_ccw = list(reversed(am_hole_cw))
+    assert _check_rfc7946_winding(feature(polygon_geom([am_outer_ring, am_hole_cw]))) is None
+    assert _check_rfc7946_winding(feature(polygon_geom([am_outer_ring, am_hole_ccw]))) is not None
+
+    # 3. Valid wide LineString [-120..120] + 10 km stays PASS in evaluate_buffer
+    wide_line = linestring_geom([[-120.0, 0.0], [120.0, 0.0]])
+    wide_line_buf = synth_aeqd_buffer(wide_line, 10.0, steps=8, cw=False)
+    ev_wl_ok = evaluate_buffer(
+        {"geom": wide_line, "radius": 10.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=wide_line_buf),
+    )
+    assert ev_wl_ok.verdict == Verdict.PASS, f"wideLine valid buffer failed: {ev_wl_ok.summary}"
+
+    ev_wl_undef = evaluate_buffer(
+        {"geom": wide_line, "radius": 10.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=UNDEFINED),
+    )
+    assert ev_wl_undef.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # 4. Blocker 1: Long AEQD edges (< 2*pi sr) must remain PASS (not falsely rejected as overflow)
+    long_edge_cases = [
+        ("line80_4000", linestring_geom([[-80.0, 0.0], [80.0, 0.0]]), 4000.0),
+        (
+            "rect160x40_2000",
+            polygon_geom([[[-80.0, -20.0], [80.0, -20.0], [80.0, 20.0], [-80.0, 20.0], [-80.0, -20.0]]]),
+            2000.0,
+        ),
+        (
+            "rect160x10_3500",
+            polygon_geom([[[-80.0, -5.0], [80.0, -5.0], [80.0, 5.0], [-80.0, 5.0], [-80.0, -5.0]]]),
+            3500.0,
+        ),
+        (
+            "poly200x80_0",
+            polygon_geom([[[-100.0, -40.0], [100.0, -40.0], [100.0, 40.0], [-100.0, 40.0], [-100.0, -40.0]]]),
+            0.0,
+        ),
+        (
+            "poly200x80_-500",
+            polygon_geom([[[-100.0, -40.0], [100.0, -40.0], [100.0, 40.0], [-100.0, 40.0], [-100.0, -40.0]]]),
+            -500.0,
+        ),
+        ("line90_6000", linestring_geom([[-90.0, 0.0], [90.0, 0.0]]), 6000.0),
+    ]
+    for label, geom, rad_km in long_edge_cases:
+        out = synth_aeqd_buffer(geom, rad_km, steps=8, cw=False)
+        ev_ok = evaluate_buffer(
+            {"geom": geom, "radius": rad_km, "units": "kilometers", "steps": 8},
+            TurfResult(ok=True, result=out),
+        )
+        assert ev_ok.verdict == Verdict.PASS, f"Blocker 1 {label} failed: {ev_ok.summary}"
+        ev_u = evaluate_buffer(
+            {"geom": geom, "radius": rad_km, "units": "kilometers", "steps": 8},
+            TurfResult(ok=True, result=UNDEFINED),
+        )
+        assert ev_u.verdict == Verdict.SUSPECTED_TURF_BUG, f"Blocker 1 {label} UNDEFINED slipped"
+
+    # 5. Blocker 2: Exact 2D AEQD bipolar boundary check (no ~9 m dead zone near opposite pole)
+    touch_lat = 90.0 - (1_000_000.0 / TURF_EARTH_RADIUS_M) * 180.0 / math.pi
+    near_np_valid = linestring_geom([[0.0, -89.0], [0.0, touch_lat - 1e-5]])
+    near_np_valid_buf = synth_aeqd_buffer(near_np_valid, 1000.0, steps=16, cw=False)
+    lon0_v, lat0_v = _bbox_center(to_shapely(near_np_valid))
+    ev_np_valid_u = evaluate_buffer(
+        {"geom": near_np_valid, "radius": 1000.0, "units": "kilometers", "steps": 16},
+        TurfResult(ok=True, result=UNDEFINED),
+    )
+    assert ev_np_valid_u.verdict == Verdict.SUSPECTED_TURF_BUG, (
+        f"Blocker 2 touchLat-1e-5 falsely treated as out-of-domain: {ev_np_valid_u.summary}"
+    )
+    assert not ev_np_valid_u.metrics.get("out_of_domain", False)
+    assert _check_rfc7946_winding(near_np_valid_buf) is None
+    assert _check_rfc7946_winding(near_np_valid_buf, lon0=lon0_v, lat0=lat0_v) is None
+
+    near_np_bipolar = linestring_geom([[0.0, -89.0], [0.0, touch_lat + 1e-5]])
+    lon0_b, lat0_b = _bbox_center(to_shapely(near_np_bipolar))
+    ev_np_bip_u = evaluate_buffer(
+        {"geom": near_np_bipolar, "radius": 1000.0, "units": "kilometers", "steps": 16},
+        TurfResult(ok=True, result=UNDEFINED),
+    )
+    assert ev_np_bip_u.verdict == Verdict.PASS, f"Blocker 2 touchLat+1e-5 UNDEFINED failed: {ev_np_bip_u.summary}"
+    assert ev_np_bip_u.metrics.get("out_of_domain") is True
+    near_np_bip_bad = synth_aeqd_buffer(near_np_bipolar, 1000.0, steps=16, cw=False)
+    ev_np_bip_bad = evaluate_buffer(
+        {"geom": near_np_bipolar, "radius": 1000.0, "units": "kilometers", "steps": 16},
+        TurfResult(ok=True, result=near_np_bip_bad),
+    )
+    assert ev_np_bip_bad.verdict == Verdict.SUSPECTED_TURF_BUG
+    assert "winding" in ev_np_bip_bad.summary.lower()
+    assert _check_rfc7946_winding(near_np_bip_bad) is not None
+    assert _check_rfc7946_winding(near_np_bip_bad, lon0=lon0_b, lat0=lat0_b) is not None
+
+    # 6. Blocker 3: Shifted-Stokes precision, tiny CW AM rings/holes, and standalone wide lines
+    from oracles import _aeqd_ring_spherical_area
+
+    for r_m in (0.01, 0.001):
+        p_local = shapely_orient(ShpPoint(0.0, 0.0).buffer(r_m, quad_segs=16), sign=1.0)
+        ll = [_aeqd_inverse(float(x), float(y), 150.0, 30.0) for x, y in p_local.exterior.coords]
+        proj_00 = [_aeqd_forward(lon, lat, 0.0, 0.0) for lon, lat in ll]
+        sph_area = _aeqd_ring_spherical_area(proj_00)
+        expected_sr = (32.0 * math.sin(2.0 * math.pi / 64.0)) * (r_m / TURF_EARTH_RADIUS_M) ** 2
+        assert sph_area > 0.0 and abs(sph_area - expected_sr) / expected_sr < 1e-5, (
+            f"Shifted-Stokes off-axis r={r_m}m mismatch: got {sph_area:.6e}, expected {expected_sr:.6e}"
+        )
+
+    for r_m in (100.0, 50.0, 10.0, 1.0):
+        cw_am_near = synth_aeqd_buffer(point_geom(179.9995, 0.0), r_m / 1000.0, steps=16, cw=True)
+        assert _check_rfc7946_winding(cw_am_near) is not None, f"standalone missed CW AM r={r_m}m"
+        assert _check_rfc7946_winding(cw_am_near, lon0=85.0, lat0=0.0) is not None, (
+            f"projected missed CW AM r={r_m}m"
+        )
+        cw_am_cross = synth_aeqd_buffer(point_geom(180.0, 0.0), r_m / 1000.0, steps=16, cw=True)
+        assert _check_rfc7946_winding(cw_am_cross) is not None, f"standalone missed crossing CW AM r={r_m}m"
+        assert _check_rfc7946_winding(cw_am_cross, lon0=85.0, lat0=0.0) is not None, (
+            f"projected missed crossing CW AM r={r_m}m"
+        )
+        # Tiny CCW antimeridian hole must also be caught in standalone & projected modes
+        tiny_am_ccw_hole = synth_aeqd_buffer(point_geom(180.0, 0.0), r_m / 1000.0, steps=16, cw=False)["geometry"]["coordinates"][0]
+        holed_am_bad = feature(polygon_geom([am_outer_ring, tiny_am_ccw_hole]))
+        assert _check_rfc7946_winding(holed_am_bad) is not None
+        assert _check_rfc7946_winding(holed_am_bad, lon0=85.0, lat0=0.0) is not None
+
+    for w in (90.0, 120.0, 179.0):
+        wl_buf = synth_aeqd_buffer(linestring_geom([[-w, 0.0], [w, 0.0]]), 10.0, steps=8, cw=False)
+        assert _check_rfc7946_winding(wl_buf) is None, f"standalone falsely flagged wide line [-{w}..{w}]+10km"
+        wl_buf_cw = synth_aeqd_buffer(linestring_geom([[-w, 0.0], [w, 0.0]]), 10.0, steps=8, cw=True)
+        assert _check_rfc7946_winding(wl_buf_cw) is not None, f"standalone missed CW wide line [-{w}..{w}]+10km"
+
+
+def test_finding1_standalone_polar_nearer_pole_winding() -> None:
+    """Round-2 Bug 1: standalone polar winding uses nearer pole so coarse CW polar rings/holes cannot mask via antipodal bowing."""
+    from oracles import _aeqd_forward, _aeqd_inverse, _check_rfc7946_winding
+    from shapely.geometry import LineString as ShpLineString
+    from shapely.geometry import Point as ShpPoint
+    from shapely.geometry.polygon import orient as shapely_orient
+
+    def synth_pole_buf(lat0: float, rad_km: float, steps: int, cw: bool) -> dict:
+        pbuf = shapely_orient(ShpPoint(0.0, 0.0).buffer(rad_km * 1000.0, quad_segs=steps), sign=1.0)
+        ring = [list(_aeqd_inverse(float(x), float(y), 0.0, lat0)) for x, y in pbuf.exterior.coords]
+        if cw:
+            ring.reverse()
+        return feature(polygon_geom([ring]))
+
+    # 1. Coarse CW polar buffers (point([0, +/-90]) at r=8000,8500,8900km steps=1 & r=9500km steps=2)
+    for lat0 in (90.0, -90.0):
+        for rad_km, steps in ((8000.0, 1), (8500.0, 1), (8900.0, 1), (9500.0, 2)):
+            bad_cw = synth_pole_buf(lat0, rad_km, steps, cw=True)
+            good_ccw = synth_pole_buf(lat0, rad_km, steps, cw=False)
+            assert _check_rfc7946_winding(bad_cw) is not None, (
+                f"standalone missed CW polar buffer lat0={lat0} r={rad_km} steps={steps}"
+            )
+            assert _check_rfc7946_winding(good_ccw) is None, (
+                f"standalone falsely flagged valid CCW polar buffer lat0={lat0} r={rad_km} steps={steps}"
+            )
+
+    # 2. CW North Polar triangle at lat = +50 deg (and South Polar mirror at -50 deg)
+    np_tri_cw = [[180.0, 50.0], [60.0, 50.0], [-60.0, 50.0], [180.0, 50.0]]
+    np_tri_ccw = list(reversed(np_tri_cw))
+    assert _check_rfc7946_winding(feature(polygon_geom([np_tri_cw]))) is not None
+    assert _check_rfc7946_winding(feature(polygon_geom([np_tri_ccw]))) is None
+
+    sp_tri_cw = [[180.0, -50.0], [-60.0, -50.0], [60.0, -50.0], [180.0, -50.0]]
+    sp_tri_ccw = list(reversed(sp_tri_cw))
+    assert _check_rfc7946_winding(feature(polygon_geom([sp_tri_cw]))) is not None
+    assert _check_rfc7946_winding(feature(polygon_geom([sp_tri_ccw]))) is None
+
+    # 3. Invalid CCW polar holes (n=3 at lat=40,20 and n=4 at lat=20) vs valid CW holes
+    outer_np = [[-180.0 + 360.0 * k / 16.0, 10.0] for k in range(16)] + [[-180.0, 10.0]]
+    for n, lat in ((3, 40.0), (3, 20.0), (4, 20.0)):
+        lons = [-180.0 + 360.0 * k / n for k in range(n)] + [-180.0]
+        bad_ccw_hole = [[lon, lat] for lon in lons]
+        good_cw_hole = list(reversed(bad_ccw_hole))
+        assert _check_rfc7946_winding(feature(polygon_geom([outer_np, bad_ccw_hole]))) is not None, (
+            f"standalone missed invalid CCW polar hole n={n} lat={lat}"
+        )
+        assert _check_rfc7946_winding(feature(polygon_geom([outer_np, good_cw_hole]))) is None, (
+            f"standalone falsely flagged valid CW polar hole n={n} lat={lat}"
+        )
+
+    outer_sp = list(reversed([[-180.0 + 360.0 * k / 16.0, -10.0] for k in range(16)] + [[-180.0, -10.0]]))
+    for n, lat in ((3, -40.0), (3, -20.0), (4, -20.0)):
+        lons = [-180.0 + 360.0 * k / n for k in range(n)] + [-180.0]
+        good_cw_sp_hole = [[lon, lat] for lon in lons]
+        bad_ccw_sp_hole = list(reversed(good_cw_sp_hole))
+        assert _check_rfc7946_winding(feature(polygon_geom([outer_sp, bad_ccw_sp_hole]))) is not None
+        assert _check_rfc7946_winding(feature(polygon_geom([outer_sp, good_cw_sp_hole]))) is None
+
+    # 4. Bipolar symmetric straddling rings (both capsule and diamond, both orientations) -> caught
+    bip_line = ShpLineString([_aeqd_forward(90.0, -89.0, 90.0, 0.0), _aeqd_forward(90.0, 89.0, 90.0, 0.0)])
+    bip_proj = shapely_orient(bip_line.buffer(1_000_000.0, quad_segs=16), sign=1.0)
+    bip_ring = [list(_aeqd_inverse(float(x), float(y), 90.0, 0.0)) for x, y in bip_proj.exterior.coords]
+    assert _check_rfc7946_winding(feature(polygon_geom([bip_ring]))) is not None
+    assert _check_rfc7946_winding(feature(polygon_geom([list(reversed(bip_ring))]))) is not None
+
+    bip_diamond = [[-90.0, 0.0], [0.0, -80.0], [90.0, 0.0], [180.0, 80.0], [-90.0, 0.0]]
+    assert _check_rfc7946_winding(feature(polygon_geom([bip_diamond]))) is not None
+    assert _check_rfc7946_winding(feature(polygon_geom([list(reversed(bip_diamond))]))) is not None
+
+    # 5. Purely equatorial rings (valid in both hemisphere orientations; double-wound rejected) & degenerate poles
+    eq_tri = [[0.0, 0.0], [120.0, 0.0], [-120.0, 0.0], [0.0, 0.0]]
+    assert _check_rfc7946_winding(feature(polygon_geom([eq_tri]))) is None
+    assert _check_rfc7946_winding(feature(polygon_geom([list(reversed(eq_tri))]))) is None
+
+    eq_double = [[-180.0 + 45.0 * k, 0.0] for k in range(8)] * 2 + [[-180.0, 0.0]]
+    assert _check_rfc7946_winding(feature(polygon_geom([eq_double]))) is not None
+    assert _check_rfc7946_winding(feature(polygon_geom([list(reversed(eq_double))]))) is not None
+
+    for pole_lat in (90.0, -90.0):
+        degen = [[-170.0, pole_lat], [0.0, pole_lat], [170.0, pole_lat], [-170.0, pole_lat]]
+        assert _check_rfc7946_winding(feature(polygon_geom([degen]))) is None

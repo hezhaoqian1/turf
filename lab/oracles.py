@@ -1197,22 +1197,354 @@ def _ring_max_lon_jump_single(ring: list[list[float]]) -> float:
     return max_jump
 
 
-def _check_rfc7946_winding(geojson: Any) -> str | None:
-    """Verify RFC 7946 section 3.1.6 winding (outer CCW, holes CW) on non-antimeridian rings."""
+_GL5_NODES = (
+    0.046910077030668004,
+    0.23076534494715845,
+    0.5,
+    0.7692346550528415,
+    0.953089922969332,
+)
+_GL5_WEIGHTS = (
+    0.11846344252809454,
+    0.23931433524968324,
+    0.28444444444444444,
+    0.23931433524968324,
+    0.11846344252809454,
+)
+_POLE_BOUNDARY_EPS = 1e-12
+
+
+def _aeqd_area_weight(rho2: float) -> float:
+    """Smooth spherical area weight (1 - cos(rho)) / rho^2 on the AEQD open disk."""
+    if rho2 < 1e-8:
+        return 0.5 - rho2 / 24.0 + (rho2 * rho2) / 720.0
+    rho = math.sqrt(rho2)
+    half_sin = math.sin(0.5 * rho)
+    return (2.0 * half_sin * half_sin) / rho2
+
+
+def _aeqd_ring_spherical_area(aeqd_ring: list[tuple[float, float]]) -> float:
+    """Exact signed spherical solid angle (sr) of a math-AEQD ring via shifted Stokes' theorem."""
+    if len(aeqd_ring) < 4:
+        return 0.0
+    inv_r = 1.0 / TURF_EARTH_RADIUS_M
+    x0, y0 = aeqd_ring[0]
+    rx0 = x0 * inv_r
+    ry0 = y0 * inv_r
+    w0 = _aeqd_area_weight(rx0 * rx0 + ry0 * ry0)
+    total = 0.0
+    for i in range(len(aeqd_ring) - 1):
+        u1 = (aeqd_ring[i][0] - x0) * inv_r
+        v1 = (aeqd_ring[i][1] - y0) * inv_r
+        u2 = (aeqd_ring[i + 1][0] - x0) * inv_r
+        v2 = (aeqd_ring[i + 1][1] - y0) * inv_r
+        cross_local = u1 * v2 - v1 * u2
+        cross_shift = rx0 * (v2 - v1) - ry0 * (u2 - u1)
+        if cross_local == 0.0 and cross_shift == 0.0:
+            continue
+        du = u2 - u1
+        dv = v2 - v1
+        avg_w = 0.0
+        avg_dw = 0.0
+        for t, w in zip(_GL5_NODES, _GL5_WEIGHTS):
+            rx = rx0 + u1 + du * t
+            ry = ry0 + v1 + dv * t
+            wt = _aeqd_area_weight(rx * rx + ry * ry)
+            avg_w += w * wt
+            avg_dw += w * (wt - w0)
+        total += cross_local * avg_w + cross_shift * avg_dw
+    return total
+
+
+def _point_strictly_in_ring_2d(
+    px: float, py: float, ring_rad: list[tuple[float, float]]
+) -> bool:
+    eps2 = _POLE_BOUNDARY_EPS * _POLE_BOUNDARY_EPS
+    winding = 0
+    for i in range(len(ring_rad) - 1):
+        x1, y1 = ring_rad[i]
+        x2, y2 = ring_rad[i + 1]
+        dx = x2 - x1
+        dy = y2 - y1
+        len2 = dx * dx + dy * dy
+        if len2 == 0.0:
+            ex = px - x1
+            ey = py - y1
+            d2 = ex * ex + ey * ey
+        else:
+            t = ((px - x1) * dx + (py - y1) * dy) / len2
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+            ex = px - (x1 + t * dx)
+            ey = py - (y1 + t * dy)
+            d2 = ex * ex + ey * ey
+        if d2 <= eps2:
+            return False
+        cross = dx * (py - y1) - (px - x1) * dy
+        if y1 <= py:
+            if y2 > py and cross > 0.0:
+                winding += 1
+        else:
+            if y2 <= py and cross < 0.0:
+                winding -= 1
+    return winding != 0
+
+
+def _aeqd_ring_encloses_both_poles(
+    aeqd_ring: list[tuple[float, float]], lat0: float
+) -> bool:
+    half_pi = math.pi / 2.0
+    phi0 = math.radians(lat0)
+    if phi0 <= -half_pi + _POLE_BOUNDARY_EPS or phi0 >= half_pi - _POLE_BOUNDARY_EPS:
+        return False
+    inv_r = 1.0 / TURF_EARTH_RADIUS_M
+    ring_rad = [(x * inv_r, y * inv_r) for x, y in aeqd_ring]
+    return _point_strictly_in_ring_2d(
+        0.0, half_pi - phi0, ring_rad
+    ) and _point_strictly_in_ring_2d(0.0, -(half_pi + phi0), ring_rad)
+
+
+def _aeqd_ring_span_rad(aeqd_ring: list[tuple[float, float]]) -> float:
+    inv_r = 1.0 / TURF_EARTH_RADIUS_M
+    xs = [x for x, _ in aeqd_ring]
+    ys = [y for _, y in aeqd_ring]
+    return max(max(xs) - min(xs), max(ys) - min(ys)) * inv_r
+
+
+def _ring_planar_spherical_area(ring: list[list[float]]) -> float:
+    total = 0.0
+    for i in range(len(ring) - 1):
+        l1 = math.radians(float(ring[i][0]))
+        p1 = math.radians(float(ring[i][1]))
+        l2 = math.radians(float(ring[i + 1][0]))
+        p2 = math.radians(float(ring[i + 1][1]))
+        dl = l2 - l1
+        if dl == 0.0:
+            continue
+        half_dp = 0.5 * (p2 - p1)
+        sinc = (
+            1.0 - (half_dp * half_dp) / 6.0
+            if abs(half_dp) < 1e-8
+            else math.sin(half_dp) / half_dp
+        )
+        total -= dl * math.sin(0.5 * (p1 + p2)) * sinc
+    return total
+
+
+def _is_pure_planar_chord_ring(ring: list[list[float]]) -> bool:
+    n = len(ring) - 1
+    planar_votes = 0
+    wrapped_votes = 0
+    for i in range(n):
+        dl_planar = float(ring[i + 1][0]) - float(ring[i][0])
+        if abs(dl_planar) <= 180.0:
+            continue
+        dl_wrap = ((dl_planar + 180.0) % 360.0) - 180.0
+        prev_i = (i - 1) % n
+        next_i = (i + 1) % n
+        dl_prev = ((float(ring[i][0]) - float(ring[prev_i][0]) + 180.0) % 360.0) - 180.0
+        dl_next = (
+            (float(ring[(next_i + 1) % n][0]) - float(ring[next_i][0]) + 180.0) % 360.0
+        ) - 180.0
+        for nb in (dl_prev, dl_next):
+            if abs(nb) > 1e-12:
+                if nb * dl_planar > 0.0:
+                    planar_votes += 1
+                elif nb * dl_wrap > 0.0:
+                    wrapped_votes += 1
+    return planar_votes > 0 and wrapped_votes == 0
+
+
+def _aeqd_ring_overflows_hemisphere(
+    aeqd_ring: list[tuple[float, float]],
+    lat0: float,
+) -> bool:
+    """Return True if a math-AEQD exterior ring overflows a hemisphere or encloses both poles."""
+    if len(aeqd_ring) < 4:
+        return False
+    inv_r = 1.0 / TURF_EARTH_RADIUS_M
+    max_rho = max(math.hypot(x * inv_r, y * inv_r) for x, y in aeqd_ring)
+    if max_rho < math.pi / 2.0:
+        return False
+    return abs(_aeqd_ring_spherical_area(aeqd_ring)) >= 2.0 * math.pi or _aeqd_ring_encloses_both_poles(
+        aeqd_ring, lat0
+    )
+
+
+def _check_single_ring_rfc7946_winding(
+    ring: list[list[float]],
+    is_hole: bool,
+    prefix: str,
+    lon0: float | None = None,
+    lat0: float | None = None,
+) -> str | None:
+    if len(ring) < 4:
+        return None
+    max_jump = _ring_max_lon_jump_single(ring)
+    two_pi = 2.0 * math.pi
+
+    if max_jump <= 180.0:
+        area_2d = _signed_ring_area_local_2d(ring)
+        if not is_hole and area_2d < 0.0:
+            return (
+                f"{prefix} outer ring violates RFC 7946 winding "
+                f"(CW signedArea={area_2d:.6g}, expected CCW > 0)"
+            )
+        if is_hole and area_2d > 0.0:
+            return (
+                f"{prefix} violates RFC 7946 winding "
+                f"(CCW signedArea={area_2d:.6g}, expected CW < 0)"
+            )
+
+    if lon0 is not None and lat0 is not None:
+        aeqd_ring = [
+            _aeqd_forward(float(p[0]), float(p[1]), lon0, lat0) for p in ring
+        ]
+        inv_r = 1.0 / TURF_EARTH_RADIUS_M
+        max_rho = max(math.hypot(x * inv_r, y * inv_r) for x, y in aeqd_ring)
+        if max_rho < math.pi / 2.0:
+            aeqd_area_2d = _signed_ring_area_local_2d([[x, y] for x, y in aeqd_ring])
+            if not is_hole and aeqd_area_2d < 0.0:
+                return (
+                    f"{prefix} outer ring violates RFC 7946 spherical winding "
+                    f"(CW aeqdArea={aeqd_area_2d:.6g}, expected CCW > 0)"
+                )
+            if is_hole and aeqd_area_2d > 0.0:
+                return (
+                    f"{prefix} violates RFC 7946 spherical winding "
+                    f"(CCW aeqdArea={aeqd_area_2d:.6g}, expected CW < 0)"
+                )
+            return None
+
+        sph_aeqd = _aeqd_ring_spherical_area(aeqd_ring)
+        span_rad = _aeqd_ring_span_rad(aeqd_ring)
+        rel_eps = 1e-12 * span_rad * span_rad
+        bipolar = _aeqd_ring_encloses_both_poles(aeqd_ring, lat0)
+        if not is_hole:
+            if sph_aeqd < -rel_eps or sph_aeqd >= two_pi or bipolar:
+                return (
+                    f"{prefix} outer ring violates RFC 7946 spherical winding "
+                    f"(aeqdSphericalArea={sph_aeqd:.6g} sr, bipolar={bipolar}, expected in (0, 2*pi))"
+                )
+        else:
+            sph_aeqd_rev = -sph_aeqd
+            if sph_aeqd_rev < -rel_eps or sph_aeqd_rev >= two_pi or bipolar:
+                return (
+                    f"{prefix} violates RFC 7946 spherical winding "
+                    f"(reversed aeqdSphericalArea={sph_aeqd_rev:.6g} sr, bipolar={bipolar}, expected CW hole)"
+                )
+        return None
+
+    # Standalone mode (no AEQD projection center)
+    if max_jump <= 180.0 or _is_pure_planar_chord_ring(ring):
+        area_2d = _signed_ring_area_local_2d(ring)
+        if not is_hole and area_2d < 0.0:
+            return (
+                f"{prefix} outer ring violates RFC 7946 winding "
+                f"(CW signedArea={area_2d:.6g}, expected CCW > 0)"
+            )
+        if is_hole and area_2d > 0.0:
+            return (
+                f"{prefix} violates RFC 7946 winding "
+                f"(CCW signedArea={area_2d:.6g}, expected CW < 0)"
+            )
+        sph_cyl = _ring_planar_spherical_area(ring)
+        if abs(sph_cyl) >= two_pi:
+            return (
+                f"{prefix} violates RFC 7946 spherical winding "
+                f"(planarSphericalArea={sph_cyl:.6g} sr, expected < 2*pi)"
+            )
+        return None
+
+    ring_360 = [[(float(p[0]) + 360.0) % 360.0, float(p[1])] for p in ring]
+    if _ring_max_lon_jump_single(ring_360) <= 180.0:
+        area_360 = _signed_ring_area_local_2d(ring_360)
+        if not is_hole and area_360 < 0.0:
+            return (
+                f"{prefix} outer ring violates RFC 7946 antimeridian winding "
+                f"(CW signedArea360={area_360:.6g}, expected CCW > 0)"
+            )
+        if is_hole and area_360 > 0.0:
+            return (
+                f"{prefix} violates RFC 7946 antimeridian winding "
+                f"(CCW signedArea360={area_360:.6g}, expected CW < 0)"
+            )
+        sph_cyl_360 = _ring_planar_spherical_area(ring_360)
+        if abs(sph_cyl_360) >= two_pi:
+            return (
+                f"{prefix} violates RFC 7946 spherical winding "
+                f"(antimeridianSphericalArea={sph_cyl_360:.6g} sr, expected < 2*pi)"
+            )
+        return None
+
+    # Polar-enclosing ring (wraps around 0 and +/-180): evaluate via nearer-pole AEQD shifted-Stokes
+    def _eval_polar(lat_pole: float) -> tuple[bool, float]:
+        aeqd_p = [_aeqd_forward(float(p[0]), float(p[1]), 0.0, lat_pole) for p in ring]
+        span = _aeqd_ring_span_rad(aeqd_p)
+        if span <= 1e-15:
+            return True, 0.0
+        a = _aeqd_ring_spherical_area(aeqd_p)
+        signed = a if not is_hole else -a
+        rel_eps = 1e-12 * span * span
+        return (-rel_eps <= signed < two_pi), signed
+
+    min_lat = min(float(p[1]) for p in ring)
+    max_lat = max(float(p[1]) for p in ring)
+    dist_np = 90.0 - min_lat
+    dist_sp = 90.0 + max_lat
+    if dist_np <= 90.0 + 1e-9 and dist_sp > 90.0 + 1e-9:
+        ok, signed_sph = _eval_polar(90.0)
+    elif dist_sp <= 90.0 + 1e-9 and dist_np > 90.0 + 1e-9:
+        ok, signed_sph = _eval_polar(-90.0)
+    else:
+        ok_np, s_np = _eval_polar(90.0)
+        ok_sp, s_sp = _eval_polar(-90.0)
+        if dist_np <= 90.0 + 1e-9 and dist_sp <= 90.0 + 1e-9:
+            ok = ok_np or ok_sp
+            signed_sph = max(s_np, s_sp)
+        elif s_np * s_sp >= 0.0:
+            ok = ok_np and ok_sp
+            signed_sph = s_np if not ok_np else s_sp
+        elif (abs(s_np) < two_pi) != (abs(s_sp) < two_pi):
+            ok, signed_sph = (ok_np, s_np) if abs(s_np) < two_pi else (ok_sp, s_sp)
+        elif dist_np < dist_sp - 1e-9:
+            ok, signed_sph = ok_np, s_np
+        elif dist_sp < dist_np - 1e-9:
+            ok, signed_sph = ok_sp, s_sp
+        else:
+            ok = ok_np and ok_sp
+            signed_sph = s_np if not ok_np else s_sp
+    if not ok:
+        return (
+            f"{prefix} violates RFC 7946 polar spherical winding "
+            f"(polarSphericalArea={signed_sph:.6g} sr, expected in (0, 2*pi))"
+        )
+    return None
+
+
+def _check_rfc7946_winding(
+    geojson: Any, lon0: float | None = None, lat0: float | None = None
+) -> str | None:
+    """Verify RFC 7946 section 3.1.6 winding (outer CCW, holes CW) including antimeridian/polar rings.
+
+    Standalone mode uses a local tangent heuristic for >180 deg lon-jump rings; callers with a projection center should pass lon0, lat0.
+    """
     if not isinstance(geojson, dict):
         return None
     gtype = geojson.get("type")
     if gtype == "FeatureCollection":
         for idx, feat in enumerate(geojson.get("features", [])):
-            err = _check_rfc7946_winding(feat)
+            err = _check_rfc7946_winding(feat, lon0=lon0, lat0=lat0)
             if err:
                 return f"FeatureCollection[{idx}]: {err}"
         return None
     if gtype == "Feature":
-        return _check_rfc7946_winding(geojson.get("geometry"))
+        return _check_rfc7946_winding(geojson.get("geometry"), lon0=lon0, lat0=lat0)
     if gtype == "GeometryCollection":
         for idx, sub in enumerate(geojson.get("geometries", [])):
-            err = _check_rfc7946_winding(sub)
+            err = _check_rfc7946_winding(sub, lon0=lon0, lat0=lat0)
             if err:
                 return f"GeometryCollection[{idx}]: {err}"
         return None
@@ -1226,31 +1558,25 @@ def _check_rfc7946_winding(geojson: Any) -> str | None:
     for p_idx, rings in enumerate(polys):
         if not rings:
             continue
-        outer = rings[0]
-        if _ring_max_lon_jump_single(outer) <= 180.0:
-            outer_area = _signed_ring_area_local_2d(outer)
-            if outer_area < 0.0:
-                prefix = f"MultiPolygon[{p_idx}]" if gtype == "MultiPolygon" else "Polygon"
-                return (
-                    f"{prefix} outer ring violates RFC 7946 winding "
-                    f"(CW signedArea={outer_area:.6g}, expected CCW > 0)"
-                )
+        prefix = f"MultiPolygon[{p_idx}]" if gtype == "MultiPolygon" else "Polygon"
+        err = _check_single_ring_rfc7946_winding(
+            rings[0], is_hole=False, prefix=prefix, lon0=lon0, lat0=lat0
+        )
+        if err:
+            return err
         for h_idx, hole in enumerate(rings[1:]):
-            if _ring_max_lon_jump_single(hole) <= 180.0:
-                hole_area = _signed_ring_area_local_2d(hole)
-                if hole_area > 0.0:
-                    prefix = f"MultiPolygon[{p_idx}]" if gtype == "MultiPolygon" else "Polygon"
-                    return (
-                        f"{prefix} hole[{h_idx}] violates RFC 7946 winding "
-                        f"(CCW signedArea={hole_area:.6g}, expected CW < 0)"
-                    )
+            err = _check_single_ring_rfc7946_winding(
+                hole, is_hole=True, prefix=f"{prefix} hole[{h_idx}]", lon0=lon0, lat0=lat0
+            )
+            if err:
+                return err
     return None
 
 
 def _expected_unprojects_inverted(
     expected_proj: BaseGeometry, lon0: float, lat0: float
 ) -> bool:
-    """Return True if any expected AEQD polygon outer ring unprojects CW around the antipode."""
+    """Return True if any expected AEQD polygon outer ring overflows a hemisphere or inverts CW."""
     if expected_proj.is_empty:
         return False
     polys = (
@@ -1262,10 +1588,10 @@ def _expected_unprojects_inverted(
         if poly.is_empty:
             continue
         ccw_poly = shapely_orient(poly, sign=1.0)
-        lonlat_ring = [
-            list(_aeqd_inverse(float(x), float(y), lon0, lat0))
-            for x, y, *_ in ccw_poly.exterior.coords
-        ]
+        aeqd_ring = [(float(x), float(y)) for x, y, *_ in ccw_poly.exterior.coords]
+        lonlat_ring = [list(_aeqd_inverse(x, y, lon0, lat0)) for x, y in aeqd_ring]
+        if _aeqd_ring_overflows_hemisphere(aeqd_ring, lat0):
+            return True
         if (
             _ring_max_lon_jump_single(lonlat_ring) <= 180.0
             and _signed_ring_area_local_2d(lonlat_ring) < 0.0
@@ -1365,7 +1691,7 @@ def evaluate_buffer(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult
                 metrics={"struct_errors": struct_errs, "dist_m": dist_m, "out_of_domain": True},
                 rationale=f"Input exceeded spherical/AEQD buffer domain ({domain_reason}).",
             )
-        winding_err = _check_rfc7946_winding(turf_res.result)
+        winding_err = _check_rfc7946_winding(turf_res.result, lon0=lon0, lat0=lat0)
         if winding_err:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
@@ -1464,7 +1790,7 @@ def evaluate_buffer(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult
             ),
         )
 
-    winding_err = _check_rfc7946_winding(turf_res.result)
+    winding_err = _check_rfc7946_winding(turf_res.result, lon0=lon0, lat0=lat0)
     if winding_err:
         return EvalResult(
             verdict=Verdict.SUSPECTED_TURF_BUG,
@@ -1473,8 +1799,8 @@ def evaluate_buffer(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult
             oracle_summary={"aeqd_area_m2": exp_area},
             metrics={"max_radial_rel_err": max_radial_rel_err},
             rationale=(
-                "RFC 7946 section 3.1.6 requires CCW exterior rings and CW interior holes on "
-                "non-antimeridian lon/lat polygons."
+                "RFC 7946 section 3.1.6 requires CCW exterior rings and CW interior holes, "
+                "including spherical orientation across the antimeridian and poles."
             ),
         )
 

@@ -33,6 +33,21 @@ const MAX_BUFFER_DISTANCE_METERS = 1e12;
 // radii >= pi * R / 2 exceed a hemisphere and invert winding around the antipode in planar lon/lat
 const MAX_BUFFER_RADIUS_METERS = (Math.PI * earthRadius) / 2;
 
+const HALF_PI = Math.PI / 2;
+const TWO_PI = 2 * Math.PI;
+const DEG_TO_RAD = Math.PI / 180;
+const POLE_BOUNDARY_EPS = 1e-12;
+
+// 5-point Gauss-Legendre quadrature nodes and weights on [0, 1] for exact AEQD spherical area
+const GL5_NODES: readonly number[] = [
+  0.046910077030668004, 0.23076534494715845, 0.5, 0.7692346550528415,
+  0.953089922969332,
+];
+const GL5_WEIGHTS: readonly number[] = [
+  0.11846344252809454, 0.23931433524968324, 0.28444444444444444,
+  0.23931433524968324, 0.11846344252809454,
+];
+
 // Recursively verifies every coordinate array is non-empty and all positions have finite [x, y]
 function hasValidCoordinates(coords: unknown): boolean {
   if (!Array.isArray(coords) || coords.length === 0) return false;
@@ -149,6 +164,143 @@ function isWithinAzimuthalDisk(
   return true;
 }
 
+// Smooth spherical area weight (1 - cos(rho)) / rho^2 on the AEQD open disk (limit 0.5 at rho = 0)
+function aeqdAreaWeight(rho2: number): number {
+  if (rho2 < 1e-8) {
+    return 0.5 - rho2 / 24 + (rho2 * rho2) / 720;
+  }
+  const rho = Math.sqrt(rho2);
+  const halfSin = Math.sin(0.5 * rho);
+  return (2 * halfSin * halfSin) / rho2;
+}
+
+// Computes exact signed spherical solid angle of a projected AEQD ring via shifted Stokes' theorem
+function aeqdRingSphericalArea(
+  ring: Position[],
+  tx: number,
+  ty: number
+): number {
+  if (ring.length < 4) return 0;
+  const x0 = ring[0][0];
+  const y0 = ring[0][1];
+  const rx0 = (x0 - tx) / earthRadius;
+  const ry0 = (ty - y0) / earthRadius;
+  const w0 = aeqdAreaWeight(rx0 * rx0 + ry0 * ry0);
+  let total = 0;
+  for (let i = 0; i < ring.length - 1; i++) {
+    const u1 = (ring[i][0] - x0) / earthRadius;
+    const v1 = (y0 - ring[i][1]) / earthRadius;
+    const u2 = (ring[i + 1][0] - x0) / earthRadius;
+    const v2 = (y0 - ring[i + 1][1]) / earthRadius;
+    const crossLocal = u1 * v2 - v1 * u2;
+    const crossShift = rx0 * (v2 - v1) - ry0 * (u2 - u1);
+    if (crossLocal === 0 && crossShift === 0) continue;
+    const du = u2 - u1;
+    const dv = v2 - v1;
+    let avgW = 0;
+    let avgDW = 0;
+    for (let k = 0; k < 5; k++) {
+      const t = GL5_NODES[k];
+      const rx = rx0 + u1 + du * t;
+      const ry = ry0 + v1 + dv * t;
+      const wt = aeqdAreaWeight(rx * rx + ry * ry);
+      avgW += GL5_WEIGHTS[k] * wt;
+      avgDW += GL5_WEIGHTS[k] * (wt - w0);
+    }
+    total += crossLocal * avgW + crossShift * avgDW;
+  }
+  return total;
+}
+
+// Tests whether math-AEQD point (px, py) in radians lies strictly inside projRing
+function pointStrictlyInAeqdRing(
+  px: number,
+  py: number,
+  projRing: Position[],
+  tx: number,
+  ty: number
+): boolean {
+  const eps2 = POLE_BOUNDARY_EPS * POLE_BOUNDARY_EPS;
+  let winding = 0;
+  for (let i = 0; i < projRing.length - 1; i++) {
+    const x1 = (projRing[i][0] - tx) / earthRadius;
+    const y1 = (ty - projRing[i][1]) / earthRadius;
+    const x2 = (projRing[i + 1][0] - tx) / earthRadius;
+    const y2 = (ty - projRing[i + 1][1]) / earthRadius;
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const len2 = dx * dx + dy * dy;
+    let d2: number;
+    if (len2 === 0) {
+      const ex = px - x1;
+      const ey = py - y1;
+      d2 = ex * ex + ey * ey;
+    } else {
+      let t = ((px - x1) * dx + (py - y1) * dy) / len2;
+      if (t < 0) t = 0;
+      else if (t > 1) t = 1;
+      const ex = px - (x1 + t * dx);
+      const ey = py - (y1 + t * dy);
+      d2 = ex * ex + ey * ey;
+    }
+    if (d2 <= eps2) return false;
+    const cross = dx * (py - y1) - (px - x1) * dy;
+    if (y1 <= py) {
+      if (y2 > py && cross > 0) winding++;
+    } else {
+      if (y2 <= py && cross < 0) winding--;
+    }
+  }
+  return winding !== 0;
+}
+
+// Checks whether a projected AEQD ring strictly encloses both North and South Poles
+function aeqdRingEnclosesBothPoles(
+  projRing: Position[],
+  lat0: number,
+  tx: number,
+  ty: number
+): boolean {
+  const phi0 = lat0 * DEG_TO_RAD;
+  if (
+    phi0 <= -HALF_PI + POLE_BOUNDARY_EPS ||
+    phi0 >= HALF_PI - POLE_BOUNDARY_EPS
+  ) {
+    return false;
+  }
+  return (
+    pointStrictlyInAeqdRing(0, HALF_PI - phi0, projRing, tx, ty) &&
+    pointStrictlyInAeqdRing(0, -(HALF_PI + phi0), projRing, tx, ty)
+  );
+}
+
+// Longitude-invariant check for outer rings that overflow a hemisphere (>= 2*pi sr)
+// or strictly enclose both poles in the AEQD open disk
+function isHemisphereOverflowRing(
+  projRing: Position[],
+  lat0: number,
+  tx: number,
+  ty: number
+): boolean {
+  if (projRing.length < 4) return false;
+  // Fast path: a ring strictly inside the open front hemisphere (rho < pi/2) is geodesically
+  // contained in a hemisphere (< 2*pi sr) and cannot enclose both antipodal poles
+  let maxRho = 0;
+  for (let i = 0; i < projRing.length; i++) {
+    const rho = Math.hypot(
+      (projRing[i][0] - tx) / earthRadius,
+      (ty - projRing[i][1]) / earthRadius
+    );
+    if (rho > maxRho) maxRho = rho;
+  }
+  if (maxRho < HALF_PI) return false;
+
+  return (
+    Math.abs(aeqdRingSphericalArea(projRing, tx, ty)) >= TWO_PI ||
+    aeqdRingEnclosesBothPoles(projRing, lat0, tx, ty)
+  );
+}
+
 // Checks if an unprojected non-antimeridian outer ring inverted to CW winding around the antipode
 function isInvertedOuterRing(ring: Position[]): boolean {
   if (ring.length < 4) return false;
@@ -168,26 +320,56 @@ function isInvertedOuterRing(ring: Position[]): boolean {
   return maxLonJump <= 180 && twiceArea < 0;
 }
 
-// Returns true if any exterior ring of an unprojected Polygon/MultiPolygon inverted to CW winding
-function hasInvertedOuterRing(type: string, coordinates: unknown): boolean {
+// Returns true if any exterior ring of a Polygon/MultiPolygon overflows a hemisphere or inverts CW
+function hasInvertedOuterRing(
+  type: string,
+  projCoordinates: unknown,
+  unprojCoordinates: unknown,
+  lat0: number,
+  tx: number,
+  ty: number
+): boolean {
   if (
     type === "Polygon" &&
-    Array.isArray(coordinates) &&
-    coordinates.length > 0 &&
-    Array.isArray(coordinates[0])
+    Array.isArray(projCoordinates) &&
+    Array.isArray(unprojCoordinates) &&
+    projCoordinates.length > 0 &&
+    unprojCoordinates.length > 0 &&
+    Array.isArray(projCoordinates[0]) &&
+    Array.isArray(unprojCoordinates[0])
   ) {
-    return isInvertedOuterRing(coordinates[0] as Position[]);
+    const projRing = projCoordinates[0] as Position[];
+    const unprojRing = unprojCoordinates[0] as Position[];
+    return (
+      isHemisphereOverflowRing(projRing, lat0, tx, ty) ||
+      isInvertedOuterRing(unprojRing)
+    );
   }
-  if (type === "MultiPolygon" && Array.isArray(coordinates)) {
-    for (let i = 0; i < coordinates.length; i++) {
-      const poly = coordinates[i];
+  if (
+    type === "MultiPolygon" &&
+    Array.isArray(projCoordinates) &&
+    Array.isArray(unprojCoordinates)
+  ) {
+    const count = Math.min(projCoordinates.length, unprojCoordinates.length);
+    for (let i = 0; i < count; i++) {
+      const projPoly = projCoordinates[i];
+      const unprojPoly = unprojCoordinates[i];
       if (
-        Array.isArray(poly) &&
-        poly.length > 0 &&
-        Array.isArray(poly[0]) &&
-        isInvertedOuterRing(poly[0] as Position[])
+        Array.isArray(projPoly) &&
+        Array.isArray(unprojPoly) &&
+        projPoly.length > 0 &&
+        unprojPoly.length > 0 &&
+        Array.isArray(projPoly[0]) &&
+        Array.isArray(unprojPoly[0])
       ) {
-        return true;
+        const projRing = projPoly[0] as Position[];
+        const unprojRing = unprojPoly[0] as Position[];
+        if (
+          isHemisphereOverflowRing(projRing, lat0, tx, ty) ||
+          isInvertedOuterRing(unprojRing)
+        ) {
+          return true;
+        }
       }
     }
   }
@@ -375,7 +557,19 @@ function bufferFeature(
   };
 
   if (coordsIsNaN(result.coordinates)) return undefined;
-  if (hasInvertedOuterRing(result.type, result.coordinates)) return undefined;
+  var lat0 = -projection.rotate()[1];
+  if (
+    hasInvertedOuterRing(
+      result.type,
+      buffered.coordinates,
+      result.coordinates,
+      lat0,
+      translate[0],
+      translate[1]
+    )
+  ) {
+    return undefined;
+  }
 
   return feature(result, properties);
 }

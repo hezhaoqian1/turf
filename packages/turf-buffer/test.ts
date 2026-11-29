@@ -1190,3 +1190,358 @@ test("turf-buffer -- hemispherical/AEQD domain guard, GC properties, ring valida
 
   t.end();
 });
+
+test("turf-buffer -- longitude-invariant hemisphere overflow rejection across antimeridian and poles", (t) => {
+  const shiftRect = (lon0: number, halfW: number, halfH: number) =>
+    polygon([
+      [
+        [lon0 - halfW, -halfH],
+        [lon0 + halfW, -halfH],
+        [lon0 + halfW, halfH],
+        [lon0 - halfW, halfH],
+        [lon0 - halfW, -halfH],
+      ],
+    ]);
+
+  const allLongitudes = [
+    -180, -135, -90, -45, 0, 10, 45, 60, 90, 135, 179, 180,
+  ];
+
+  // 1. sq60 (r=9500 km, steps=16 and 64) and sq20 (r=9500 km, steps=16) reject cleanly at EVERY longitude
+  for (const lon0 of allLongitudes) {
+    t.equal(
+      buffer(shiftRect(lon0, 30, 30), 9500, {
+        units: "kilometers",
+        steps: 16,
+      }),
+      undefined,
+      `sq60 at lon0=${lon0} + 9500 km (steps=16) returns undefined`
+    );
+    t.equal(
+      buffer(shiftRect(lon0, 30, 30), 9500, {
+        units: "kilometers",
+        steps: 64,
+      }),
+      undefined,
+      `sq60 at lon0=${lon0} + 9500 km (steps=64) returns undefined`
+    );
+    t.equal(
+      buffer(shiftRect(lon0, 10, 10), 9500, {
+        units: "kilometers",
+        steps: 16,
+      }),
+      undefined,
+      `sq20 at lon0=${lon0} + 9500 km (steps=16) returns undefined`
+    );
+  }
+
+  // 2. rect120 (120x20 deg, r=8000 km, steps=16, incl. [0..120, -10..10] at lon0=60) rejects at EVERY longitude
+  for (const lon0 of allLongitudes) {
+    t.equal(
+      buffer(shiftRect(lon0, 60, 10), 8000, {
+        units: "kilometers",
+        steps: 16,
+      }),
+      undefined,
+      `rect120 at lon0=${lon0} + 8000 km (steps=16) returns undefined`
+    );
+  }
+
+  // 3. hemiPoly (160x80 deg, r=5000 km) and coarse-steps tiny square (0.4x0.4 deg, r=10000 km, steps=1 & 8)
+  for (const lon0 of [0, 10, 45, 60, 90, 135, 180]) {
+    t.equal(
+      buffer(shiftRect(lon0, 80, 40), 5000, { units: "kilometers", steps: 8 }),
+      undefined,
+      `hemiPoly 160x80 at lon0=${lon0} + 5000 km returns undefined`
+    );
+    t.equal(
+      buffer(shiftRect(lon0, 0.2, 0.2), 10000, {
+        units: "kilometers",
+        steps: 1,
+      }),
+      undefined,
+      `coarse steps=1 tiny square at lon0=${lon0} + 10000 km returns undefined`
+    );
+    t.equal(
+      buffer(shiftRect(lon0, 0.2, 0.2), 10000, {
+        units: "kilometers",
+        steps: 8,
+      }),
+      undefined,
+      `steps=8 tiny square at lon0=${lon0} + 10000 km returns undefined`
+    );
+  }
+
+  // FeatureCollection drops overflowing sq60_lon0_r9500 while preserving valid sibling point
+  const mixedFc = buffer(
+    featureCollection([point([0, 0]), shiftRect(0, 30, 30)]),
+    9500,
+    { units: "kilometers", steps: 16 }
+  );
+  t.equal(
+    mixedFc?.features.length,
+    1,
+    "FeatureCollection keeps valid 9500 km point buffer and drops hemisphere-overflowing sq60"
+  );
+
+  // 4. Valid antimeridian, polar, wide LineString, and wide MultiPoint buffers MUST remain valid
+  const amPtBuf = buffer(point([179.9, 0]), 500, {
+    units: "kilometers",
+    steps: 16,
+  });
+  t.assert(
+    amPtBuf && amPtBuf.geometry.type === "Polygon",
+    "antimeridian point [179.9, 0] + 500 km remains valid"
+  );
+  const northPoleBuf = buffer(point([0, 89]), 500, {
+    units: "kilometers",
+    steps: 16,
+  });
+  t.assert(
+    northPoleBuf && northPoleBuf.geometry.type === "Polygon",
+    "near-North-Pole point [0, 89] + 500 km remains valid"
+  );
+  const southPoleBuf = buffer(point([0, -89]), 500, {
+    units: "kilometers",
+    steps: 16,
+  });
+  t.assert(
+    southPoleBuf && southPoleBuf.geometry.type === "Polygon",
+    "near-South-Pole point [0, -89] + 500 km remains valid"
+  );
+  const wideLine90Buf = buffer(
+    {
+      type: "LineString",
+      coordinates: [
+        [-90, 0],
+        [90, 0],
+      ],
+    },
+    10
+  );
+  t.assert(
+    wideLine90Buf && wideLine90Buf.geometry.type === "Polygon",
+    "wide LineString [-90..90] + 10 km remains valid"
+  );
+  const wideLine170Buf = buffer(
+    {
+      type: "LineString",
+      coordinates: [
+        [0, 0],
+        [170, 0],
+      ],
+    },
+    100
+  );
+  t.assert(
+    wideLine170Buf && wideLine170Buf.geometry.type === "Polygon",
+    "wide LineString [0..170] + 100 km remains valid"
+  );
+  const wideMpFarBuf = buffer(
+    {
+      type: "MultiPoint",
+      coordinates: [
+        [-110, 0],
+        [110, 0],
+      ],
+    },
+    500
+  );
+  t.assert(
+    wideMpFarBuf && wideMpFarBuf.geometry.type === "MultiPolygon",
+    "wide MultiPoint [[-110, 0], [110, 0]] + 500 km remains valid"
+  );
+  const wideMpMicroBuf = buffer(
+    {
+      type: "MultiPoint",
+      coordinates: [
+        [-170, 0],
+        [170, 0],
+      ],
+    },
+    0.01,
+    { units: "meters" }
+  );
+  t.assert(
+    wideMpMicroBuf && wideMpMicroBuf.geometry.type === "MultiPolygon",
+    "wide MultiPoint [[-170, 0], [170, 0]] + 1 cm remains valid without float cancellation"
+  );
+
+  // 5. Long AEQD edges (< 2*pi sr) must not be falsely rejected by geodesic bowing (Blocker 1)
+  const longEdgeValidCases: Array<[string, GeoJSON.Geometry, number]> = [
+    [
+      "LineString [-80..80] + 4000 km",
+      {
+        type: "LineString",
+        coordinates: [
+          [-80, 0],
+          [80, 0],
+        ],
+      },
+      4000,
+    ],
+    [
+      "Polygon 160x40 + 2000 km",
+      {
+        type: "Polygon",
+        coordinates: [
+          [
+            [-80, -20],
+            [80, -20],
+            [80, 20],
+            [-80, 20],
+            [-80, -20],
+          ],
+        ],
+      },
+      2000,
+    ],
+    [
+      "Polygon 160x10 + 3500 km",
+      {
+        type: "Polygon",
+        coordinates: [
+          [
+            [-80, -5],
+            [80, -5],
+            [80, 5],
+            [-80, 5],
+            [-80, -5],
+          ],
+        ],
+      },
+      3500,
+    ],
+    [
+      "Polygon 200x80 + 0 km",
+      {
+        type: "Polygon",
+        coordinates: [
+          [
+            [-100, -40],
+            [100, -40],
+            [100, 40],
+            [-100, 40],
+            [-100, -40],
+          ],
+        ],
+      },
+      0,
+    ],
+    [
+      "Polygon 200x80 - 500 km",
+      {
+        type: "Polygon",
+        coordinates: [
+          [
+            [-100, -40],
+            [100, -40],
+            [100, 40],
+            [-100, 40],
+            [-100, -40],
+          ],
+        ],
+      },
+      -500,
+    ],
+    [
+      "LineString [-90..90] + 6000 km",
+      {
+        type: "LineString",
+        coordinates: [
+          [-90, 0],
+          [90, 0],
+        ],
+      },
+      6000,
+    ],
+  ];
+  for (const [label, geom, radKm] of longEdgeValidCases) {
+    const out = buffer(geom, radKm, { units: "kilometers", steps: 8 });
+    t.assert(
+      out && out.geometry.type === "Polygon",
+      `${label} returns valid CCW Polygon instead of false rejection`
+    );
+    if (out && out.geometry.type === "Polygon") {
+      const ring = out.geometry.coordinates[0];
+      const [x0, y0] = ring[0];
+      let twiceArea = 0;
+      for (let i = 0; i < ring.length - 1; i++) {
+        twiceArea +=
+          (ring[i][0] - x0) * (ring[i + 1][1] - y0) -
+          (ring[i + 1][0] - x0) * (ring[i][1] - y0);
+      }
+      t.true(twiceArea > 0, `${label} keeps positive CCW winding`);
+    }
+  }
+
+  // 6. Exact 2D AEQD bipolar boundary check without ~9 m false-rejection dead zone (Blocker 2)
+  const touchLat = 90 - ((1000000 / 6371008.8) * 180) / Math.PI;
+  const nearPoleNonBipolar = buffer(
+    {
+      type: "LineString",
+      coordinates: [
+        [0, -89],
+        [0, touchLat - 1e-5],
+      ],
+    },
+    1000,
+    { units: "kilometers", steps: 16 }
+  );
+  t.assert(
+    nearPoleNonBipolar && nearPoleNonBipolar.geometry.type === "Polygon",
+    "LineString ending 1.1 m south of North Pole buffer boundary remains valid Polygon"
+  );
+  const nearPoleBipolar = buffer(
+    {
+      type: "LineString",
+      coordinates: [
+        [0, -89],
+        [0, touchLat + 1e-5],
+      ],
+    },
+    1000,
+    { units: "kilometers", steps: 16 }
+  );
+  t.equal(
+    nearPoleBipolar,
+    undefined,
+    "LineString crossing 1.1 m past North Pole (enclosing both poles) returns undefined"
+  );
+  for (const lon0 of allLongitudes) {
+    t.equal(
+      buffer(
+        {
+          type: "LineString",
+          coordinates: [
+            [lon0, -85],
+            [lon0, 85],
+          ],
+        },
+        1000,
+        { units: "kilometers", steps: 16 }
+      ),
+      undefined,
+      `bipolar LineString at lon0=${lon0} [-85..85] + 1000 km returns undefined`
+    );
+  }
+
+  // 7. Off-axis micro rings preserve exact shifted-Stokes sign without cancellation (Blocker 3)
+  const offAxisMicroMp = buffer(
+    {
+      type: "MultiPoint",
+      coordinates: [
+        [-150, -30],
+        [150, 30],
+      ],
+    },
+    0.001,
+    { units: "meters", steps: 16 }
+  );
+  t.assert(
+    offAxisMicroMp && offAxisMicroMp.geometry.type === "MultiPolygon",
+    "off-axis 1 mm MultiPoint [[-150, -30], [150, 30]] remains valid without Stokes cancellation"
+  );
+
+  t.end();
+});
