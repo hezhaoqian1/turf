@@ -4,6 +4,13 @@ import { fileURLToPath } from "url";
 import test from "tape";
 import { loadJsonFileSync } from "load-json-file";
 import shapely from "boolean-shapely";
+import type {
+  Feature,
+  FeatureCollection,
+  LineString,
+  Point,
+  Polygon,
+} from "geojson";
 import { booleanIntersects as intersects } from "./index.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -178,6 +185,115 @@ test("turf-boolean-intersects with ignoreSelfIntersections option", (t) => {
     result,
     "[true] " +
       "selfIntersectingLineString-Polygon (ignoreSelfIntersections=false)"
+  );
+
+  t.end();
+});
+
+test("turf-boolean-intersects -- Audit D-INTERSECTS-1 & D-INTERSECTS-2 regressions", (t) => {
+  const pt: Feature<Point> = {
+    type: "Feature",
+    properties: {},
+    geometry: { type: "Point", coordinates: [5, 5] },
+  };
+  const sq: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+      ],
+    },
+  };
+  const selfLine: Feature<LineString> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "LineString",
+      coordinates: [
+        [1, 1],
+        [2, 2],
+        [1, 2],
+        [2, 1],
+      ],
+    },
+  };
+  const farLine: Feature<LineString> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "LineString",
+      coordinates: [
+        [10, 10],
+        [11, 11],
+      ],
+    },
+  };
+
+  // D-INTERSECTS-1: reject null / primitive / array options with clean domain Error
+  t.throws(
+    () =>
+      intersects(
+        pt,
+        sq,
+        null as unknown as { ignoreSelfIntersections?: boolean }
+      ),
+    /options must be an object/,
+    "D-INTERSECTS-1: options = null throws clean domain Error (not TypeError)"
+  );
+  t.throws(
+    () =>
+      intersects(
+        selfLine,
+        farLine,
+        false as unknown as { ignoreSelfIntersections?: boolean }
+      ),
+    /options must be an object/,
+    "D-INTERSECTS-1: boolean options = false throws instead of silently ignoring option"
+  );
+  t.throws(
+    () =>
+      intersects(
+        selfLine,
+        farLine,
+        [] as unknown as { ignoreSelfIntersections?: boolean }
+      ),
+    /options must be an object/,
+    "D-INTERSECTS-1: array options = [] throws clean domain Error"
+  );
+
+  // D-INTERSECTS-2: FeatureCollection and Feature<null> accepted by TypeScript signature & runtime
+  const fcPt: FeatureCollection<Point> = {
+    type: "FeatureCollection",
+    features: [pt],
+  };
+  const fcSq: FeatureCollection<Polygon> = {
+    type: "FeatureCollection",
+    features: [sq],
+  };
+  const nullFeat: Feature<null> = {
+    type: "Feature",
+    properties: {},
+    geometry: null,
+  };
+  t.true(
+    intersects(fcPt, pt),
+    "D-INTERSECTS-2: FeatureCollection vs Point compiles cleanly and returns true"
+  );
+  t.true(
+    intersects(pt, fcSq),
+    "D-INTERSECTS-2: Point vs FeatureCollection compiles cleanly and returns true"
+  );
+  t.false(
+    intersects(nullFeat, sq),
+    "D-INTERSECTS-2: Feature<null> vs Polygon compiles cleanly and returns false"
   );
 
   t.end();

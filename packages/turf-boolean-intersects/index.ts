@@ -1,5 +1,10 @@
-import { Feature, Geometry } from "geojson";
+import { Feature, FeatureCollection, Geometry } from "geojson";
 import { booleanDisjoint } from "@turf/boolean-disjoint";
+
+type IntersectsInput =
+  | Feature<Geometry | null, unknown>
+  | FeatureCollection<Geometry | null, unknown>
+  | Geometry;
 
 /**
  * Boolean-intersects returns (TRUE) if the intersection of the two geometries is NOT an empty set.
@@ -27,14 +32,20 @@ import { booleanDisjoint } from "@turf/boolean-disjoint";
  * point2.properties['marker-color'] = '#0f0'
  */
 function booleanIntersects(
-  feature1: Feature<any> | Geometry,
-  feature2: Feature<any> | Geometry,
-  {
-    ignoreSelfIntersections = true,
-  }: {
+  feature1: IntersectsInput,
+  feature2: IntersectsInput,
+  options: {
     ignoreSelfIntersections?: boolean;
   } = {}
-) {
+): boolean {
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    Array.isArray(options)
+  ) {
+    throw new Error("options must be an object");
+  }
+  const { ignoreSelfIntersections = true } = options;
   // booleanDisjoint already compares every flattened geometry pair, so
   // intersects is simply its negation.
   return !booleanDisjoint(feature1, feature2, { ignoreSelfIntersections });
