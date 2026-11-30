@@ -39,8 +39,8 @@ const TWO_PI = 2 * Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
 const POLE_BOUNDARY_EPS = 1e-12;
 const DENSIFY_STEPS_DEG: readonly number[] = [1.0, 0.25, 0.0625];
-const MIN_DENSIFY_STEP_DEG = DENSIFY_STEPS_DEG[DENSIFY_STEPS_DEG.length - 1];
 const MAX_DENSIFIED_VERTICES = 20000;
+const MAX_ADAPTIVE_ROUNDS = 24;
 
 // 5-point Gauss-Legendre quadrature nodes and weights on [0, 1] for exact AEQD spherical area
 const GL5_NODES: readonly number[] = [
@@ -303,18 +303,8 @@ function isInvertedOuterRing(ring: Position[]): boolean {
   return maxLonJump <= 180 && twiceArea < 0;
 }
 
-// Longitude-invariant check for outer rings that overflow a hemisphere (>= 2*pi sr),
-// strictly enclose both poles in the AEQD open disk, or seam-wrap CW into the antipodal hemisphere
-function isHemisphereOverflowRing(
-  projRing: Position[],
-  unprojRing: Position[],
-  lat0: number,
-  tx: number,
-  ty: number
-): boolean {
-  if (projRing.length < 4) return false;
-  // Fast path: a ring strictly inside the open front hemisphere (rho < pi/2) is geodesically
-  // contained in a hemisphere (< 2*pi sr) and cannot enclose both antipodal poles or antipodal seam-wrap
+// Computes maximum AEQD angular radius (in radians) over all vertices of a projected ring
+function maxRingRho(projRing: Position[], tx: number, ty: number): number {
   let maxRho = 0;
   for (let i = 0; i < projRing.length; i++) {
     const rho = Math.hypot(
@@ -323,22 +313,73 @@ function isHemisphereOverflowRing(
     );
     if (rho > maxRho) maxRho = rho;
   }
-  if (maxRho < HALF_PI) return false;
+  return maxRho;
+}
+
+// Longitude-invariant AEQD check for outer rings that overflow a hemisphere (>= 2*pi sr)
+// or strictly enclose both poles in the AEQD open disk
+function isHemisphereOverflowRing(
+  projRing: Position[],
+  lat0: number,
+  tx: number,
+  ty: number
+): boolean {
+  if (projRing.length < 4) return false;
+  // Fast path: a ring strictly inside the open front hemisphere (rho < pi/2) is geodesically
+  // contained in a hemisphere (< 2*pi sr) and cannot enclose both antipodal poles
+  if (maxRingRho(projRing, tx, ty) < HALF_PI) return false;
 
   return (
     Math.abs(aeqdRingSphericalArea(projRing, tx, ty)) >= TWO_PI ||
-    aeqdRingEnclosesBothPoles(projRing, lat0, tx, ty) ||
-    isInvertedOuterRing(unprojRing)
+    aeqdRingEnclosesBothPoles(projRing, lat0, tx, ty)
   );
 }
 
-// Returns true if an exterior ring of a Polygon/MultiPolygon overflows a hemisphere,
-// strictly encloses both poles, or antipodally seam-wraps CW in the AEQD open disk
-function hasInvertedOuterRing(
+// Returns true if an exterior ring of a Polygon/MultiPolygon overflows a hemisphere
+// or strictly encloses both poles in the AEQD open disk
+function hasHemisphereOverflow(
+  type: string,
+  projCoordinates: unknown,
+  lat0: number,
+  tx: number,
+  ty: number
+): boolean {
+  if (
+    type === "Polygon" &&
+    Array.isArray(projCoordinates) &&
+    projCoordinates.length > 0 &&
+    Array.isArray(projCoordinates[0])
+  ) {
+    return isHemisphereOverflowRing(
+      projCoordinates[0] as Position[],
+      lat0,
+      tx,
+      ty
+    );
+  }
+  if (type === "MultiPolygon" && Array.isArray(projCoordinates)) {
+    for (let i = 0; i < projCoordinates.length; i++) {
+      const projPoly = projCoordinates[i];
+      if (
+        Array.isArray(projPoly) &&
+        projPoly.length > 0 &&
+        Array.isArray(projPoly[0])
+      ) {
+        if (isHemisphereOverflowRing(projPoly[0] as Position[], lat0, tx, ty)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// Post-repair check: returns true if an exterior ring reaching rho >= pi/2 still seam-wraps
+// CW in planar lon/lat after unprojected output repair
+function hasAntipodalInvertedOuterRing(
   type: string,
   projCoordinates: unknown,
   unprojCoordinates: unknown,
-  lat0: number,
   tx: number,
   ty: number
 ): boolean {
@@ -353,7 +394,11 @@ function hasInvertedOuterRing(
   ) {
     const projRing = projCoordinates[0] as Position[];
     const unprojRing = unprojCoordinates[0] as Position[];
-    return isHemisphereOverflowRing(projRing, unprojRing, lat0, tx, ty);
+    return (
+      projRing.length >= 4 &&
+      maxRingRho(projRing, tx, ty) >= HALF_PI &&
+      isInvertedOuterRing(unprojRing)
+    );
   }
   if (
     type === "MultiPolygon" &&
@@ -374,7 +419,11 @@ function hasInvertedOuterRing(
       ) {
         const projRing = projPoly[0] as Position[];
         const unprojRing = unprojPoly[0] as Position[];
-        if (isHemisphereOverflowRing(projRing, unprojRing, lat0, tx, ty)) {
+        if (
+          projRing.length >= 4 &&
+          maxRingRho(projRing, tx, ty) >= HALF_PI &&
+          isInvertedOuterRing(unprojRing)
+        ) {
           return true;
         }
       }
@@ -394,6 +443,7 @@ interface Seg2D {
   id: number;
   ringId: number;
   segIdx: number;
+  origEdgeIdx: number;
   ringSegCount: number;
   x1: number;
   y1: number;
@@ -513,11 +563,40 @@ function pointInBox(px: number, py: number, box: BBox2D): boolean {
   return px >= box.minX && px <= box.maxX && py >= box.minY && py <= box.maxY;
 }
 
+// Deduplicates consecutive XY vertices while recording each clean segment's original edge index
+function dedupProjectedRingWithEdges(ring: Position[]): {
+  clean: Position[];
+  origEdges: number[];
+} {
+  const clean: Position[] = [];
+  const origEdges: number[] = [];
+  if (ring.length === 0) return { clean, origEdges };
+  clean.push(ring[0]);
+  for (let i = 0; i < ring.length - 1; i++) {
+    const next = ring[i + 1];
+    const prev = clean[clean.length - 1];
+    if (prev[0] !== next[0] || prev[1] !== next[1]) {
+      clean.push(next);
+      origEdges.push(i);
+    }
+  }
+  if (
+    clean.length > 1 &&
+    (clean[0][0] !== clean[clean.length - 1][0] ||
+      clean[0][1] !== clean[clean.length - 1][1])
+  ) {
+    clean.push(clean[0]);
+    origEdges.push(Math.max(0, ring.length - 2));
+  }
+  return { clean, origEdges };
+}
+
 // Appends normalized left-to-right 2D segments for a deduplicated closed ring
 function appendRingSegments(
   clean: Position[],
   ringId: number,
-  segs: Seg2D[]
+  segs: Seg2D[],
+  origEdges?: number[]
 ): void {
   const nSegs = clean.length - 1;
   for (let i = 0; i < nSegs; i++) {
@@ -537,6 +616,7 @@ function appendRingSegments(
       id: segs.length,
       ringId,
       segIdx: i,
+      origEdgeIdx: origEdges ? origEdges[i] : i,
       ringSegCount: nSegs,
       x1,
       y1,
@@ -935,13 +1015,26 @@ function avlLowerBoundY(
   return best;
 }
 
-// O(N log N) 3-phase Shamos-Hoey sweep-line detecting invalid intersections and recording inter-ring touches
+// O(N log N) 3-phase Shamos-Hoey sweep-line detecting invalid intersections and recording inter-ring touches.
+// When badSegFlags is provided, records all violating segment IDs instead of stopping at the first hit.
 function checkSegmentsAndTouches(
   segs: Seg2D[],
-  touches: TouchEvent[] | null
+  touches: TouchEvent[] | null,
+  badSegFlags: Uint8Array | null = null
 ): boolean {
   const n = segs.length;
   if (n <= 1) return false;
+  let foundBad = false;
+  const checkPair = (a: Seg2D, b: Seg2D): boolean => {
+    if (!classifySegmentPair(a, b, touches)) return false;
+    foundBad = true;
+    if (badSegFlags !== null) {
+      badSegFlags[a.id] = 1;
+      badSegFlags[b.id] = 1;
+      return false;
+    }
+    return true;
+  };
   if (n <= 64) {
     segs.sort((a, b) => a.minX - b.minX);
     for (let i = 0; i < n; i++) {
@@ -949,10 +1042,10 @@ function checkSegmentsAndTouches(
       for (let j = i + 1; j < n; j++) {
         const b = segs[j];
         if (b.minX > a.maxX) break;
-        if (classifySegmentPair(a, b, touches)) return true;
+        if (checkPair(a, b)) return true;
       }
     }
-    return false;
+    return foundBad;
   }
 
   let globalMinY = segs[0].minY;
@@ -999,23 +1092,19 @@ function checkSegmentsAndTouches(
       let p = avlPrev(node);
       const prevSeg = p ? p.seg : null;
       while (p) {
-        if (classifySegmentPair(s, p.seg, touches)) return true;
+        if (checkPair(s, p.seg)) return true;
         if (Math.abs(segYAt(p.seg, sweepX) - s.y2) > yEps) break;
         p = avlPrev(p);
       }
       let q = avlNext(node);
       const nextSeg = q ? q.seg : null;
       while (q) {
-        if (classifySegmentPair(s, q.seg, touches)) return true;
+        if (checkPair(s, q.seg)) return true;
         if (Math.abs(segYAt(q.seg, sweepX) - s.y2) > yEps) break;
         q = avlNext(q);
       }
       avlRemove(tree, node, nodeOf);
-      if (
-        prevSeg &&
-        nextSeg &&
-        classifySegmentPair(prevSeg, nextSeg, touches)
-      ) {
+      if (prevSeg && nextSeg && checkPair(prevSeg, nextSeg)) {
         return true;
       }
     }
@@ -1027,13 +1116,13 @@ function checkSegmentsAndTouches(
       nodeOf[s.id] = node;
       let p = avlPrev(node);
       while (p) {
-        if (classifySegmentPair(s, p.seg, touches)) return true;
+        if (checkPair(s, p.seg)) return true;
         if (Math.abs(segYAt(p.seg, sweepX) - s.y1) > yEps) break;
         p = avlPrev(p);
       }
       let q = avlNext(node);
       while (q) {
-        if (classifySegmentPair(s, q.seg, touches)) return true;
+        if (checkPair(s, q.seg)) return true;
         if (Math.abs(segYAt(q.seg, sweepX) - s.y1) > yEps) break;
         q = avlNext(q);
       }
@@ -1047,13 +1136,13 @@ function checkSegmentsAndTouches(
         for (let j = i + 1; j < ending.length; j++) {
           const b = ending[j];
           if (b.y2 - a.y2 > yEps) break;
-          if (classifySegmentPair(a, b, touches)) return true;
+          if (checkPair(a, b)) return true;
         }
       }
     }
     if (ending.length > 0 && starting.length > 0) {
       if (ending.length === 1 && starting.length === 1) {
-        if (classifySegmentPair(ending[0], starting[0], touches)) return true;
+        if (checkPair(ending[0], starting[0])) return true;
       } else {
         starting.sort((a, b) => a.y1 - b.y1);
         let j0 = 0;
@@ -1063,7 +1152,7 @@ function checkSegmentsAndTouches(
           for (let j = j0; j < starting.length; j++) {
             const s = starting[j];
             if (s.y1 > e.y2 + yEps) break;
-            if (classifySegmentPair(e, s, touches)) return true;
+            if (checkPair(e, s)) return true;
           }
         }
       }
@@ -1076,7 +1165,7 @@ function checkSegmentsAndTouches(
           for (let j = i + 1; j < verts.length; j++) {
             const b = verts[j];
             if (b.y1 > a.y2 + yEps) break;
-            if (classifySegmentPair(a, b, touches)) return true;
+            if (checkPair(a, b)) return true;
           }
         }
       }
@@ -1085,16 +1174,16 @@ function checkSegmentsAndTouches(
         let cur = avlLowerBoundY(tree, v.y1 - yEps, sweepX);
         if (cur) {
           const below = avlPrev(cur);
-          if (below && classifySegmentPair(v, below.seg, touches)) return true;
+          if (below && checkPair(v, below.seg)) return true;
           while (cur) {
-            if (classifySegmentPair(v, cur.seg, touches)) return true;
+            if (checkPair(v, cur.seg)) return true;
             if (segPointOrient(cur.seg, sweepX, v.y2 + yEps) < 0) break;
             cur = avlNext(cur);
           }
         } else if (tree.root) {
           let maxNode = tree.root;
           while (maxNode.right) maxNode = maxNode.right;
-          if (classifySegmentPair(v, maxNode.seg, touches)) return true;
+          if (checkPair(v, maxNode.seg)) return true;
         }
         if (ending.length > 0) {
           const lowY = v.y1 - yEps;
@@ -1109,13 +1198,13 @@ function checkSegmentsAndTouches(
           for (let j = lo; j < ending.length; j++) {
             const e = ending[j];
             if (e.y2 > highY) break;
-            if (classifySegmentPair(v, e, touches)) return true;
+            if (checkPair(v, e)) return true;
           }
         }
       }
     }
   }
-  return false;
+  return foundBad;
 }
 
 // Tests whether inter-ring touch points within a single Polygon form a cycle (disconnected interior)
@@ -1327,6 +1416,124 @@ function countDistinctTouchesForPair(
   return pts.length;
 }
 
+// Returns true if exterior ringA of member A enters the interior of member B
+function memberEntersPolygon(
+  ringA: Position[],
+  boxA: BBox2D,
+  ringIdA: number,
+  cleanB: Position[][],
+  boxesB: BBox2D[],
+  bStart: number,
+  interTouches: TouchEvent[]
+): boolean {
+  const boxB = boxesB[0];
+  if (boxesDisjoint(boxA, boxB)) return false;
+  const bEnd = bStart + cleanB.length;
+  const spanA = Math.max(boxA.maxX - boxA.minX, boxA.maxY - boxA.minY);
+  const spanB = Math.max(boxB.maxX - boxB.minX, boxB.maxY - boxB.minY);
+  const span = Math.min(spanA, spanB);
+  const touchCount =
+    interTouches.length > 0
+      ? countDistinctTouchesForPair(interTouches, ringIdA, bStart, bEnd, span)
+      : 0;
+  if (touchCount <= 1) {
+    let resolved = false;
+    const n = ringA.length - 1;
+    for (let i = 0; i < n; i++) {
+      const cls = pointInPolygon2d(ringA[i][0], ringA[i][1], cleanB, boxesB);
+      if (cls > 0) return true;
+      if (cls < 0) {
+        resolved = true;
+        break;
+      }
+    }
+    if (!resolved) {
+      for (let i = 0; i < n; i++) {
+        const mx = 0.5 * (ringA[i][0] + ringA[i + 1][0]);
+        const my = 0.5 * (ringA[i][1] + ringA[i + 1][1]);
+        const cls = pointInPolygon2d(mx, my, cleanB, boxesB);
+        if (cls > 0) return true;
+        if (cls < 0) {
+          resolved = true;
+          break;
+        }
+      }
+    }
+    return !resolved;
+  }
+
+  // Collect all interior touch parameters t in (0, 1) per edge of ringA against polyB
+  const edgeTouchParams = new Map<number, number[]>();
+  for (let i = 0; i < interTouches.length; i++) {
+    const t = interTouches[i];
+    let segIdx = -1;
+    if (t.ringA === ringIdA && t.ringB >= bStart && t.ringB < bEnd) {
+      segIdx = t.segA;
+    } else if (t.ringB === ringIdA && t.ringA >= bStart && t.ringA < bEnd) {
+      segIdx = t.segB;
+    }
+    if (segIdx < 0) continue;
+    const ex1 = ringA[segIdx][0];
+    const ey1 = ringA[segIdx][1];
+    const edx = ringA[segIdx + 1][0] - ex1;
+    const edy = ringA[segIdx + 1][1] - ey1;
+    const len2 = edx * edx + edy * edy;
+    if (len2 > 0) {
+      const param = ((t.x - ex1) * edx + (t.y - ey1) * edy) / len2;
+      if (param > 1e-12 && param < 1 - 1e-12) {
+        let arr = edgeTouchParams.get(segIdx);
+        if (!arr) {
+          arr = [];
+          edgeTouchParams.set(segIdx, arr);
+        }
+        arr.push(param);
+      }
+    }
+  }
+  const n = ringA.length - 1;
+  for (let i = 0; i < n; i++) {
+    const vx = ringA[i][0];
+    const vy = ringA[i][1];
+    const nx = ringA[i + 1][0];
+    const ny = ringA[i + 1][1];
+    if (
+      (vx < boxB.minX && nx < boxB.minX) ||
+      (vx > boxB.maxX && nx > boxB.maxX) ||
+      (vy < boxB.minY && ny < boxB.minY) ||
+      (vy > boxB.maxY && ny > boxB.maxY)
+    ) {
+      continue;
+    }
+    if (pointInPolygon2d(vx, vy, cleanB, boxesB) > 0) return true;
+    const params = edgeTouchParams.get(i);
+    if (!params) {
+      if (
+        pointInPolygon2d(0.5 * (vx + nx), 0.5 * (vy + ny), cleanB, boxesB) > 0
+      ) {
+        return true;
+      }
+    } else {
+      params.sort((u, v) => u - v);
+      const dx = nx - vx;
+      const dy = ny - vy;
+      let prevT = 0;
+      for (let k = 0; k <= params.length; k++) {
+        const curT = k < params.length ? params[k] : 1;
+        if (curT - prevT > 1e-12) {
+          const midT = 0.5 * (prevT + curT);
+          if (
+            pointInPolygon2d(vx + midT * dx, vy + midT * dy, cleanB, boxesB) > 0
+          ) {
+            return true;
+          }
+        }
+        prevT = curT;
+      }
+    }
+  }
+  return false;
+}
+
 // Verifies projected Polygon/MultiPolygon topology in AEQD space before running JSTS BufferOp
 function isProjectedPolygonalValid(type: string, coords: unknown): boolean {
   if (type === "Polygon" && Array.isArray(coords)) {
@@ -1412,144 +1619,37 @@ function isProjectedPolygonalValid(type: string, coords: unknown): boolean {
 
     // Verify no MultiPolygon member exterior enters the interior of another member
     for (let a = 0; a < cleanPolys.length; a++) {
-      const ringA = cleanPolys[a][0];
-      const boxA = polyBoxes[a][0];
-      const ringIdA = ringStart[a];
-      const spanA = Math.max(boxA.maxX - boxA.minX, boxA.maxY - boxA.minY);
       for (let b = 0; b < cleanPolys.length; b++) {
         if (a === b) continue;
-        const boxB = polyBoxes[b][0];
-        if (boxesDisjoint(boxA, boxB)) continue;
-        const bStart = ringStart[b];
-        const bEnd = bStart + cleanPolys[b].length;
-        const spanB = Math.max(boxB.maxX - boxB.minX, boxB.maxY - boxB.minY);
-        const span = Math.min(spanA, spanB);
-        const touchCount =
-          interTouches.length > 0
-            ? countDistinctTouchesForPair(
-                interTouches,
-                ringIdA,
-                bStart,
-                bEnd,
-                span
-              )
-            : 0;
-        if (touchCount <= 1) {
-          let resolved = false;
-          const n = ringA.length - 1;
-          for (let i = 0; i < n; i++) {
-            const cls = pointInPolygon2d(
-              ringA[i][0],
-              ringA[i][1],
-              cleanPolys[b],
-              polyBoxes[b]
-            );
-            if (cls > 0) return false;
-            if (cls < 0) {
-              resolved = true;
-              break;
-            }
-          }
-          if (!resolved) {
-            for (let i = 0; i < n; i++) {
-              const mx = 0.5 * (ringA[i][0] + ringA[i + 1][0]);
-              const my = 0.5 * (ringA[i][1] + ringA[i + 1][1]);
-              const cls = pointInPolygon2d(mx, my, cleanPolys[b], polyBoxes[b]);
-              if (cls > 0) return false;
-              if (cls < 0) {
-                resolved = true;
-                break;
-              }
-            }
-          }
-          if (!resolved) return false;
-        } else {
-          // Collect all interior touch parameters t in (0, 1) per edge of ringA against polyB
-          const edgeTouchParams = new Map<number, number[]>();
-          for (let i = 0; i < interTouches.length; i++) {
-            const t = interTouches[i];
-            let segIdx = -1;
-            if (t.ringA === ringIdA && t.ringB >= bStart && t.ringB < bEnd) {
-              segIdx = t.segA;
-            } else if (
-              t.ringB === ringIdA &&
-              t.ringA >= bStart &&
-              t.ringA < bEnd
-            ) {
-              segIdx = t.segB;
-            }
-            if (segIdx < 0) continue;
-            const ex1 = ringA[segIdx][0];
-            const ey1 = ringA[segIdx][1];
-            const edx = ringA[segIdx + 1][0] - ex1;
-            const edy = ringA[segIdx + 1][1] - ey1;
-            const len2 = edx * edx + edy * edy;
-            if (len2 > 0) {
-              const param = ((t.x - ex1) * edx + (t.y - ey1) * edy) / len2;
-              if (param > 1e-12 && param < 1 - 1e-12) {
-                let arr = edgeTouchParams.get(segIdx);
-                if (!arr) {
-                  arr = [];
-                  edgeTouchParams.set(segIdx, arr);
-                }
-                arr.push(param);
-              }
-            }
-          }
-          const n = ringA.length - 1;
-          for (let i = 0; i < n; i++) {
-            const vx = ringA[i][0];
-            const vy = ringA[i][1];
-            const nx = ringA[i + 1][0];
-            const ny = ringA[i + 1][1];
-            if (
-              (vx < boxB.minX && nx < boxB.minX) ||
-              (vx > boxB.maxX && nx > boxB.maxX) ||
-              (vy < boxB.minY && ny < boxB.minY) ||
-              (vy > boxB.maxY && ny > boxB.maxY)
-            ) {
-              continue;
-            }
-            if (pointInPolygon2d(vx, vy, cleanPolys[b], polyBoxes[b]) > 0) {
-              return false;
-            }
-            const params = edgeTouchParams.get(i);
-            if (!params) {
-              const mx = 0.5 * (vx + nx);
-              const my = 0.5 * (vy + ny);
-              if (pointInPolygon2d(mx, my, cleanPolys[b], polyBoxes[b]) > 0) {
-                return false;
-              }
-            } else {
-              params.sort((u, v) => u - v);
-              const dx = nx - vx;
-              const dy = ny - vy;
-              let prevT = 0;
-              for (let k = 0; k <= params.length; k++) {
-                const curT = k < params.length ? params[k] : 1;
-                if (curT - prevT > 1e-12) {
-                  const midT = 0.5 * (prevT + curT);
-                  if (
-                    pointInPolygon2d(
-                      vx + midT * dx,
-                      vy + midT * dy,
-                      cleanPolys[b],
-                      polyBoxes[b]
-                    ) > 0
-                  ) {
-                    return false;
-                  }
-                }
-                prevT = curT;
-              }
-            }
-          }
+        if (
+          memberEntersPolygon(
+            cleanPolys[a][0],
+            polyBoxes[a][0],
+            ringStart[a],
+            cleanPolys[b],
+            polyBoxes[b],
+            ringStart[b],
+            interTouches
+          )
+        ) {
+          return false;
         }
       }
     }
     return true;
   }
   return true;
+}
+
+// Returns true if a single ring flips orientation (or collapses to zero area) between lon/lat and math-AEQD
+function hasRingOrientationFlipped(
+  lonlatRing: Position[],
+  projRing: Position[]
+): boolean {
+  const llArea = ringSignedArea2d(lonlatRing);
+  const mathAeqdArea = -ringSignedArea2d(projRing);
+  if (llArea === 0 && mathAeqdArea === 0) return false;
+  return llArea * mathAeqdArea <= 0;
 }
 
 // Returns true if a ring of a single Polygon flips orientation between lon/lat and math-AEQD
@@ -1562,27 +1662,6 @@ function hasPolygonOrientationFlipped(
     const llArea = ringSignedArea2d(lonlatRings[r]);
     const mathAeqdArea = -ringSignedArea2d(projRings[r]);
     if (llArea * mathAeqdArea < 0) return true;
-  }
-  return false;
-}
-
-// O(N) fast check whether a ring edge in a single Polygon exceeds minSpan
-function hasPolygonEdgeExceeding(
-  rings: Position[][],
-  minSpan: number,
-  euclidean: boolean
-): boolean {
-  for (let r = 0; r < rings.length; r++) {
-    const ring = rings[r];
-    for (let i = 0; i < ring.length - 1; i++) {
-      const dx = Math.abs(ring[i + 1][0] - ring[i][0]);
-      const dy = Math.abs(ring[i + 1][1] - ring[i][1]);
-      if (euclidean) {
-        if (Math.hypot(dx, dy) > minSpan) return true;
-      } else if (dx > minSpan || dy > minSpan) {
-        return true;
-      }
-    }
   }
   return false;
 }
@@ -1644,67 +1723,894 @@ function densifyPolygonCoords(
   return rings.map((ring) => densifyRingCoords(ring, maxStepDeg));
 }
 
-// Returns maximum single-edge longitude jump across all rings of a single Polygon
-function maxPolygonLonJump(rings: Position[][]): number {
+// Returns maximum single-edge longitude jump for a single LinearRing
+function maxRingLonJump(ring: Position[]): number {
   let maxJump = 0;
-  for (let r = 0; r < rings.length; r++) {
-    const ring = rings[r];
-    for (let i = 0; i < ring.length - 1; i++) {
-      const jump = Math.abs(ring[i + 1][0] - ring[i][0]);
-      if (jump > maxJump) maxJump = jump;
-    }
+  for (let i = 0; i < ring.length - 1; i++) {
+    const jump = Math.abs(ring[i + 1][0] - ring[i][0]);
+    if (jump > maxJump) maxJump = jump;
   }
   return maxJump;
 }
 
-// Estimates total vertices if AEQD edges of a single Polygon longer than maxStepM are subdivided
-function estimateDensifiedAeqdPolygonVertices(
-  rings: Position[][],
-  maxStepM: number
-): number {
-  let total = 0;
-  let subdivided = false;
+// Returns maximum single-edge longitude jump across all rings of a single Polygon
+function maxPolygonLonJump(rings: Position[][]): number {
+  let maxJump = 0;
   for (let r = 0; r < rings.length; r++) {
-    const ring = rings[r];
-    total += 1;
-    for (let i = 0; i < ring.length - 1; i++) {
-      const len = Math.hypot(
-        ring[i + 1][0] - ring[i][0],
-        ring[i + 1][1] - ring[i][1]
+    const jump = maxRingLonJump(rings[r]);
+    if (jump > maxJump) maxJump = jump;
+  }
+  return maxJump;
+}
+
+// Evaluates midpoint mapping and sagitta for one ring, marking edges overlapping targetBox
+// (when provided) or ranking among the ring's highest-sagitta edges.
+// Returns false if a mapped midpoint is non-finite or exceeds the <= 180 deg lon-jump guard.
+function markRingSagittaEdges(
+  srcRing: Position[],
+  dstRing: Position[],
+  mapPoint: (pt: Position) => Position | null,
+  checkLonJump: boolean,
+  marks: Uint8Array,
+  midSrcCache: Array<Position | null>,
+  midDstCache: Array<Position | null>,
+  targetBox: BBox2D | null
+): boolean {
+  const n = srcRing.length - 1;
+  const sags = new Float64Array(n);
+  let maxSag = 0;
+  let markedTarget = false;
+  for (let i = 0; i < n; i++) {
+    const aSrc = srcRing[i];
+    const bSrc = srcRing[i + 1];
+    const mx = 0.5 * (aSrc[0] + bSrc[0]);
+    const my = 0.5 * (aSrc[1] + bSrc[1]);
+    if (
+      (mx === aSrc[0] && my === aSrc[1]) ||
+      (mx === bSrc[0] && my === bSrc[1])
+    ) {
+      continue;
+    }
+    let mDst = midDstCache[i];
+    if (mDst === null) {
+      const mSrc: Position = [mx, my];
+      const mapped = mapPoint(mSrc);
+      if (
+        !mapped ||
+        !Number.isFinite(mapped[0]) ||
+        !Number.isFinite(mapped[1])
+      ) {
+        return false;
+      }
+      if (
+        checkLonJump &&
+        (Math.abs(mapped[0] - dstRing[i][0]) > 180 ||
+          Math.abs(dstRing[i + 1][0] - mapped[0]) > 180)
+      ) {
+        return false;
+      }
+      midSrcCache[i] = mSrc;
+      midDstCache[i] = mapped;
+      mDst = mapped;
+    }
+    const ax = dstRing[i][0];
+    const ay = dstRing[i][1];
+    const bx = dstRing[i + 1][0];
+    const by = dstRing[i + 1][1];
+    const sag = Math.hypot(
+      mDst[0] - 0.5 * (ax + bx),
+      mDst[1] - 0.5 * (ay + by)
+    );
+    sags[i] = sag;
+    if (sag > maxSag) maxSag = sag;
+    if (targetBox !== null && sag > 0) {
+      const eMinX = Math.min(ax, bx, mDst[0]) - sag;
+      const eMaxX = Math.max(ax, bx, mDst[0]) + sag;
+      const eMinY = Math.min(ay, by, mDst[1]) - sag;
+      const eMaxY = Math.max(ay, by, mDst[1]) + sag;
+      if (
+        eMaxX >= targetBox.minX &&
+        targetBox.maxX >= eMinX &&
+        eMaxY >= targetBox.minY &&
+        targetBox.maxY >= eMinY
+      ) {
+        marks[i] = 1;
+        markedTarget = true;
+      }
+    }
+  }
+  if (!markedTarget && maxSag > 0) {
+    const thresh = 0.25 * maxSag;
+    for (let i = 0; i < n; i++) {
+      if (sags[i] >= thresh) marks[i] = 1;
+    }
+  }
+  return true;
+}
+
+// Applies marked edge bisections to a single Polygon's (srcRings, dstRings) pair while
+// enforcing float64 progress, vertex budget, finiteness, and optional <= 180 deg lon-jump bounds.
+function applyPolygonBisections(
+  srcRings: Position[][],
+  dstRings: Position[][],
+  marks: Uint8Array[],
+  midSrcCaches: Array<Array<Position | null>>,
+  midDstCaches: Array<Array<Position | null>>,
+  mapPoint: (pt: Position) => Position | null,
+  checkLonJump: boolean,
+  curVerts: number,
+  maxVerts: number
+): { src: Position[][]; dst: Position[][]; verts: number } | null {
+  let added = 0;
+  for (let r = 0; r < srcRings.length; r++) {
+    const ring = srcRings[r];
+    const rMarks = marks[r];
+    const n = ring.length - 1;
+    for (let i = 0; i < n; i++) {
+      if (rMarks[i] === 0) continue;
+      const a = ring[i];
+      const b = ring[i + 1];
+      const mx = 0.5 * (a[0] + b[0]);
+      const my = 0.5 * (a[1] + b[1]);
+      if ((mx === a[0] && my === a[1]) || (mx === b[0] && my === b[1])) {
+        rMarks[i] = 0;
+        continue;
+      }
+      added++;
+    }
+  }
+  if (added === 0 || curVerts + added > maxVerts) return null;
+
+  const nextSrc: Position[][] = new Array(srcRings.length);
+  const nextDst: Position[][] = new Array(dstRings.length);
+  for (let r = 0; r < srcRings.length; r++) {
+    const sRing = srcRings[r];
+    const dRing = dstRings[r];
+    const rMarks = marks[r];
+    const msCache = midSrcCaches[r];
+    const mdCache = midDstCaches[r];
+    const n = sRing.length - 1;
+    let ringAdded = 0;
+    for (let i = 0; i < n; i++) {
+      if (rMarks[i] !== 0) ringAdded++;
+    }
+    if (ringAdded === 0) {
+      nextSrc[r] = sRing;
+      nextDst[r] = dRing;
+      continue;
+    }
+    const outS: Position[] = [sRing[0]];
+    const outD: Position[] = [dRing[0]];
+    for (let i = 0; i < n; i++) {
+      if (rMarks[i] !== 0) {
+        let mSrc = msCache[i];
+        let mDst = mdCache[i];
+        if (mSrc === null || mDst === null) {
+          mSrc = [
+            0.5 * (sRing[i][0] + sRing[i + 1][0]),
+            0.5 * (sRing[i][1] + sRing[i + 1][1]),
+          ];
+          const mapped = mapPoint(mSrc);
+          if (
+            !mapped ||
+            !Number.isFinite(mapped[0]) ||
+            !Number.isFinite(mapped[1])
+          ) {
+            return null;
+          }
+          if (
+            checkLonJump &&
+            (Math.abs(mapped[0] - dRing[i][0]) > 180 ||
+              Math.abs(dRing[i + 1][0] - mapped[0]) > 180)
+          ) {
+            return null;
+          }
+          mDst = mapped;
+        }
+        outS.push(mSrc);
+        outD.push(mDst);
+      }
+      outS.push(sRing[i + 1]);
+      outD.push(dRing[i + 1]);
+    }
+    nextSrc[r] = outS;
+    nextDst[r] = outD;
+  }
+  return { src: nextSrc, dst: nextDst, verts: curVerts + added };
+}
+
+// Targeted adaptive edge bisection for a single Polygon (or single ring wrapped as 1-ring Polygon).
+// Bisects only offending (crossing, flipped, or mis-nested) edges until dstRings is OGC-valid and
+// orientation-preserving relative to srcRings, bounded by MAX_ADAPTIVE_ROUNDS and maxVerts.
+function bisectPolygonAdaptive(
+  startSrc: Position[][],
+  startDst: Position[][],
+  mapPoint: (pt: Position) => Position | null,
+  checkLonJump: boolean,
+  maxVerts: number
+): { src: Position[][]; dst: Position[][]; verts: number } | null {
+  let curSrc = startSrc;
+  let curDst = startDst;
+  let curVerts = countPolygonVertices(curSrc);
+  const nRings = curSrc.length;
+  if (nRings === 0) return null;
+
+  for (let round = 0; round <= MAX_ADAPTIVE_ROUNDS; round++) {
+    const cleanRings: Position[][] = new Array(nRings);
+    const ringOrigEdges: number[][] = new Array(nRings);
+    const boxes: Array<BBox2D | null> = new Array(nRings).fill(null);
+    const absAreas = new Float64Array(nRings);
+    const ringBad = new Uint8Array(nRings);
+    const segs: Seg2D[] = [];
+    let anyRingBad = false;
+
+    for (let r = 0; r < nRings; r++) {
+      const flipped = hasRingOrientationFlipped(curSrc[r], curDst[r]);
+      const { clean, origEdges } = dedupProjectedRingWithEdges(curDst[r]);
+      cleanRings[r] = clean;
+      ringOrigEdges[r] = origEdges;
+      if (clean.length < 4) {
+        ringBad[r] = 1;
+        anyRingBad = true;
+        continue;
+      }
+      const area = Math.abs(ringSignedArea2d(clean));
+      absAreas[r] = area;
+      boxes[r] = computeRingBBox(clean);
+      if (area === 0 || flipped) {
+        ringBad[r] = 1;
+        anyRingBad = true;
+      }
+      appendRingSegments(clean, r, segs, origEdges);
+    }
+
+    const touches: TouchEvent[] | null = nRings > 1 ? [] : null;
+    const badSegFlags = new Uint8Array(segs.length);
+    const hasSegViolation = checkSegmentsAndTouches(segs, touches, badSegFlags);
+
+    let disconnected = false;
+    const outerFailHoles: number[] = [];
+    const nestedHolePairs: Array<[number, number]> = [];
+    if (
+      nRings > 1 &&
+      boxes[0] !== null &&
+      cleanRings[0].length >= 4 &&
+      absAreas[0] > 0
+    ) {
+      if (
+        touches !== null &&
+        hasDisconnectedPolygonInterior(nRings, touches, boxes[0])
+      ) {
+        disconnected = true;
+      }
+      const outer = cleanRings[0];
+      const outerBox = boxes[0];
+      for (let h = 1; h < nRings; h++) {
+        if (cleanRings[h].length < 4 || boxes[h] === null) continue;
+        if (
+          absAreas[h] >= absAreas[0] ||
+          !boxContainsBox(outerBox, boxes[h]!) ||
+          classifyRingVsRing(cleanRings[h], outer, outerBox) <= 0
+        ) {
+          outerFailHoles.push(h);
+        }
+      }
+      for (let h = 1; h < nRings; h++) {
+        if (cleanRings[h].length < 4 || boxes[h] === null) continue;
+        for (let k = 1; k < nRings; k++) {
+          if (k === h || cleanRings[k].length < 4 || boxes[k] === null) {
+            continue;
+          }
+          if (
+            absAreas[h] >= absAreas[k] ||
+            !boxContainsBox(boxes[k]!, boxes[h]!)
+          ) {
+            continue;
+          }
+          if (
+            classifyRingVsRing(cleanRings[h], cleanRings[k], boxes[k]!) >= 0
+          ) {
+            nestedHolePairs.push([h, k]);
+          }
+        }
+      }
+    }
+
+    const isValid =
+      !anyRingBad &&
+      !hasSegViolation &&
+      !disconnected &&
+      outerFailHoles.length === 0 &&
+      nestedHolePairs.length === 0;
+    if (isValid) {
+      return { src: curSrc, dst: curDst, verts: curVerts };
+    }
+    if (round === MAX_ADAPTIVE_ROUNDS) return null;
+
+    const marks: Uint8Array[] = new Array(nRings);
+    const midSrcCaches: Array<Array<Position | null>> = new Array(nRings);
+    const midDstCaches: Array<Array<Position | null>> = new Array(nRings);
+    for (let r = 0; r < nRings; r++) {
+      const nE = curSrc[r].length - 1;
+      marks[r] = new Uint8Array(nE);
+      midSrcCaches[r] = new Array<Position | null>(nE).fill(null);
+      midDstCaches[r] = new Array<Position | null>(nE).fill(null);
+    }
+
+    let anyMarked = false;
+    for (let i = 0; i < segs.length; i++) {
+      if (badSegFlags[segs[i].id] !== 0) {
+        marks[segs[i].ringId][segs[i].origEdgeIdx] = 1;
+        anyMarked = true;
+      }
+    }
+    if (disconnected && touches !== null) {
+      for (let i = 0; i < touches.length; i++) {
+        const t = touches[i];
+        const eA = ringOrigEdges[t.ringA][t.segA];
+        const eB = ringOrigEdges[t.ringB][t.segB];
+        if (eA !== undefined) {
+          marks[t.ringA][eA] = 1;
+          anyMarked = true;
+        }
+        if (eB !== undefined) {
+          marks[t.ringB][eB] = 1;
+          anyMarked = true;
+        }
+      }
+    }
+    for (let r = 0; r < nRings; r++) {
+      if (ringBad[r] !== 0) {
+        if (
+          !markRingSagittaEdges(
+            curSrc[r],
+            curDst[r],
+            mapPoint,
+            checkLonJump,
+            marks[r],
+            midSrcCaches[r],
+            midDstCaches[r],
+            null
+          )
+        ) {
+          return null;
+        }
+        anyMarked = true;
+      }
+    }
+    for (let i = 0; i < outerFailHoles.length; i++) {
+      const h = outerFailHoles[i];
+      if (
+        !markRingSagittaEdges(
+          curSrc[0],
+          curDst[0],
+          mapPoint,
+          checkLonJump,
+          marks[0],
+          midSrcCaches[0],
+          midDstCaches[0],
+          boxes[h]
+        )
+      ) {
+        return null;
+      }
+      if (
+        !markRingSagittaEdges(
+          curSrc[h],
+          curDst[h],
+          mapPoint,
+          checkLonJump,
+          marks[h],
+          midSrcCaches[h],
+          midDstCaches[h],
+          null
+        )
+      ) {
+        return null;
+      }
+      anyMarked = true;
+    }
+    for (let i = 0; i < nestedHolePairs.length; i++) {
+      const [h, k] = nestedHolePairs[i];
+      if (
+        !markRingSagittaEdges(
+          curSrc[k],
+          curDst[k],
+          mapPoint,
+          checkLonJump,
+          marks[k],
+          midSrcCaches[k],
+          midDstCaches[k],
+          boxes[h]
+        )
+      ) {
+        return null;
+      }
+      if (
+        !markRingSagittaEdges(
+          curSrc[h],
+          curDst[h],
+          mapPoint,
+          checkLonJump,
+          marks[h],
+          midSrcCaches[h],
+          midDstCaches[h],
+          null
+        )
+      ) {
+        return null;
+      }
+      anyMarked = true;
+    }
+    if (!anyMarked) {
+      for (let r = 0; r < nRings; r++) {
+        if (
+          !markRingSagittaEdges(
+            curSrc[r],
+            curDst[r],
+            mapPoint,
+            checkLonJump,
+            marks[r],
+            midSrcCaches[r],
+            midDstCaches[r],
+            null
+          )
+        ) {
+          return null;
+        }
+      }
+    }
+
+    const next = applyPolygonBisections(
+      curSrc,
+      curDst,
+      marks,
+      midSrcCaches,
+      midDstCaches,
+      mapPoint,
+      checkLonJump,
+      curVerts,
+      maxVerts
+    );
+    if (next === null) return null;
+    curSrc = next.src;
+    curDst = next.dst;
+    curVerts = next.verts;
+  }
+  return null;
+}
+
+// Targeted adaptive edge bisection across eligible members of a MultiPolygon (or multiple <=180 deg
+// interior holes treated as 1-ring members), leaving ineligible (>180 deg) members untouched.
+function bisectMultiPolygonAdaptive(
+  startSrc: Position[][][],
+  startDst: Position[][][],
+  eligible: boolean[],
+  allIneligibleValid: boolean,
+  mapPoint: (pt: Position) => Position | null,
+  checkLonJump: boolean,
+  maxVerts: number
+): { src: Position[][][]; dst: Position[][][]; verts: number } | null {
+  const nPolys = startSrc.length;
+  const checkIndices: number[] = [];
+  for (let p = 0; p < nPolys; p++) {
+    if (allIneligibleValid || eligible[p]) checkIndices.push(p);
+  }
+  if (checkIndices.length <= 1) {
+    return {
+      src: startSrc,
+      dst: startDst,
+      verts: startSrc.reduce(
+        (acc, poly) => acc + countPolygonVertices(poly),
+        0
+      ),
+    };
+  }
+
+  let curSrc = startSrc.slice();
+  let curDst = startDst.slice();
+  let curVerts = 0;
+  for (let p = 0; p < nPolys; p++) curVerts += countPolygonVertices(curSrc[p]);
+
+  for (let round = 0; round <= MAX_ADAPTIVE_ROUNDS; round++) {
+    const m = checkIndices.length;
+    const cleanPolys: Position[][][] = new Array(m);
+    const polyBoxes: BBox2D[][] = new Array(m);
+    const polyAreas: number[][] = new Array(m);
+    const ringStart: number[] = new Array(m);
+    const ringToCheck: number[] = [];
+    const ringToLocal: number[] = [];
+    const ringOrigEdges: number[][] = [];
+    const allSegs: Seg2D[] = [];
+    let nextRingId = 0;
+
+    const flippedPairs: Array<[number, number]> = [];
+    let anyDegenerate = false;
+
+    for (let c = 0; c < m; c++) {
+      const p = checkIndices[c];
+      const sRings = curSrc[p];
+      const dRings = curDst[p];
+      ringStart[c] = nextRingId;
+      const cClean: Position[][] = [];
+      const cBoxes: BBox2D[] = [];
+      const cAreas: number[] = [];
+      for (let r = 0; r < dRings.length; r++) {
+        const { clean, origEdges } = dedupProjectedRingWithEdges(dRings[r]);
+        const area = clean.length >= 4 ? Math.abs(ringSignedArea2d(clean)) : 0;
+        if (clean.length < 4 || area === 0) {
+          anyDegenerate = true;
+          if (eligible[p]) flippedPairs.push([p, r]);
+        } else if (
+          eligible[p] &&
+          hasRingOrientationFlipped(sRings[r], dRings[r])
+        ) {
+          flippedPairs.push([p, r]);
+        }
+        const box =
+          clean.length > 0
+            ? computeRingBBox(clean)
+            : { minX: 0, maxX: 0, minY: 0, maxY: 0 };
+        cClean.push(clean);
+        cBoxes.push(box);
+        cAreas.push(area);
+        ringToCheck.push(c);
+        ringToLocal.push(r);
+        ringOrigEdges.push(origEdges);
+        if (clean.length >= 4) {
+          appendRingSegments(clean, nextRingId, allSegs, origEdges);
+        }
+        nextRingId++;
+      }
+      cleanPolys[c] = cClean;
+      polyBoxes[c] = cBoxes;
+      polyAreas[c] = cAreas;
+    }
+
+    const allTouches: TouchEvent[] = [];
+    const badSegFlags = new Uint8Array(allSegs.length);
+    const hasSegViolation = checkSegmentsAndTouches(
+      allSegs,
+      allTouches,
+      badSegFlags
+    );
+
+    const intraTouches: TouchEvent[][] = cleanPolys.map(() => []);
+    const interTouches: TouchEvent[] = [];
+    for (let i = 0; i < allTouches.length; i++) {
+      const t = allTouches[i];
+      const cA = ringToCheck[t.ringA];
+      const cB = ringToCheck[t.ringB];
+      if (cA === cB) {
+        const base = ringStart[cA];
+        intraTouches[cA].push({
+          ringA: t.ringA - base,
+          segA: t.segA,
+          ringB: t.ringB - base,
+          segB: t.segB,
+          x: t.x,
+          y: t.y,
+        });
+      } else {
+        interTouches.push(t);
+      }
+    }
+
+    const holeFailPolys: number[] = [];
+    if (!anyDegenerate) {
+      for (let c = 0; c < m; c++) {
+        if (
+          !validatePolygonHoles(
+            cleanPolys[c],
+            polyBoxes[c],
+            polyAreas[c],
+            intraTouches[c]
+          )
+        ) {
+          holeFailPolys.push(c);
+        }
+      }
+    }
+
+    const containFailPairs: Array<[number, number]> = [];
+    if (!anyDegenerate && !hasSegViolation && holeFailPolys.length === 0) {
+      for (let a = 0; a < m; a++) {
+        for (let b = 0; b < m; b++) {
+          if (a === b) continue;
+          if (
+            memberEntersPolygon(
+              cleanPolys[a][0],
+              polyBoxes[a][0],
+              ringStart[a],
+              cleanPolys[b],
+              polyBoxes[b],
+              ringStart[b],
+              interTouches
+            )
+          ) {
+            containFailPairs.push([a, b]);
+          }
+        }
+      }
+    }
+
+    const isValid =
+      !anyDegenerate &&
+      flippedPairs.length === 0 &&
+      !hasSegViolation &&
+      holeFailPolys.length === 0 &&
+      containFailPairs.length === 0;
+    if (isValid) {
+      return { src: curSrc, dst: curDst, verts: curVerts };
+    }
+    if (round === MAX_ADAPTIVE_ROUNDS) return null;
+
+    const polyMarks: Array<Uint8Array[] | null> = new Array(nPolys).fill(null);
+    const polyMidSrc: Array<Array<Array<Position | null>> | null> = new Array(
+      nPolys
+    ).fill(null);
+    const polyMidDst: Array<Array<Array<Position | null>> | null> = new Array(
+      nPolys
+    ).fill(null);
+    const ensurePoly = (p: number): Uint8Array[] => {
+      if (polyMarks[p] === null) {
+        const nR = curSrc[p].length;
+        const mArr: Uint8Array[] = new Array(nR);
+        const msArr: Array<Array<Position | null>> = new Array(nR);
+        const mdArr: Array<Array<Position | null>> = new Array(nR);
+        for (let r = 0; r < nR; r++) {
+          const nE = curSrc[p][r].length - 1;
+          mArr[r] = new Uint8Array(nE);
+          msArr[r] = new Array<Position | null>(nE).fill(null);
+          mdArr[r] = new Array<Position | null>(nE).fill(null);
+        }
+        polyMarks[p] = mArr;
+        polyMidSrc[p] = msArr;
+        polyMidDst[p] = mdArr;
+      }
+      return polyMarks[p]!;
+    };
+
+    let anyMarked = false;
+    for (let i = 0; i < allSegs.length; i++) {
+      const seg = allSegs[i];
+      if (badSegFlags[seg.id] === 0) continue;
+      const p = checkIndices[ringToCheck[seg.ringId]];
+      if (!eligible[p]) continue;
+      const r = ringToLocal[seg.ringId];
+      ensurePoly(p)[r][seg.origEdgeIdx] = 1;
+      anyMarked = true;
+    }
+    for (let i = 0; i < flippedPairs.length; i++) {
+      const [p, r] = flippedPairs[i];
+      if (!eligible[p]) continue;
+      const mArr = ensurePoly(p);
+      if (
+        !markRingSagittaEdges(
+          curSrc[p][r],
+          curDst[p][r],
+          mapPoint,
+          checkLonJump,
+          mArr[r],
+          polyMidSrc[p]![r],
+          polyMidDst[p]![r],
+          null
+        )
+      ) {
+        return null;
+      }
+      anyMarked = true;
+    }
+    for (let i = 0; i < holeFailPolys.length; i++) {
+      const c = holeFailPolys[i];
+      const p = checkIndices[c];
+      if (!eligible[p]) continue;
+      const mArr = ensurePoly(p);
+      for (let r = 0; r < curSrc[p].length; r++) {
+        if (
+          !markRingSagittaEdges(
+            curSrc[p][r],
+            curDst[p][r],
+            mapPoint,
+            checkLonJump,
+            mArr[r],
+            polyMidSrc[p]![r],
+            polyMidDst[p]![r],
+            null
+          )
+        ) {
+          return null;
+        }
+      }
+      anyMarked = true;
+    }
+    for (let i = 0; i < containFailPairs.length; i++) {
+      const [a, b] = containFailPairs[i];
+      const pA = checkIndices[a];
+      const pB = checkIndices[b];
+      if (eligible[pA]) {
+        const mA = ensurePoly(pA);
+        if (
+          !markRingSagittaEdges(
+            curSrc[pA][0],
+            curDst[pA][0],
+            mapPoint,
+            checkLonJump,
+            mA[0],
+            polyMidSrc[pA]![0],
+            polyMidDst[pA]![0],
+            polyBoxes[b][0]
+          )
+        ) {
+          return null;
+        }
+        anyMarked = true;
+      }
+      if (eligible[pB]) {
+        const mB = ensurePoly(pB);
+        for (let r = 0; r < curSrc[pB].length; r++) {
+          if (
+            !markRingSagittaEdges(
+              curSrc[pB][r],
+              curDst[pB][r],
+              mapPoint,
+              checkLonJump,
+              mB[r],
+              polyMidSrc[pB]![r],
+              polyMidDst[pB]![r],
+              polyBoxes[a][0]
+            )
+          ) {
+            return null;
+          }
+        }
+        anyMarked = true;
+      }
+    }
+    if (!anyMarked) {
+      for (let p = 0; p < nPolys; p++) {
+        if (!eligible[p]) continue;
+        const mArr = ensurePoly(p);
+        for (let r = 0; r < curSrc[p].length; r++) {
+          if (
+            !markRingSagittaEdges(
+              curSrc[p][r],
+              curDst[p][r],
+              mapPoint,
+              checkLonJump,
+              mArr[r],
+              polyMidSrc[p]![r],
+              polyMidDst[p]![r],
+              null
+            )
+          ) {
+            return null;
+          }
+        }
+      }
+    }
+
+    let totalAdded = 0;
+    for (let p = 0; p < nPolys; p++) {
+      const mArr = polyMarks[p];
+      if (mArr === null) continue;
+      for (let r = 0; r < mArr.length; r++) {
+        const ring = curSrc[p][r];
+        const rMarks = mArr[r];
+        for (let i = 0; i < rMarks.length; i++) {
+          if (rMarks[i] === 0) continue;
+          const a = ring[i];
+          const b = ring[i + 1];
+          const mx = 0.5 * (a[0] + b[0]);
+          const my = 0.5 * (a[1] + b[1]);
+          if ((mx === a[0] && my === a[1]) || (mx === b[0] && my === b[1])) {
+            rMarks[i] = 0;
+            continue;
+          }
+          totalAdded++;
+        }
+      }
+    }
+    if (totalAdded === 0 || curVerts + totalAdded > maxVerts) return null;
+
+    const nextSrc = curSrc.slice();
+    const nextDst = curDst.slice();
+    let nextVerts = curVerts;
+    for (let p = 0; p < nPolys; p++) {
+      const mArr = polyMarks[p];
+      if (mArr === null) continue;
+      const pVerts = countPolygonVertices(curSrc[p]);
+      let pAdded = 0;
+      for (let r = 0; r < mArr.length; r++) {
+        for (let i = 0; i < mArr[r].length; i++) {
+          if (mArr[r][i] !== 0) pAdded++;
+        }
+      }
+      if (pAdded === 0) continue;
+      const updated = applyPolygonBisections(
+        curSrc[p],
+        curDst[p],
+        mArr,
+        polyMidSrc[p]!,
+        polyMidDst[p]!,
+        mapPoint,
+        checkLonJump,
+        pVerts,
+        pVerts + pAdded
       );
-      const n = len > maxStepM ? Math.ceil(len / maxStepM) : 1;
-      if (n > 1) subdivided = true;
-      total += n;
+      if (updated === null) return null;
+      nextSrc[p] = updated.src;
+      nextDst[p] = updated.dst;
+      nextVerts += updated.verts - pVerts;
     }
+    curSrc = nextSrc;
+    curDst = nextDst;
+    curVerts = nextVerts;
   }
-  return subdivided ? total : 0;
+  return null;
 }
 
-// Linearly subdivides projected AEQD ring edges longer than maxStepM (exact collinear points in AEQD)
-function densifyAeqdRingCoords(ring: Position[], maxStepM: number): Position[] {
-  const out: Position[] = [ring[0]];
-  for (let i = 0; i < ring.length - 1; i++) {
-    const a = ring[i];
-    const b = ring[i + 1];
-    const dx = b[0] - a[0];
-    const dy = b[1] - a[1];
-    const len = Math.hypot(dx, dy);
-    const n = len > maxStepM ? Math.ceil(len / maxStepM) : 1;
-    for (let k = 1; k < n; k++) {
-      const t = k / n;
-      out.push([a[0] + dx * t, a[1] + dy * t]);
-    }
-    out.push(b);
+// Repairs a single non-antimeridian (<= 180 deg) Polygon in AEQD projection using Stage 1 coarse
+// uniform densification (matching exact parallel geometry when within budget) followed by Stage 2
+// targeted adaptive edge bisection (handling sub-0.0625 deg bowing and high-vertex budgets).
+function repairSingleProjectedPolygon(
+  llRings: Position[][],
+  projRings: Position[][],
+  projection: GeoProjection,
+  maxVerts: number
+): { ll: Position[][]; proj: Position[][]; verts: number } | null {
+  if (
+    !hasPolygonOrientationFlipped(llRings, projRings) &&
+    isProjectedPolygonValid(projRings)
+  ) {
+    return null;
   }
-  return out;
-}
+  if (!isProjectedPolygonValid(llRings)) return null;
 
-// Densifies projected AEQD rings of a single Polygon longer than maxStepM meters
-function densifyAeqdPolygonCoords(
-  rings: Position[][],
-  maxStepM: number
-): Position[][] {
-  return rings.map((ring) => densifyAeqdRingCoords(ring, maxStepM));
+  let baseLl = llRings;
+  let baseProj = projRings;
+  for (let s = 0; s < DENSIFY_STEPS_DEG.length; s++) {
+    const stepDeg = DENSIFY_STEPS_DEG[s];
+    const est = estimateDensifiedPolygonVertices(llRings, stepDeg);
+    if (est === 0 || est > maxVerts) continue;
+    const denseLl = densifyPolygonCoords(llRings, stepDeg);
+    const denseProj = projectCoords(denseLl, projection) as Position[][];
+    if (coordsIsNaN(denseProj)) continue;
+    if (
+      !hasPolygonOrientationFlipped(denseLl, denseProj) &&
+      isProjectedPolygonValid(denseProj)
+    ) {
+      return { ll: denseLl, proj: denseProj, verts: est };
+    }
+    baseLl = denseLl;
+    baseProj = denseProj;
+  }
+
+  const mapForward = (pt: Position): Position | null =>
+    projection(pt as [number, number]);
+  const adapted = bisectPolygonAdaptive(
+    baseLl,
+    baseProj,
+    mapForward,
+    false,
+    maxVerts
+  );
+  if (adapted !== null) {
+    return { ll: adapted.src, proj: adapted.dst, verts: adapted.verts };
+  }
+  if (baseLl !== llRings) {
+    const fromRaw = bisectPolygonAdaptive(
+      llRings,
+      projRings,
+      mapForward,
+      false,
+      maxVerts
+    );
+    if (fromRaw !== null) {
+      return { ll: fromRaw.src, proj: fromRaw.dst, verts: fromRaw.verts };
+    }
+  }
+  return null;
 }
 
 // Adaptively densifies non-antimeridian (<= 180 deg) Polygon members whose AEQD projection breaks
@@ -1718,29 +2624,14 @@ function repairProjectedPolygonalInput(
   if (type === "Polygon") {
     const llRings = lonlatCoords as Position[][];
     const projRings = projCoords as Position[][];
-    if (
-      maxPolygonLonJump(llRings) > 180 ||
-      !hasPolygonEdgeExceeding(llRings, MIN_DENSIFY_STEP_DEG, false) ||
-      (!hasPolygonOrientationFlipped(llRings, projRings) &&
-        isProjectedPolygonValid(projRings))
-    ) {
-      return projCoords;
-    }
-    for (let s = 0; s < DENSIFY_STEPS_DEG.length; s++) {
-      const stepDeg = DENSIFY_STEPS_DEG[s];
-      const est = estimateDensifiedPolygonVertices(llRings, stepDeg);
-      if (est === 0 || est > MAX_DENSIFIED_VERTICES) continue;
-      const denseLl = densifyPolygonCoords(llRings, stepDeg);
-      const denseProj = projectCoords(denseLl, projection) as Position[][];
-      if (
-        !coordsIsNaN(denseProj) &&
-        !hasPolygonOrientationFlipped(denseLl, denseProj) &&
-        isProjectedPolygonValid(denseProj)
-      ) {
-        return denseProj;
-      }
-    }
-    return projCoords;
+    if (maxPolygonLonJump(llRings) > 180) return projCoords;
+    const repaired = repairSingleProjectedPolygon(
+      llRings,
+      projRings,
+      projection,
+      MAX_DENSIFIED_VERTICES
+    );
+    return repaired !== null ? repaired.proj : projCoords;
   }
   if (type !== "MultiPolygon") return projCoords;
 
@@ -1767,59 +2658,44 @@ function repairProjectedPolygonalInput(
   // Step A: repair each eligible (<= 180 deg) Polygon member individually
   for (let p = 0; p < nPolys; p++) {
     if (!eligible[p]) continue;
-    if (
-      !hasPolygonEdgeExceeding(curLl[p], MIN_DENSIFY_STEP_DEG, false) ||
-      (!hasPolygonOrientationFlipped(curLl[p], curProj[p]) &&
-        isProjectedPolygonValid(curProj[p]))
-    ) {
-      continue;
-    }
-    for (let s = 0; s < DENSIFY_STEPS_DEG.length; s++) {
-      const stepDeg = DENSIFY_STEPS_DEG[s];
-      const est = estimateDensifiedPolygonVertices(curLl[p], stepDeg);
-      if (
-        est === 0 ||
-        totalVerts - memberVerts[p] + est > MAX_DENSIFIED_VERTICES
-      ) {
-        continue;
-      }
-      const denseLl = densifyPolygonCoords(curLl[p], stepDeg);
-      const denseProj = projectCoords(denseLl, projection) as Position[][];
-      if (
-        !coordsIsNaN(denseProj) &&
-        !hasPolygonOrientationFlipped(denseLl, denseProj) &&
-        isProjectedPolygonValid(denseProj)
-      ) {
-        totalVerts = totalVerts - memberVerts[p] + est;
-        memberVerts[p] = est;
-        curLl[p] = denseLl;
-        curProj[p] = denseProj;
-        modified = true;
-        break;
-      }
+    const memberBudget = MAX_DENSIFIED_VERTICES - (totalVerts - memberVerts[p]);
+    const repaired = repairSingleProjectedPolygon(
+      curLl[p],
+      curProj[p],
+      projection,
+      memberBudget
+    );
+    if (repaired !== null) {
+      totalVerts = totalVerts - memberVerts[p] + repaired.verts;
+      memberVerts[p] = repaired.verts;
+      curLl[p] = repaired.ll;
+      curProj[p] = repaired.proj;
+      modified = true;
     }
   }
 
   // Step B: repair inter-member AEQD bowing across eligible members if needed
   let allIneligibleValid = true;
-  let hasLongEligibleEdge = false;
+  const eligibleLl: Position[][][] = [];
   for (let p = 0; p < nPolys; p++) {
     if (eligible[p]) {
-      if (hasPolygonEdgeExceeding(curLl[p], MIN_DENSIFY_STEP_DEG, false)) {
-        hasLongEligibleEdge = true;
-      }
+      eligibleLl.push(curLl[p]);
     } else if (!isProjectedPolygonValid(curProj[p])) {
       allIneligibleValid = false;
     }
   }
-  if (hasLongEligibleEdge && nPolys > 1) {
+  if (nPolys > 1) {
     const checkSet = allIneligibleValid
       ? curProj
       : curProj.filter((_, p) => eligible[p]);
     if (
       checkSet.length > 1 &&
-      !isProjectedPolygonalValid("MultiPolygon", checkSet)
+      !isProjectedPolygonalValid("MultiPolygon", checkSet) &&
+      (eligibleLl.length <= 1 ||
+        isProjectedPolygonalValid("MultiPolygon", eligibleLl))
     ) {
+      let baseLl = curLl;
+      let baseProj = curProj;
       for (let s = 0; s < DENSIFY_STEPS_DEG.length; s++) {
         const stepDeg = DENSIFY_STEPS_DEG[s];
         let candTotal = 0;
@@ -1862,6 +2738,33 @@ function repairProjectedPolygonalInput(
         if (isProjectedPolygonalValid("MultiPolygon", candCheckSet)) {
           return candProj;
         }
+        baseLl = candLl;
+        baseProj = candProj;
+      }
+
+      const mapForward = (pt: Position): Position | null =>
+        projection(pt as [number, number]);
+      const adapted = bisectMultiPolygonAdaptive(
+        baseLl,
+        baseProj,
+        eligible,
+        allIneligibleValid,
+        mapForward,
+        false,
+        MAX_DENSIFIED_VERTICES
+      );
+      if (adapted !== null) return adapted.dst;
+      if (baseLl !== curLl) {
+        const fromCur = bisectMultiPolygonAdaptive(
+          curLl,
+          curProj,
+          eligible,
+          allIneligibleValid,
+          mapForward,
+          false,
+          MAX_DENSIFIED_VERTICES
+        );
+        if (fromCur !== null) return fromCur.dst;
       }
     }
   }
@@ -1869,45 +2772,122 @@ function repairProjectedPolygonalInput(
   return modified ? curProj : projCoords;
 }
 
-// Inserts exact collinear points in AEQD for non-antimeridian (<= 180 deg) output Polygon members
-// whose unprojected lon/lat rings self-intersect or flip orientation.
+// Repairs <= 180 deg interior holes of a Polygon whose outer ring (or another ring) jumps > 180 deg,
+// leaving all > 180 deg rings untouched while ensuring <= 180 deg holes stay simple, non-overlapping,
+// and orientation-preserving (CW in lon/lat).
+function repairEligibleUnprojectedHoles(
+  aeqdRings: Position[][],
+  unprojRings: Position[][],
+  projection: GeoProjection,
+  maxVerts: number
+): { aeqd: Position[][]; unproj: Position[][]; verts: number } | null {
+  if (unprojRings.length <= 1) return null;
+  const mapInverse = (pt: Position): Position | null =>
+    projection.invert!(pt as [number, number]);
+  const curAeqd = aeqdRings.slice();
+  const curUnproj = unprojRings.slice();
+  let curVerts = countPolygonVertices(curUnproj);
+  const eligibleHoleIdx: number[] = [];
+  let modified = false;
+
+  for (let r = 1; r < curUnproj.length; r++) {
+    if (maxRingLonJump(curUnproj[r]) > 180) continue;
+    if (
+      !hasRingOrientationFlipped(curUnproj[r], curAeqd[r]) &&
+      isProjectedPolygonValid([curUnproj[r]])
+    ) {
+      eligibleHoleIdx.push(r);
+      continue;
+    }
+    const ringBudget = maxVerts - (curVerts - curUnproj[r].length);
+    const repaired = bisectPolygonAdaptive(
+      [curAeqd[r]],
+      [curUnproj[r]],
+      mapInverse,
+      true,
+      ringBudget
+    );
+    if (repaired !== null) {
+      curVerts = curVerts - curUnproj[r].length + repaired.verts;
+      curAeqd[r] = repaired.src[0];
+      curUnproj[r] = repaired.dst[0];
+      eligibleHoleIdx.push(r);
+      modified = true;
+    }
+  }
+
+  if (eligibleHoleIdx.length >= 2) {
+    const holeAeqdPolys = eligibleHoleIdx.map((r) => [curAeqd[r]]);
+    const holeUnprojPolys = eligibleHoleIdx.map((r) => [curUnproj[r]]);
+    if (!isProjectedPolygonalValid("MultiPolygon", holeUnprojPolys)) {
+      let otherVerts = curVerts;
+      for (let i = 0; i < eligibleHoleIdx.length; i++) {
+        otherVerts -= curUnproj[eligibleHoleIdx[i]].length;
+      }
+      const adapted = bisectMultiPolygonAdaptive(
+        holeAeqdPolys,
+        holeUnprojPolys,
+        eligibleHoleIdx.map(() => true),
+        true,
+        mapInverse,
+        true,
+        maxVerts - otherVerts
+      );
+      if (adapted !== null) {
+        for (let i = 0; i < eligibleHoleIdx.length; i++) {
+          const r = eligibleHoleIdx[i];
+          curAeqd[r] = adapted.src[i][0];
+          curUnproj[r] = adapted.dst[i][0];
+        }
+        curVerts = otherVerts + adapted.verts;
+        modified = true;
+      }
+    }
+  }
+
+  return modified
+    ? { aeqd: curAeqd, unproj: curUnproj, verts: curVerts }
+    : null;
+}
+
+// Inserts exact collinear points in AEQD via targeted adaptive bisection for non-antimeridian
+// (<= 180 deg) output Polygon members (and <= 180 deg interior holes of > 180 deg polar/antimeridian
+// outer rings) whose unprojected lon/lat rings self-intersect or flip orientation.
 function repairUnprojectedPolygonalOutput(
   type: string,
   aeqdCoords: unknown,
   unprojCoords: unknown,
   projection: GeoProjection
 ): unknown {
-  const minStepM = MIN_DENSIFY_STEP_DEG * DEG_TO_RAD * earthRadius;
+  const mapInverse = (pt: Position): Position | null =>
+    projection.invert!(pt as [number, number]);
+
   if (type === "Polygon") {
     const aeqdRings = aeqdCoords as Position[][];
     const unprojRings = unprojCoords as Position[][];
-    if (
-      maxPolygonLonJump(unprojRings) > 180 ||
-      !hasPolygonEdgeExceeding(aeqdRings, minStepM, true) ||
-      (!hasPolygonOrientationFlipped(unprojRings, aeqdRings) &&
-        isProjectedPolygonValid(unprojRings))
-    ) {
-      return unprojCoords;
-    }
-    for (let s = 0; s < DENSIFY_STEPS_DEG.length; s++) {
-      const maxStepM = DENSIFY_STEPS_DEG[s] * DEG_TO_RAD * earthRadius;
-      const est = estimateDensifiedAeqdPolygonVertices(aeqdRings, maxStepM);
-      if (est === 0 || est > MAX_DENSIFIED_VERTICES) continue;
-      const denseAeqd = densifyAeqdPolygonCoords(aeqdRings, maxStepM);
-      const denseUnproj = unprojectCoords(
-        denseAeqd,
-        projection
-      ) as Position[][];
+    if (maxPolygonLonJump(unprojRings) <= 180) {
       if (
-        !coordsIsNaN(denseUnproj) &&
-        maxPolygonLonJump(denseUnproj) <= 180 &&
-        !hasPolygonOrientationFlipped(denseUnproj, denseAeqd) &&
-        isProjectedPolygonValid(denseUnproj)
+        !hasPolygonOrientationFlipped(unprojRings, aeqdRings) &&
+        isProjectedPolygonValid(unprojRings)
       ) {
-        return denseUnproj;
+        return unprojCoords;
       }
+      const repaired = bisectPolygonAdaptive(
+        aeqdRings,
+        unprojRings,
+        mapInverse,
+        true,
+        MAX_DENSIFIED_VERTICES
+      );
+      if (repaired !== null) return repaired.dst;
     }
-    return unprojCoords;
+    const holesRepaired = repairEligibleUnprojectedHoles(
+      aeqdRings,
+      unprojRings,
+      projection,
+      MAX_DENSIFIED_VERTICES
+    );
+    return holesRepaired !== null ? holesRepaired.unproj : unprojCoords;
   }
   if (type !== "MultiPolygon") return unprojCoords;
 
@@ -1925,116 +2905,74 @@ function repairUnprojectedPolygonalOutput(
     memberVerts[p] = v;
     totalVerts += v;
   }
-  if (eligibleCount === 0) return unprojCoords;
 
   const curAeqd: Position[][][] = aeqdPolys.slice();
   const curUnproj: Position[][][] = unprojPolys.slice();
   let modified = false;
 
-  // Step A: repair each eligible (<= 180 deg) output Polygon member individually
+  // Step A: repair each eligible (<= 180 deg) output Polygon member individually,
+  // and repair <= 180 deg interior holes of > 180 deg polar/antimeridian members
   for (let p = 0; p < nPolys; p++) {
-    if (!eligible[p]) continue;
-    if (
-      !hasPolygonEdgeExceeding(curAeqd[p], minStepM, true) ||
-      (!hasPolygonOrientationFlipped(curUnproj[p], curAeqd[p]) &&
-        isProjectedPolygonValid(curUnproj[p]))
-    ) {
-      continue;
-    }
-    for (let s = 0; s < DENSIFY_STEPS_DEG.length; s++) {
-      const maxStepM = DENSIFY_STEPS_DEG[s] * DEG_TO_RAD * earthRadius;
-      const est = estimateDensifiedAeqdPolygonVertices(curAeqd[p], maxStepM);
+    const memberBudget = MAX_DENSIFIED_VERTICES - (totalVerts - memberVerts[p]);
+    if (eligible[p]) {
       if (
-        est === 0 ||
-        totalVerts - memberVerts[p] + est > MAX_DENSIFIED_VERTICES
+        !hasPolygonOrientationFlipped(curUnproj[p], curAeqd[p]) &&
+        isProjectedPolygonValid(curUnproj[p])
       ) {
         continue;
       }
-      const denseAeqd = densifyAeqdPolygonCoords(curAeqd[p], maxStepM);
-      const denseUnproj = unprojectCoords(
-        denseAeqd,
-        projection
-      ) as Position[][];
-      if (
-        !coordsIsNaN(denseUnproj) &&
-        maxPolygonLonJump(denseUnproj) <= 180 &&
-        !hasPolygonOrientationFlipped(denseUnproj, denseAeqd) &&
-        isProjectedPolygonValid(denseUnproj)
-      ) {
-        totalVerts = totalVerts - memberVerts[p] + est;
-        memberVerts[p] = est;
-        curAeqd[p] = denseAeqd;
-        curUnproj[p] = denseUnproj;
+      const repaired = bisectPolygonAdaptive(
+        curAeqd[p],
+        curUnproj[p],
+        mapInverse,
+        true,
+        memberBudget
+      );
+      if (repaired !== null) {
+        totalVerts = totalVerts - memberVerts[p] + repaired.verts;
+        memberVerts[p] = repaired.verts;
+        curAeqd[p] = repaired.src;
+        curUnproj[p] = repaired.dst;
         modified = true;
-        break;
+        continue;
       }
+      // Full-polygon repair failed (e.g. coarse outer chord crossed +/-180 on subdivision):
+      // leave outer untouched, exclude from <=180 Step B, and still repair <=180 interior holes.
+      eligible[p] = false;
+      eligibleCount--;
+    }
+    const holesRepaired = repairEligibleUnprojectedHoles(
+      curAeqd[p],
+      curUnproj[p],
+      projection,
+      memberBudget
+    );
+    if (holesRepaired !== null) {
+      totalVerts = totalVerts - memberVerts[p] + holesRepaired.verts;
+      memberVerts[p] = holesRepaired.verts;
+      curAeqd[p] = holesRepaired.aeqd;
+      curUnproj[p] = holesRepaired.unproj;
+      modified = true;
     }
   }
 
   // Step B: repair inter-member lon/lat overlaps among eligible (<= 180 deg) output members
   if (eligibleCount > 1) {
-    let hasLongEligible = false;
     const eligibleUnproj: Position[][][] = [];
     for (let p = 0; p < nPolys; p++) {
-      if (!eligible[p]) continue;
-      eligibleUnproj.push(curUnproj[p]);
-      if (hasPolygonEdgeExceeding(aeqdPolys[p], minStepM, true)) {
-        hasLongEligible = true;
-      }
+      if (eligible[p]) eligibleUnproj.push(curUnproj[p]);
     }
-    if (
-      hasLongEligible &&
-      !isProjectedPolygonalValid("MultiPolygon", eligibleUnproj)
-    ) {
-      for (let s = 0; s < DENSIFY_STEPS_DEG.length; s++) {
-        const maxStepM = DENSIFY_STEPS_DEG[s] * DEG_TO_RAD * earthRadius;
-        let candTotal = 0;
-        let anySub = false;
-        for (let p = 0; p < nPolys; p++) {
-          if (!eligible[p]) {
-            candTotal += memberVerts[p];
-            continue;
-          }
-          const est = estimateDensifiedAeqdPolygonVertices(
-            aeqdPolys[p],
-            maxStepM
-          );
-          if (est > 0) {
-            anySub = true;
-            candTotal += est;
-          } else {
-            candTotal += countPolygonVertices(aeqdPolys[p]);
-          }
-        }
-        if (!anySub || candTotal > MAX_DENSIFIED_VERTICES) continue;
-        const candUnproj = curUnproj.slice();
-        const candEligibleUnproj: Position[][][] = [];
-        let candOk = true;
-        for (let p = 0; p < nPolys; p++) {
-          if (!eligible[p]) continue;
-          const denseAeqd = densifyAeqdPolygonCoords(aeqdPolys[p], maxStepM);
-          const denseUnproj = unprojectCoords(
-            denseAeqd,
-            projection
-          ) as Position[][];
-          if (
-            coordsIsNaN(denseUnproj) ||
-            maxPolygonLonJump(denseUnproj) > 180 ||
-            hasPolygonOrientationFlipped(denseUnproj, denseAeqd)
-          ) {
-            candOk = false;
-            break;
-          }
-          candUnproj[p] = denseUnproj;
-          candEligibleUnproj.push(denseUnproj);
-        }
-        if (
-          candOk &&
-          isProjectedPolygonalValid("MultiPolygon", candEligibleUnproj)
-        ) {
-          return candUnproj;
-        }
-      }
+    if (!isProjectedPolygonalValid("MultiPolygon", eligibleUnproj)) {
+      const adapted = bisectMultiPolygonAdaptive(
+        curAeqd,
+        curUnproj,
+        eligible,
+        false,
+        mapInverse,
+        true,
+        MAX_DENSIFIED_VERTICES
+      );
+      if (adapted !== null) return adapted.dst;
     }
   }
 
@@ -2295,10 +3233,9 @@ function bufferFeature(
   if (coordsIsNaN(result.coordinates)) return undefined;
   var lat0 = -projection.rotate()[1];
   if (
-    hasInvertedOuterRing(
+    hasHemisphereOverflow(
       result.type,
       buffered.coordinates,
-      result.coordinates,
       lat0,
       translate[0],
       translate[1]
@@ -2309,7 +3246,7 @@ function bufferFeature(
 
   // If unprojecting long straight AEQD output edges introduces a 2D lon/lat self-intersection
   // or ring orientation flip (e.g. a wide high-latitude chord slicing back across a rounded
-  // corner cap), insert exact collinear points in AEQD per non-antimeridian member before unprojecting.
+  // corner cap), insert exact collinear points in AEQD per non-antimeridian member/ring before unprojecting.
   if (result.type === "Polygon" || result.type === "MultiPolygon") {
     const repairedUnproj = repairUnprojectedPolygonalOutput(
       result.type,
@@ -2323,6 +3260,18 @@ function bufferFeature(
         coordinates: repairedUnproj as Position[][] | Position[][][],
       };
     }
+  }
+
+  if (
+    hasAntipodalInvertedOuterRing(
+      result.type,
+      buffered.coordinates,
+      result.coordinates,
+      translate[0],
+      translate[1]
+    )
+  ) {
+    return undefined;
   }
 
   return feature(result, properties);

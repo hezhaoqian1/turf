@@ -1886,9 +1886,6 @@ def _is_pure_planar_chord_ring(ring: list[list[float]]) -> bool:
         l2 = math.hypot(v_cap2[0], v_cap2[1])
         if l_ch <= 1e-12 or l1 <= 1e-12 or l2 <= 1e-12 or l_ch <= 1.5 * l1:
             return False
-        ratio = l1 / l2
-        if ratio < 0.85 or ratio > 1.18:
-            return False
         if entering:
             cross1 = v_cap1[0] * v_chord[1] - v_cap1[1] * v_chord[0]
             cross2 = v_cap2[0] * v_cap1[1] - v_cap2[1] * v_cap1[0]
@@ -1901,9 +1898,21 @@ def _is_pure_planar_chord_ring(ring: list[list[float]]) -> bool:
         c2 = max(-1.0, min(1.0, (v_cap1[0] * v_cap2[0] + v_cap1[1] * v_cap2[1]) / (l1 * l2)))
         t1 = math.acos(c1)
         t2 = math.acos(c2)
-        if t1 <= 1e-6 or t1 > math.pi / 4.0 + 0.05:
+        if t1 <= 1e-6:
             return False
-        return abs(t2 - 2.0 * t1) <= 0.15 * t2 + 1e-4
+        ratio = l1 / l2
+        if (
+            0.85 <= ratio <= 1.18
+            and t1 <= math.pi / 4.0 + 0.05
+            and abs(t2 - 2.0 * t1) <= 0.15 * t2 + 1e-4
+        ):
+            return True
+        # steps=1 single-chord bevel corner on a buffered Polygon: bevel chord meets both
+        # adjacent polygon sides at equal half-turn angles t1 ~= t2 (corner turn <= ~135 deg).
+        return (
+            t1 <= 3.0 * math.pi / 8.0 + 0.05
+            and abs(t1 - t2) <= min(0.02, 0.08 * (t1 + t2)) + 1e-4
+        )
 
     for i in jumps:
         p_m2 = aeqd[(i - 2) % n]
@@ -2037,16 +2046,20 @@ def _check_single_ring_rfc7946_winding(
         if use_projected:
             if max_rho < math.pi / 2.0:
                 aeqd_area_2d = _signed_ring_area_local_2d([[x, y] for x, y in aeqd_ring])
-                if not is_hole and aeqd_area_2d < 0.0:
-                    return (
-                        f"{prefix} outer ring violates RFC 7946 spherical winding "
-                        f"(CW aeqdArea={aeqd_area_2d:.6g}, expected CCW > 0)"
-                    )
-                if is_hole and aeqd_area_2d > 0.0:
-                    return (
-                        f"{prefix} violates RFC 7946 spherical winding "
-                        f"(CCW aeqdArea={aeqd_area_2d:.6g}, expected CW < 0)"
-                    )
+                unproj_max_jump = _ring_max_lon_jump_single(ring)
+                unproj_area_2d = _signed_ring_area_local_2d(ring)
+                if not is_hole:
+                    if aeqd_area_2d < 0.0 or (unproj_max_jump <= 180.0 and unproj_area_2d < 0.0):
+                        return (
+                            f"{prefix} outer ring violates RFC 7946 spherical winding "
+                            f"(aeqdArea={aeqd_area_2d:.6g}, lonlatArea={unproj_area_2d:.6g}, expected CCW > 0)"
+                        )
+                else:
+                    if aeqd_area_2d > 0.0 or (unproj_max_jump <= 180.0 and unproj_area_2d > 0.0):
+                        return (
+                            f"{prefix} violates RFC 7946 spherical winding "
+                            f"(aeqdArea={aeqd_area_2d:.6g}, lonlatArea={unproj_area_2d:.6g}, expected CW < 0)"
+                        )
                 return None
 
             sph_aeqd = _aeqd_ring_spherical_area(aeqd_ring)
@@ -2243,6 +2256,7 @@ def _check_rfc7946_winding(
 
 _BUFFER_DENSIFY_STEPS_DEG = (1.0, 0.25, 0.0625)
 _BUFFER_MAX_DENSIFIED_VERTICES = 20000
+_BUFFER_MAX_ADAPTIVE_ROUNDS = 24
 
 
 def _densify_ring_lonlat(ring: list[list[float]], max_step_deg: float) -> list[list[float]]:
@@ -2371,6 +2385,646 @@ def _polygon_has_orientation_flip(
     return False
 
 
+def _ring_has_orientation_flip_pair(
+    src_ring: list[list[float]], dst_ring: list[list[float]]
+) -> bool:
+    if len(src_ring) < 4 or len(dst_ring) < 4:
+        return True
+    src_area = _signed_ring_area_local_2d(src_ring)
+    dst_area = _signed_ring_area_local_2d(dst_ring)
+    if src_area == 0.0 and dst_area == 0.0:
+        return False
+    return src_area * dst_area <= 0.0
+
+
+def _ring_bbox_2d(ring: list[list[float]]) -> tuple[float, float, float, float]:
+    xs = [p[0] for p in ring]
+    ys = [p[1] for p in ring]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _mark_ring_sagitta_edges_py(
+    src_ring: list[list[float]],
+    dst_ring: list[list[float]],
+    map_pt: Any,
+    check_lon_jump: bool,
+    marks: list[bool],
+    mid_src_cache: list[list[float] | None],
+    mid_dst_cache: list[list[float] | None],
+    target_box: tuple[float, float, float, float] | None,
+) -> bool:
+    n = len(src_ring) - 1
+    sags = [0.0] * n
+    max_sag = 0.0
+    marked_target = False
+    for i in range(n):
+        ax_s, ay_s = src_ring[i][0], src_ring[i][1]
+        bx_s, by_s = src_ring[i + 1][0], src_ring[i + 1][1]
+        mx = 0.5 * (ax_s + bx_s)
+        my = 0.5 * (ay_s + by_s)
+        if (mx == ax_s and my == ay_s) or (mx == bx_s and my == by_s):
+            continue
+        m_dst = mid_dst_cache[i]
+        if m_dst is None:
+            px, py = map_pt(mx, my)
+            if not (math.isfinite(px) and math.isfinite(py)):
+                return False
+            if check_lon_jump and (
+                abs(px - dst_ring[i][0]) > 180.0 or abs(dst_ring[i + 1][0] - px) > 180.0
+            ):
+                return False
+            mid_src_cache[i] = [mx, my]
+            m_dst = [px, py]
+            mid_dst_cache[i] = m_dst
+        ax, ay = dst_ring[i][0], dst_ring[i][1]
+        bx, by = dst_ring[i + 1][0], dst_ring[i + 1][1]
+        sag = math.hypot(m_dst[0] - 0.5 * (ax + bx), m_dst[1] - 0.5 * (ay + by))
+        sags[i] = sag
+        if sag > max_sag:
+            max_sag = sag
+        if target_box is not None and sag > 0.0:
+            e_min_x = min(ax, bx, m_dst[0]) - sag
+            e_max_x = max(ax, bx, m_dst[0]) + sag
+            e_min_y = min(ay, by, m_dst[1]) - sag
+            e_max_y = max(ay, by, m_dst[1]) + sag
+            if (
+                e_max_x >= target_box[0]
+                and target_box[2] >= e_min_x
+                and e_max_y >= target_box[1]
+                and target_box[3] >= e_min_y
+            ):
+                marks[i] = True
+                marked_target = True
+    if not marked_target and max_sag > 0.0:
+        thresh = 0.25 * max_sag
+        for i in range(n):
+            if sags[i] >= thresh:
+                marks[i] = True
+    return True
+
+
+def _apply_polygon_bisections_py(
+    src_rings: list[list[list[float]]],
+    dst_rings: list[list[list[float]]],
+    marks: list[list[bool]],
+    mid_src_caches: list[list[list[float] | None]],
+    mid_dst_caches: list[list[list[float] | None]],
+    map_pt: Any,
+    check_lon_jump: bool,
+    cur_verts: int,
+    max_verts: int,
+) -> tuple[list[list[list[float]]], list[list[list[float]]], int] | None:
+    added = 0
+    for r, s_ring in enumerate(src_rings):
+        r_marks = marks[r]
+        for i in range(len(s_ring) - 1):
+            if not r_marks[i]:
+                continue
+            ax, ay = s_ring[i][0], s_ring[i][1]
+            bx, by = s_ring[i + 1][0], s_ring[i + 1][1]
+            mx, my = 0.5 * (ax + bx), 0.5 * (ay + by)
+            if (mx == ax and my == ay) or (mx == bx and my == by):
+                r_marks[i] = False
+                continue
+            added += 1
+    if added == 0 or cur_verts + added > max_verts:
+        return None
+
+    next_src: list[list[list[float]]] = []
+    next_dst: list[list[list[float]]] = []
+    for r, (s_ring, d_ring) in enumerate(zip(src_rings, dst_rings)):
+        r_marks = marks[r]
+        if not any(r_marks):
+            next_src.append(s_ring)
+            next_dst.append(d_ring)
+            continue
+        ms_cache = mid_src_caches[r]
+        md_cache = mid_dst_caches[r]
+        out_s: list[list[float]] = [s_ring[0]]
+        out_d: list[list[float]] = [d_ring[0]]
+        for i in range(len(s_ring) - 1):
+            if r_marks[i]:
+                m_src = ms_cache[i]
+                m_dst = md_cache[i]
+                if m_src is None or m_dst is None:
+                    mx = 0.5 * (s_ring[i][0] + s_ring[i + 1][0])
+                    my = 0.5 * (s_ring[i][1] + s_ring[i + 1][1])
+                    px, py = map_pt(mx, my)
+                    if not (math.isfinite(px) and math.isfinite(py)):
+                        return None
+                    if check_lon_jump and (
+                        abs(px - d_ring[i][0]) > 180.0 or abs(d_ring[i + 1][0] - px) > 180.0
+                    ):
+                        return None
+                    m_src = [mx, my]
+                    m_dst = [px, py]
+                out_s.append(m_src)
+                out_d.append(m_dst)
+            out_s.append(s_ring[i + 1])
+            out_d.append(d_ring[i + 1])
+        next_src.append(out_s)
+        next_dst.append(out_d)
+    return next_src, next_dst, cur_verts + added
+
+
+def _collect_crossing_edge_pairs_py(
+    dst_rings: list[list[list[float]]],
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Return (improper_edges, touch_edges) as (ring_idx, edge_idx) pairs via STRtree."""
+    from shapely.strtree import STRtree
+
+    segs: list[LineString] = []
+    meta: list[tuple[int, int, int, float, float]] = []
+    for r, ring in enumerate(dst_rings):
+        n_edges = len(ring) - 1
+        for i in range(n_edges):
+            ax, ay = ring[i][0], ring[i][1]
+            bx, by = ring[i + 1][0], ring[i + 1][1]
+            if ax == bx and ay == by:
+                continue
+            segs.append(LineString([(ax, ay), (bx, by)]))
+            meta.append((r, i, n_edges, bx - ax, by - ay))
+    if len(segs) <= 1:
+        return [], []
+    tree = STRtree(segs)
+    pairs = tree.query(segs, predicate="intersects")
+    improper: list[tuple[int, int]] = []
+    touching: list[tuple[int, int]] = []
+    for idx_a, idx_b in zip(pairs[0].tolist(), pairs[1].tolist()):
+        if idx_a >= idx_b:
+            continue
+        r_a, i_a, n_a, dx_a, dy_a = meta[idx_a]
+        r_b, i_b, _n_b, dx_b, dy_b = meta[idx_b]
+        if r_a == r_b:
+            diff = abs(i_a - i_b)
+            if diff == 1 or diff == n_a - 1:
+                la = math.hypot(dx_a, dy_a)
+                lb = math.hypot(dx_b, dy_b)
+                if la > 0.0 and lb > 0.0:
+                    cross = dx_a * dy_b - dy_a * dx_b
+                    if abs(cross) <= 1e-12 * la * lb and (dx_a * dx_b + dy_a * dy_b) < 0.0:
+                        improper.append((r_a, i_a))
+                        improper.append((r_b, i_b))
+                continue
+            improper.append((r_a, i_a))
+            improper.append((r_b, i_b))
+        else:
+            sa = segs[idx_a]
+            sb = segs[idx_b]
+            if sa.touches(sb):
+                touching.append((r_a, i_a))
+                touching.append((r_b, i_b))
+            else:
+                improper.append((r_a, i_a))
+                improper.append((r_b, i_b))
+    return improper, touching
+
+
+def _bisect_polygon_adaptive_py(
+    start_src: list[list[list[float]]],
+    start_dst: list[list[list[float]]],
+    map_pt: Any,
+    check_lon_jump: bool,
+    max_verts: int,
+) -> tuple[list[list[list[float]]], list[list[list[float]]], Polygon, int] | None:
+    cur_src = start_src
+    cur_dst = start_dst
+    cur_verts = _polygon_vertex_count(cur_src)
+    n_rings = len(cur_src)
+    if n_rings == 0:
+        return None
+
+    for round_idx in range(_BUFFER_MAX_ADAPTIVE_ROUNDS + 1):
+        cand_poly = Polygon(cur_dst[0], cur_dst[1:]) if len(cur_dst[0]) >= 4 else Polygon()
+        flipped = [
+            _ring_has_orientation_flip_pair(cur_src[r], cur_dst[r]) for r in range(n_rings)
+        ]
+        if cand_poly.is_valid and not cand_poly.is_empty and not any(flipped):
+            return cur_src, cur_dst, cand_poly, cur_verts
+        if round_idx == _BUFFER_MAX_ADAPTIVE_ROUNDS:
+            return None
+
+        marks = [[False] * (len(cur_src[r]) - 1) for r in range(n_rings)]
+        mid_src_caches: list[list[list[float] | None]] = [
+            [None] * (len(cur_src[r]) - 1) for r in range(n_rings)
+        ]
+        mid_dst_caches: list[list[list[float] | None]] = [
+            [None] * (len(cur_src[r]) - 1) for r in range(n_rings)
+        ]
+        any_marked = False
+
+        improper, touching = _collect_crossing_edge_pairs_py(cur_dst)
+        for r, e in improper:
+            marks[r][e] = True
+            any_marked = True
+        if (
+            not improper
+            and touching
+            and not cand_poly.is_valid
+            and explain_validity(cand_poly).startswith("Interior is disconnected")
+        ):
+            for r, e in touching:
+                marks[r][e] = True
+                any_marked = True
+
+        for r in range(n_rings):
+            if flipped[r]:
+                if not _mark_ring_sagitta_edges_py(
+                    cur_src[r],
+                    cur_dst[r],
+                    map_pt,
+                    check_lon_jump,
+                    marks[r],
+                    mid_src_caches[r],
+                    mid_dst_caches[r],
+                    None,
+                ):
+                    return None
+                any_marked = True
+
+        if n_rings > 1:
+            outer_poly = Polygon(cur_dst[0]) if len(cur_dst[0]) >= 4 else Polygon()
+            outer_box = _ring_bbox_2d(cur_dst[0]) if len(cur_dst[0]) >= 4 else (0.0, 0.0, 0.0, 0.0)
+            outer_valid = outer_poly.is_valid and not outer_poly.is_empty
+            outer_area = abs(float(outer_poly.area)) if outer_valid else 0.0
+            hole_polys = [
+                Polygon(cur_dst[h]) if len(cur_dst[h]) >= 4 else Polygon()
+                for h in range(n_rings)
+            ]
+            hole_valid = [
+                (p.is_valid and not p.is_empty) if idx > 0 else outer_valid
+                for idx, p in enumerate(hole_polys)
+            ]
+            hole_boxes = [
+                _ring_bbox_2d(cur_dst[h]) if len(cur_dst[h]) >= 4 else (0.0, 0.0, 0.0, 0.0)
+                for h in range(n_rings)
+            ]
+            for h in range(1, n_rings):
+                h_box = hole_boxes[h]
+                box_escapes = (
+                    h_box[0] < outer_box[0]
+                    or h_box[2] > outer_box[2]
+                    or h_box[1] < outer_box[1]
+                    or h_box[3] > outer_box[3]
+                )
+                hole_outside = box_escapes or (
+                    outer_valid
+                    and hole_valid[h]
+                    and (
+                        abs(float(hole_polys[h].area)) >= outer_area
+                        or not outer_poly.contains(hole_polys[h])
+                    )
+                )
+                if hole_outside:
+                    if not _mark_ring_sagitta_edges_py(
+                        cur_src[0],
+                        cur_dst[0],
+                        map_pt,
+                        check_lon_jump,
+                        marks[0],
+                        mid_src_caches[0],
+                        mid_dst_caches[0],
+                        h_box,
+                    ):
+                        return None
+                    if not _mark_ring_sagitta_edges_py(
+                        cur_src[h],
+                        cur_dst[h],
+                        map_pt,
+                        check_lon_jump,
+                        marks[h],
+                        mid_src_caches[h],
+                        mid_dst_caches[h],
+                        None,
+                    ):
+                        return None
+                    any_marked = True
+            for h in range(1, n_rings):
+                if not hole_valid[h]:
+                    continue
+                for k in range(1, n_rings):
+                    if k == h or not hole_valid[k]:
+                        continue
+                    if hole_polys[k].contains(hole_polys[h]):
+                        if not _mark_ring_sagitta_edges_py(
+                            cur_src[k],
+                            cur_dst[k],
+                            map_pt,
+                            check_lon_jump,
+                            marks[k],
+                            mid_src_caches[k],
+                            mid_dst_caches[k],
+                            hole_boxes[h],
+                        ):
+                            return None
+                        if not _mark_ring_sagitta_edges_py(
+                            cur_src[h],
+                            cur_dst[h],
+                            map_pt,
+                            check_lon_jump,
+                            marks[h],
+                            mid_src_caches[h],
+                            mid_dst_caches[h],
+                            None,
+                        ):
+                            return None
+                        any_marked = True
+
+        if not any_marked and touching:
+            for r, e in touching:
+                marks[r][e] = True
+                any_marked = True
+        if not any_marked:
+            for r in range(n_rings):
+                if not _mark_ring_sagitta_edges_py(
+                    cur_src[r],
+                    cur_dst[r],
+                    map_pt,
+                    check_lon_jump,
+                    marks[r],
+                    mid_src_caches[r],
+                    mid_dst_caches[r],
+                    None,
+                ):
+                    return None
+
+        step_res = _apply_polygon_bisections_py(
+            cur_src,
+            cur_dst,
+            marks,
+            mid_src_caches,
+            mid_dst_caches,
+            map_pt,
+            check_lon_jump,
+            cur_verts,
+            max_verts,
+        )
+        if step_res is None:
+            return None
+        cur_src, cur_dst, cur_verts = step_res
+    return None
+
+
+def _repair_single_projected_polygon(
+    rings: list[list[list[float]]],
+    orig_poly_proj: BaseGeometry,
+    lon0: float,
+    lat0: float,
+    max_verts: int,
+) -> tuple[list[list[list[float]]], Polygon, int] | None:
+    if orig_poly_proj.is_valid and not _polygon_has_orientation_flip(rings, lon0, lat0):
+        return None
+    if not to_shapely({"type": "Polygon", "coordinates": rings}).is_valid:
+        return None
+
+    def map_fwd(x: float, y: float) -> tuple[float, float]:
+        return _aeqd_forward(float(x), float(y), lon0, lat0)
+
+    def proj_rings(ll_rings: list[list[list[float]]]) -> list[list[list[float]]]:
+        return [[list(map_fwd(p[0], p[1])) for p in r] for r in ll_rings]
+
+    base_ll = rings
+    base_proj_rings = proj_rings(rings)
+    for step_deg in _BUFFER_DENSIFY_STEPS_DEG:
+        est = _estimate_densified_polygon_vertices(rings, step_deg)
+        if est == 0 or est > max_verts:
+            continue
+        dense_rings = _densify_polygon_rings(rings, step_deg)
+        dense_proj_rings = proj_rings(dense_rings)
+        cand_proj = Polygon(dense_proj_rings[0], dense_proj_rings[1:])
+        if cand_proj.is_valid and not _polygon_has_orientation_flip(dense_rings, lon0, lat0):
+            return dense_rings, cand_proj, est
+        base_ll = dense_rings
+        base_proj_rings = dense_proj_rings
+
+    adapted = _bisect_polygon_adaptive_py(
+        base_ll, base_proj_rings, map_fwd, False, max_verts
+    )
+    if adapted is not None:
+        return adapted[0], adapted[2], adapted[3]
+    if base_ll is not rings:
+        from_raw = _bisect_polygon_adaptive_py(
+            rings, proj_rings(rings), map_fwd, False, max_verts
+        )
+        if from_raw is not None:
+            return from_raw[0], from_raw[2], from_raw[3]
+    return None
+
+
+def _bisect_multipolygon_adaptive_py(
+    start_src: list[list[list[list[float]]]],
+    start_dst: list[list[list[list[float]]]],
+    eligible: list[bool],
+    all_ineligible_valid: bool,
+    map_pt: Any,
+    max_verts: int,
+) -> MultiPolygon | None:
+    n_polys = len(start_src)
+    check_indices = [p for p in range(n_polys) if all_ineligible_valid or eligible[p]]
+    if len(check_indices) <= 1:
+        return None
+    cur_src = list(start_src)
+    cur_dst = list(start_dst)
+    cur_verts = sum(_polygon_vertex_count(poly) for poly in cur_src)
+
+    for round_idx in range(_BUFFER_MAX_ADAPTIVE_ROUNDS + 1):
+        cand_polys = [
+            Polygon(p[0], p[1:]) if len(p) > 0 and len(p[0]) >= 4 else Polygon()
+            for p in cur_dst
+        ]
+        check_mp = MultiPolygon([cand_polys[p] for p in check_indices])
+        flipped_pairs: list[tuple[int, int]] = []
+        for p in check_indices:
+            if not eligible[p]:
+                continue
+            for r in range(len(cur_src[p])):
+                if _ring_has_orientation_flip_pair(cur_src[p][r], cur_dst[p][r]):
+                    flipped_pairs.append((p, r))
+        if check_mp.is_valid and not check_mp.is_empty and not flipped_pairs:
+            return MultiPolygon(cand_polys)
+        if round_idx == _BUFFER_MAX_ADAPTIVE_ROUNDS:
+            return None
+
+        flat_rings: list[list[list[float]]] = []
+        ring_owner: list[tuple[int, int]] = []
+        for p in check_indices:
+            for r, ring in enumerate(cur_dst[p]):
+                flat_rings.append(ring)
+                ring_owner.append((p, r))
+
+        improper, touching = _collect_crossing_edge_pairs_py(flat_rings)
+        poly_marks: dict[int, list[list[bool]]] = {}
+        poly_ms: dict[int, list[list[list[float] | None]]] = {}
+        poly_md: dict[int, list[list[list[float] | None]]] = {}
+
+        def ensure_poly(p_idx: int) -> list[list[bool]]:
+            if p_idx not in poly_marks:
+                poly_marks[p_idx] = [[False] * (len(cur_src[p_idx][r]) - 1) for r in range(len(cur_src[p_idx]))]
+                poly_ms[p_idx] = [[None] * (len(cur_src[p_idx][r]) - 1) for r in range(len(cur_src[p_idx]))]
+                poly_md[p_idx] = [[None] * (len(cur_src[p_idx][r]) - 1) for r in range(len(cur_src[p_idx]))]
+            return poly_marks[p_idx]
+
+        any_marked = False
+        intra_improper_polys: set[int] = set()
+        for k in range(0, len(improper) - 1, 2):
+            p_a = ring_owner[improper[k][0]][0]
+            p_b = ring_owner[improper[k + 1][0]][0]
+            if p_a == p_b:
+                intra_improper_polys.add(p_a)
+        for flat_r, e_idx in improper:
+            p, r = ring_owner[flat_r]
+            if eligible[p]:
+                ensure_poly(p)[r][e_idx] = True
+                any_marked = True
+        for p, r in flipped_pairs:
+            m_arr = ensure_poly(p)
+            if not _mark_ring_sagitta_edges_py(
+                cur_src[p][r], cur_dst[p][r], map_pt, False, m_arr[r], poly_ms[p][r], poly_md[p][r], None
+            ):
+                return None
+            any_marked = True
+
+        invalid_members = [
+            p for p in check_indices if not cand_polys[p].is_valid or cand_polys[p].is_empty
+        ]
+        for p in invalid_members:
+            if not eligible[p] or p in intra_improper_polys:
+                continue
+            m_arr = ensure_poly(p)
+            for r in range(len(cur_src[p])):
+                if not _mark_ring_sagitta_edges_py(
+                    cur_src[p][r], cur_dst[p][r], map_pt, False, m_arr[r], poly_ms[p][r], poly_md[p][r], None
+                ):
+                    return None
+            any_marked = True
+
+        if not improper and not invalid_members:
+            outer_boxes = {p: _ring_bbox_2d(cur_dst[p][0]) for p in check_indices}
+            contain_fail_pairs: list[tuple[int, int]] = []
+            for idx_a in range(len(check_indices)):
+                p_a = check_indices[idx_a]
+                poly_a = cand_polys[p_a]
+                box_a = outer_boxes[p_a]
+                for idx_b in range(idx_a + 1, len(check_indices)):
+                    p_b = check_indices[idx_b]
+                    box_b = outer_boxes[p_b]
+                    if (
+                        box_a[2] < box_b[0]
+                        or box_b[2] < box_a[0]
+                        or box_a[3] < box_b[1]
+                        or box_b[3] < box_a[1]
+                    ):
+                        continue
+                    poly_b = cand_polys[p_b]
+                    if not (poly_a.intersects(poly_b) and not poly_a.touches(poly_b)):
+                        continue
+                    ext_a = poly_a.exterior
+                    ext_b = poly_b.exterior
+                    a_enters_b = poly_b.covers(poly_a) or (
+                        poly_b.intersects(ext_a) and not poly_b.touches(ext_a)
+                    )
+                    b_enters_a = poly_a.covers(poly_b) or (
+                        poly_a.intersects(ext_b) and not poly_a.touches(ext_b)
+                    )
+                    if a_enters_b:
+                        contain_fail_pairs.append((p_a, p_b))
+                    if b_enters_a:
+                        contain_fail_pairs.append((p_b, p_a))
+                    if not a_enters_b and not b_enters_a:
+                        contain_fail_pairs.append((p_a, p_b))
+                        contain_fail_pairs.append((p_b, p_a))
+            for p_a, p_b in contain_fail_pairs:
+                if eligible[p_a]:
+                    m_a = ensure_poly(p_a)
+                    if not _mark_ring_sagitta_edges_py(
+                        cur_src[p_a][0],
+                        cur_dst[p_a][0],
+                        map_pt,
+                        False,
+                        m_a[0],
+                        poly_ms[p_a][0],
+                        poly_md[p_a][0],
+                        outer_boxes[p_b],
+                    ):
+                        return None
+                    any_marked = True
+                if eligible[p_b]:
+                    m_b = ensure_poly(p_b)
+                    for r in range(len(cur_src[p_b])):
+                        if not _mark_ring_sagitta_edges_py(
+                            cur_src[p_b][r],
+                            cur_dst[p_b][r],
+                            map_pt,
+                            False,
+                            m_b[r],
+                            poly_ms[p_b][r],
+                            poly_md[p_b][r],
+                            outer_boxes[p_a],
+                        ):
+                            return None
+                    any_marked = True
+
+        if not any_marked and touching:
+            for flat_r, e_idx in touching:
+                p, r = ring_owner[flat_r]
+                if eligible[p]:
+                    ensure_poly(p)[r][e_idx] = True
+                    any_marked = True
+        if not any_marked:
+            for p in check_indices:
+                if not eligible[p]:
+                    continue
+                m_arr = ensure_poly(p)
+                for r in range(len(cur_src[p])):
+                    if not _mark_ring_sagitta_edges_py(
+                        cur_src[p][r], cur_dst[p][r], map_pt, False, m_arr[r], poly_ms[p][r], poly_md[p][r], None
+                    ):
+                        return None
+
+        total_added = 0
+        for p, m_arr in poly_marks.items():
+            for r, r_marks in enumerate(m_arr):
+                s_ring = cur_src[p][r]
+                for i, flag in enumerate(r_marks):
+                    if not flag:
+                        continue
+                    ax, ay = s_ring[i][0], s_ring[i][1]
+                    bx, by = s_ring[i + 1][0], s_ring[i + 1][1]
+                    mx, my = 0.5 * (ax + bx), 0.5 * (ay + by)
+                    if (mx == ax and my == ay) or (mx == bx and my == by):
+                        r_marks[i] = False
+                        continue
+                    total_added += 1
+        if total_added == 0 or cur_verts + total_added > max_verts:
+            return None
+
+        next_src = list(cur_src)
+        next_dst = list(cur_dst)
+        next_verts = cur_verts
+        for p, m_arr in poly_marks.items():
+            p_added = sum(sum(1 for f in rm if f) for rm in m_arr)
+            if p_added == 0:
+                continue
+            p_verts = _polygon_vertex_count(cur_src[p])
+            upd = _apply_polygon_bisections_py(
+                cur_src[p],
+                cur_dst[p],
+                m_arr,
+                poly_ms[p],
+                poly_md[p],
+                map_pt,
+                False,
+                p_verts,
+                p_verts + p_added,
+            )
+            if upd is None:
+                return None
+            next_src[p], next_dst[p] = upd[0], upd[1]
+            next_verts += upd[2] - p_verts
+        cur_src, cur_dst, cur_verts = next_src, next_dst, next_verts
+    return None
+
+
 def _repair_projected_polygonal_input(
     unwrapped: dict[str, Any],
     orig_proj: BaseGeometry,
@@ -2384,19 +3038,10 @@ def _repair_projected_polygonal_input(
         rings = unwrapped.get("coordinates", [])
         if _polygon_max_lon_jump(rings) > 180.0:
             return orig_proj
-        if orig_proj.is_valid and not _polygon_has_orientation_flip(rings, lon0, lat0):
-            return orig_proj
-        for step_deg in _BUFFER_DENSIFY_STEPS_DEG:
-            est = _estimate_densified_polygon_vertices(rings, step_deg)
-            if est == 0 or est > _BUFFER_MAX_DENSIFIED_VERTICES:
-                continue
-            dense_rings = _densify_polygon_rings(rings, step_deg)
-            cand_proj = shapely_transform(
-                proj, to_shapely({"type": "Polygon", "coordinates": dense_rings})
-            )
-            if cand_proj.is_valid and not _polygon_has_orientation_flip(dense_rings, lon0, lat0):
-                return cand_proj
-        return orig_proj
+        repaired = _repair_single_projected_polygon(
+            rings, orig_proj, lon0, lat0, _BUFFER_MAX_DENSIFIED_VERTICES
+        )
+        return repaired[1] if repaired is not None else orig_proj
 
     if gtype != "MultiPolygon":
         return orig_proj
@@ -2421,25 +3066,17 @@ def _repair_projected_polygonal_input(
     for p in range(n_polys):
         if not eligible[p]:
             continue
-        if cur_proj_polys[p].is_valid and not _polygon_has_orientation_flip(
-            cur_polys[p], lon0, lat0
-        ):
-            continue
-        for step_deg in _BUFFER_DENSIFY_STEPS_DEG:
-            est = _estimate_densified_polygon_vertices(cur_polys[p], step_deg)
-            if est == 0 or total_verts - member_verts[p] + est > _BUFFER_MAX_DENSIFIED_VERTICES:
-                continue
-            dense_rings = _densify_polygon_rings(cur_polys[p], step_deg)
-            cand_p = shapely_transform(
-                proj, to_shapely({"type": "Polygon", "coordinates": dense_rings})
-            )
-            if cand_p.is_valid and not _polygon_has_orientation_flip(dense_rings, lon0, lat0):
-                total_verts = total_verts - member_verts[p] + est
-                member_verts[p] = est
-                cur_polys[p] = dense_rings
-                cur_proj_polys[p] = cand_p
-                modified = True
-                break
+        member_budget = _BUFFER_MAX_DENSIFIED_VERTICES - (total_verts - member_verts[p])
+        repaired = _repair_single_projected_polygon(
+            cur_polys[p], cur_proj_polys[p], lon0, lat0, member_budget
+        )
+        if repaired is not None:
+            dense_rings, cand_p, new_verts = repaired
+            total_verts = total_verts - member_verts[p] + new_verts
+            member_verts[p] = new_verts
+            cur_polys[p] = dense_rings
+            cur_proj_polys[p] = cand_p
+            modified = True
 
     cur_mp = MultiPolygon(cur_proj_polys)
     all_ineligible_valid = all(cur_proj_polys[p].is_valid for p in range(n_polys) if not eligible[p])
@@ -2448,7 +3085,16 @@ def _repair_projected_polygonal_input(
         if all_ineligible_valid
         else MultiPolygon([cur_proj_polys[p] for p in range(n_polys) if eligible[p]])
     )
-    if n_polys > 1 and not check_mp.is_valid:
+    eligible_ll = [cur_polys[p] for p in range(n_polys) if eligible[p]]
+    eligible_ll_valid = (
+        len(eligible_ll) <= 1
+        or to_shapely({"type": "MultiPolygon", "coordinates": eligible_ll}).is_valid
+    )
+    if n_polys > 1 and not check_mp.is_valid and eligible_ll_valid:
+        def map_fwd(x: float, y: float) -> tuple[float, float]:
+            return _aeqd_forward(float(x), float(y), lon0, lat0)
+
+        base_polys = list(cur_polys)
         for step_deg in _BUFFER_DENSIFY_STEPS_DEG:
             cand_total = 0
             any_sub = False
@@ -2464,6 +3110,7 @@ def _repair_projected_polygonal_input(
                     cand_total += _polygon_vertex_count(polys[p])
             if not any_sub or cand_total > _BUFFER_MAX_DENSIFIED_VERTICES:
                 continue
+            cand_ll = list(cur_polys)
             cand_proj_polys = list(cur_proj_polys)
             cand_ok = True
             for p in range(n_polys):
@@ -2473,6 +3120,7 @@ def _repair_projected_polygonal_input(
                 if _polygon_has_orientation_flip(dense_rings, lon0, lat0):
                     cand_ok = False
                     break
+                cand_ll[p] = dense_rings
                 cand_proj_polys[p] = shapely_transform(
                     proj, to_shapely({"type": "Polygon", "coordinates": dense_rings})
                 )
@@ -2486,6 +3134,27 @@ def _repair_projected_polygonal_input(
             )
             if cand_check.is_valid:
                 return cand_mp
+            base_polys = cand_ll
+
+        base_dst = [
+            [[list(map_fwd(pt[0], pt[1])) for pt in ring] for ring in poly]
+            for poly in base_polys
+        ]
+        adapted_mp = _bisect_multipolygon_adaptive_py(
+            base_polys, base_dst, eligible, all_ineligible_valid, map_fwd, _BUFFER_MAX_DENSIFIED_VERTICES
+        )
+        if adapted_mp is not None:
+            return adapted_mp
+        if base_polys != cur_polys:
+            cur_dst = [
+                [[list(map_fwd(pt[0], pt[1])) for pt in ring] for ring in poly]
+                for poly in cur_polys
+            ]
+            from_cur = _bisect_multipolygon_adaptive_py(
+                cur_polys, cur_dst, eligible, all_ineligible_valid, map_fwd, _BUFFER_MAX_DENSIFIED_VERTICES
+            )
+            if from_cur is not None:
+                return from_cur
 
     return cur_mp if modified else orig_proj
 
@@ -2493,7 +3162,7 @@ def _repair_projected_polygonal_input(
 def _expected_unprojects_inverted(
     expected_proj: BaseGeometry, lon0: float, lat0: float
 ) -> bool:
-    """Return True if any expected AEQD polygon outer ring overflows a hemisphere, encloses both poles, or antipodally seam-wraps CW."""
+    """Return True if any expected AEQD polygon outer ring overflows a hemisphere, encloses both poles, or remains antipodally seam-wrapped CW after adaptive repair."""
     if expected_proj.is_empty:
         return False
     polys = (
@@ -2502,6 +3171,10 @@ def _expected_unprojects_inverted(
         else (list(expected_proj.geoms) if isinstance(expected_proj, MultiPolygon) else [])
     )
     inv_r = 1.0 / TURF_EARTH_RADIUS_M
+
+    def map_inv(x: float, y: float) -> tuple[float, float]:
+        return _aeqd_inverse(float(x), float(y), lon0, lat0)
+
     for poly in polys:
         if poly.is_empty:
             continue
@@ -2516,7 +3189,24 @@ def _expected_unprojects_inverted(
                 _ring_max_lon_jump_single(lonlat_ring) <= 180.0
                 and _signed_ring_area_local_2d(lonlat_ring) < 0.0
             ):
-                return True
+                # Mirror Turf's post-repair antipodal seam-wrap check: coarse AEQD chords
+                # at high latitudes can bow CW in lon/lat while remaining valid CCW once
+                # exact collinear AEQD midpoints are inserted without crossing +/-180 deg.
+                repaired = _bisect_polygon_adaptive_py(
+                    [[[x, y] for x, y in aeqd_ring]],
+                    [lonlat_ring],
+                    map_inv,
+                    True,
+                    _BUFFER_MAX_DENSIFIED_VERTICES,
+                )
+                if repaired is None:
+                    return True
+                repaired_ll = repaired[1][0]
+                if (
+                    _ring_max_lon_jump_single(repaired_ll) <= 180.0
+                    and _signed_ring_area_local_2d(repaired_ll) < 0.0
+                ):
+                    return True
     return False
 
 
@@ -2784,14 +3474,46 @@ def evaluate_buffer(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult
             struct_errs = validate_geojson_structure(turf_res.result)
             if not struct_errs:
                 turf_geom_chk = to_shapely(turf_res.result)
-                if count_interior_rings(orig) > 0 and count_interior_rings(turf_geom_chk) < count_interior_rings(orig) and dist_m == 0.0:
-                    return EvalResult(
-                        verdict=Verdict.SUSPECTED_TURF_BUG,
-                        summary=(
-                            f"Turf buffer(0) dropped interior holes ({count_interior_rings(orig)} -> "
-                            f"{count_interior_rings(turf_geom_chk)}) under AEQD distortion ({proj_invalid_reason})"
-                        ),
-                    )
+                orig_holes = count_interior_rings(orig)
+                turf_holes = count_interior_rings(turf_geom_chk)
+                if orig_holes > 0 and turf_holes < orig_holes:
+                    if dist_m == 0.0:
+                        return EvalResult(
+                            verdict=Verdict.SUSPECTED_TURF_BUG,
+                            summary=(
+                                f"Turf buffer(0) dropped interior holes ({orig_holes} -> "
+                                f"{turf_holes}) under AEQD distortion ({proj_invalid_reason})"
+                            ),
+                        )
+                    if dist_m < 0.0 and not turf_geom_chk.is_empty:
+                        orig_polys = (
+                            [orig]
+                            if isinstance(orig, Polygon)
+                            else (list(orig.geoms) if isinstance(orig, MultiPolygon) else [])
+                        )
+                        min_surviving = 0
+                        for op in orig_polys:
+                            ext_ring = LinearRing(op.exterior.coords)
+                            holes = [LinearRing(h.coords) for h in op.interiors]
+                            max_lat = max(abs(float(c[1])) for c in op.exterior.coords)
+                            cos_lat = math.cos(math.radians(min(max_lat, 89.9999)))
+                            scale_m = math.radians(1.0) * TURF_EARTH_RADIUS_M * cos_lat
+                            for h_idx, h_ring in enumerate(holes):
+                                d_deg = float(h_ring.distance(ext_ring))
+                                for k_idx, other_h in enumerate(holes):
+                                    if k_idx != h_idx:
+                                        d_deg = min(d_deg, float(h_ring.distance(other_h)))
+                                if d_deg * scale_m > 2.5 * abs(dist_m):
+                                    min_surviving += 1
+                        if turf_holes < min_surviving:
+                            return EvalResult(
+                                verdict=Verdict.SUSPECTED_TURF_BUG,
+                                summary=(
+                                    f"Turf buffer({radius} {units}) dropped strictly-separated interior holes "
+                                    f"({orig_holes} -> {turf_holes}, >= {min_surviving} must survive) "
+                                    f"under AEQD distortion ({proj_invalid_reason})"
+                                ),
+                            )
         return EvalResult(
             verdict=Verdict.ORACLE_LIMITATION,
             summary=f"Valid lon/lat geometry became OGC-invalid in AEQD projection ({proj_invalid_reason})",
@@ -2936,6 +3658,38 @@ def evaluate_buffer(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult
             },
             rationale="Buffer output dropped or fabricated interior hole(s) compared to AEQD+GEOS.",
         )
+
+    exp_parts = count_polygon_components(expected_proj)
+    turf_parts = count_polygon_components(turf_proj)
+    if turf_parts != exp_parts:
+        is_critical_transition = False
+        if dist_m != 0.0:
+            eps = max(2e-4 * abs(dist_m), 1e-7)
+            r_minus = max(0.0, dist_m - eps) if dist_m > 0.0 else dist_m - eps
+            r_plus = min(0.0, dist_m + eps) if dist_m < 0.0 else dist_m + eps
+            n_minus = count_polygon_components(orig_proj.buffer(r_minus, quad_segs=steps))
+            n_plus = count_polygon_components(orig_proj.buffer(r_plus, quad_segs=steps))
+            lo = min(exp_parts, n_minus, n_plus)
+            hi = max(exp_parts, n_minus, n_plus)
+            is_critical_transition = lo <= turf_parts <= hi and (
+                n_minus != n_plus or n_minus != exp_parts or n_plus != exp_parts
+            )
+        if not is_critical_transition:
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=(
+                    f"Turf buffer polygon component count mismatch: "
+                    f"turf={turf_parts}, expected={exp_parts} (rel_sym_diff={rel_err:.3e})"
+                ),
+                turf_summary={"components": turf_parts, "aeqd_area_m2": turf_area},
+                oracle_summary={"components": exp_parts, "aeqd_area_m2": exp_area},
+                metrics={
+                    "aeqd_rel_sym_diff": rel_err,
+                    "turf_components": turf_parts,
+                    "expected_components": exp_parts,
+                },
+                rationale="Buffer output dropped or fabricated polygon component(s) compared to AEQD+GEOS.",
+            )
 
     return EvalResult(
         verdict=Verdict.PASS,

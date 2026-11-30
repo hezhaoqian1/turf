@@ -2359,3 +2359,380 @@ test("turf-buffer -- Audit B Round-2 per-member <=180 densification, multi-touch
 
   t.end();
 });
+
+test("turf-buffer -- Audit #51 adaptive sub-0.0625 deg holes, polar output repair, and maxRho >= pi/2 ordering", (t) => {
+  const signedArea2d = (ring: GeoJSON.Position[]): number => {
+    const [x0, y0] = ring[0];
+    let sum = 0;
+    for (let i = 0; i < ring.length - 1; i++) {
+      sum +=
+        (ring[i][0] - x0) * (ring[i + 1][1] - y0) -
+        (ring[i + 1][0] - x0) * (ring[i][1] - y0);
+    }
+    return 0.5 * sum;
+  };
+  const maxLonJump = (ring: GeoJSON.Position[]): number => {
+    let m = 0;
+    for (let i = 0; i < ring.length - 1; i++) {
+      const d = Math.abs(ring[i + 1][0] - ring[i][0]);
+      if (d > m) m = d;
+    }
+    return m;
+  };
+  const deepFreeze = <T>(obj: T): T => {
+    if (obj && typeof obj === "object") {
+      Object.freeze(obj);
+      for (const val of Object.values(obj as Record<string, unknown>)) {
+        deepFreeze(val);
+      }
+    }
+    return obj;
+  };
+
+  // Finding #1a: Sub-0.0625 deg mid-latitude valid polygons with near-edge holes at 30N, 45N, 60N, -45S,
+  // plus 2x2 deg regional polygon and tiny 0-crossing bowed hole (r = 0 and r = -0.05 m)
+  for (const lat of [30, 45, 60]) {
+    const cityPoly: GeoJSON.Polygon = deepFreeze({
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, lat],
+          [0.06, lat],
+          [0.06, lat + 0.06],
+          [0, lat + 0.06],
+          [0, lat],
+        ],
+        [
+          [0.012, lat + 0.048],
+          [0.048, lat + 0.048],
+          [0.03, lat + 0.000002],
+          [0.012, lat + 0.048],
+        ],
+      ],
+    });
+    for (const radM of [0, -0.05]) {
+      const out = buffer(cityPoly, radM, { units: "meters" });
+      t.equal(
+        out?.geometry.type === "Polygon" ? out.geometry.coordinates.length : 0,
+        2,
+        `cityPoly ${lat}N (0.06 deg) r=${radM}m preserves interior hole`
+      );
+      if (out && out.geometry.type === "Polygon") {
+        t.true(
+          signedArea2d(out.geometry.coordinates[0]) > 0,
+          `cityPoly ${lat}N r=${radM}m outer is CCW`
+        );
+        t.true(
+          signedArea2d(out.geometry.coordinates[1]) < 0,
+          `cityPoly ${lat}N r=${radM}m hole is CW`
+        );
+      }
+    }
+  }
+
+  const southCityPoly: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, -45.06],
+        [0.06, -45.06],
+        [0.06, -45],
+        [0, -45],
+        [0, -45.06],
+      ],
+      [
+        [0.012, -45.048],
+        [0.03, -45.000002],
+        [0.048, -45.048],
+        [0.012, -45.048],
+      ],
+    ],
+  };
+  for (const radM of [0, -0.05]) {
+    const out = buffer(southCityPoly, radM, { units: "meters" });
+    t.equal(
+      out?.geometry.type === "Polygon" ? out.geometry.coordinates.length : 0,
+      2,
+      `southCityPoly -45S r=${radM}m preserves interior hole`
+    );
+  }
+
+  const regionalPoly: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 45],
+        [2, 45],
+        [2, 47],
+        [0, 47],
+        [0, 45],
+      ],
+      [
+        [0.01, 45.1],
+        [0.05, 45.1],
+        [0.03125, 45.000002],
+        [0.01, 45.1],
+      ],
+    ],
+  };
+  for (const radM of [0, -0.05]) {
+    const out = buffer(regionalPoly, radM, { units: "meters" });
+    t.equal(
+      out?.geometry.type === "Polygon" ? out.geometry.coordinates.length : 0,
+      2,
+      `regional 2x2 deg 45N r=${radM}m preserves interior hole`
+    );
+  }
+
+  const tinyNoCrossHole: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 45],
+        [0.06, 45],
+        [0.06, 45.06],
+        [0, 45.06],
+        [0, 45],
+      ],
+      [
+        [0.0299995, 45.000001],
+        [0.0299995, 45.000002],
+        [0.0300005, 45.000002],
+        [0.0300005, 45.000001],
+        [0.0299995, 45.000001],
+      ],
+    ],
+  };
+  const tinyNoCrossOut = buffer(tinyNoCrossHole, 0, { units: "meters" });
+  t.equal(
+    tinyNoCrossOut?.geometry.type === "Polygon"
+      ? tinyNoCrossOut.geometry.coordinates.length
+      : 0,
+    2,
+    "tiny hole wholly outside bowed AEQD chord (0 crossings) is preserved"
+  );
+
+  // MultiPolygon Step B: inter-member sub-0.0625 deg bowing at 45N
+  const mpStepB: GeoJSON.MultiPolygon = {
+    type: "MultiPolygon",
+    coordinates: [
+      [
+        [
+          [0, 45],
+          [0.06, 45],
+          [0.06, 45.06],
+          [0, 45.06],
+          [0, 45],
+        ],
+      ],
+      [
+        [
+          [0.012, 45.1],
+          [0.03, 45.060002],
+          [0.048, 45.1],
+          [0.012, 45.1],
+        ],
+      ],
+    ],
+  };
+  const mpStepBOut = buffer(mpStepB, 0, { units: "meters" });
+  t.equal(
+    mpStepBOut?.geometry.type === "MultiPolygon"
+      ? mpStepBOut.geometry.coordinates.length
+      : 0,
+    2,
+    "disjoint 0.06 deg MultiPolygon members separated by 22 cm stay disjoint MultiPolygon"
+  );
+
+  // Finding #1b: 16-hole Arctic polygon exceeding 20k uniform-0.25 deg budget preserves all 16 holes
+  const outer16: GeoJSON.Position[] = [
+    [-88, 70],
+    [88, 70],
+    [88, 89],
+    [-88, 89],
+    [-88, 70],
+  ];
+  const holes16: GeoJSON.Position[][] = [];
+  for (let k = 0; k < 16; k++) {
+    const y = 71 + k * 1.05;
+    if (k < 8) {
+      holes16.push([
+        [-86, y],
+        [0, y + 0.8],
+        [86, y],
+        [-86, y],
+      ]);
+    } else {
+      holes16.push([
+        [-86, y],
+        [-86, y + 0.00015],
+        [0.5, y + 0.00015],
+        [86, y + 0.00015],
+        [86, y],
+        [-86, y],
+      ]);
+    }
+  }
+  const poly16: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [outer16, ...holes16],
+  };
+  for (const radM of [0, -0.05]) {
+    const out16 = buffer(poly16, radM, { units: "meters" });
+    t.equal(
+      out16?.geometry.type === "Polygon"
+        ? out16.geometry.coordinates.length - 1
+        : 0,
+      16,
+      `16-hole Arctic polygon r=${radM}m preserves all 16 interior holes within vertex budget`
+    );
+    if (out16 && out16.geometry.type === "Polygon") {
+      t.true(
+        signedArea2d(out16.geometry.coordinates[0]) > 0,
+        `16-hole Arctic polygon r=${radM}m outer is CCW`
+      );
+      t.true(
+        out16.geometry.coordinates.slice(1).every((h) => signedArea2d(h) < 0),
+        `16-hole Arctic polygon r=${radM}m all 16 holes are CW`
+      );
+    }
+  }
+
+  // Finding #2a: Thin high-latitude and near-pole output buffers keep CCW outer + CW hole
+  const loop80: GeoJSON.LineString = deepFreeze({
+    type: "LineString",
+    coordinates: [
+      [-85, 80],
+      [85, 80],
+      [0, 89],
+      [-85, 80],
+    ],
+  });
+  for (const radM of [2, 5, 10]) {
+    const out = buffer(loop80, radM, { units: "meters" });
+    t.equal(
+      out?.geometry.type === "Polygon" ? out.geometry.coordinates.length : 0,
+      2,
+      `loop80 r=${radM}m returns 2-ring Polygon`
+    );
+    if (out && out.geometry.type === "Polygon") {
+      t.true(
+        signedArea2d(out.geometry.coordinates[0]) > 0,
+        `loop80 r=${radM}m outer ring is CCW`
+      );
+      t.true(
+        signedArea2d(out.geometry.coordinates[1]) < 0,
+        `loop80 r=${radM}m hole ring is CW`
+      );
+    }
+  }
+
+  const loop898: GeoJSON.LineString = {
+    type: "LineString",
+    coordinates: [
+      [-85, 89.8],
+      [85, 89.8],
+      [0, 89.82],
+      [-85, 89.8],
+    ],
+  };
+  const out898 = buffer(loop898, 1, { units: "kilometers" });
+  t.assert(
+    out898 &&
+      out898.geometry.type === "Polygon" &&
+      out898.geometry.coordinates.length === 2 &&
+      signedArea2d(out898.geometry.coordinates[0]) > 0 &&
+      signedArea2d(out898.geometry.coordinates[1]) < 0,
+    "near-pole 89.8N r=1km returns CCW outer + CW hole"
+  );
+
+  const loop8997: GeoJSON.LineString = {
+    type: "LineString",
+    coordinates: [
+      [-85, 89.97],
+      [85, 89.97],
+      [0, 89.99],
+      [-85, 89.97],
+    ],
+  };
+  const out8997 = buffer(loop8997, 150, { units: "meters" });
+  t.assert(
+    out8997 &&
+      out8997.geometry.type === "Polygon" &&
+      out8997.geometry.coordinates.length === 2 &&
+      signedArea2d(out8997.geometry.coordinates[0]) > 0 &&
+      signedArea2d(out8997.geometry.coordinates[1]) < 0,
+    "near-pole 89.97N r=150m returns CCW outer + CW hole"
+  );
+
+  // Finding #2b: >180 deg polar outer ring stays untouched while <=180 deg interior hole repairs to CW
+  const loop85: GeoJSON.LineString = deepFreeze({
+    type: "LineString",
+    coordinates: [
+      [-85, 85],
+      [85, 85],
+      [0, 87.5],
+      [-85, 85],
+    ],
+  });
+  const out85 = buffer(loop85, 55.6, { units: "kilometers" });
+  t.assert(
+    out85 &&
+      out85.geometry.type === "Polygon" &&
+      out85.geometry.coordinates.length === 2,
+    "loop85 r=55.6km returns 2-ring Polygon"
+  );
+  if (out85 && out85.geometry.type === "Polygon") {
+    t.true(
+      maxLonJump(out85.geometry.coordinates[0]) > 180,
+      "loop85 r=55.6km polar outer ring (>180 deg) remains untouched"
+    );
+    t.true(
+      maxLonJump(out85.geometry.coordinates[1]) <= 180 &&
+        signedArea2d(out85.geometry.coordinates[1]) < 0,
+      "loop85 r=55.6km <=180 deg interior hole is repaired to CW winding"
+    );
+  }
+
+  // Finding #3: Valid maxRho >= pi/2 MultiLineString buffer repairs before antipodal seam-wrap check
+  const mlsBipolarHemis: GeoJSON.MultiLineString = deepFreeze({
+    type: "MultiLineString",
+    coordinates: [
+      [
+        [-85, 75],
+        [85, 75],
+        [0, 78],
+        [-85, 75],
+      ],
+      [
+        [0, -85],
+        [1, -85],
+      ],
+    ],
+  });
+  const mlsOut = buffer(mlsBipolarHemis, 50, { units: "kilometers" });
+  t.equal(
+    mlsOut?.geometry.type === "MultiPolygon"
+      ? mlsOut.geometry.coordinates.length
+      : 0,
+    2,
+    "valid maxRho >= pi/2 MultiLineString + 50 km returns 2-member MultiPolygon instead of undefined"
+  );
+  if (mlsOut && mlsOut.geometry.type === "MultiPolygon") {
+    for (let i = 0; i < mlsOut.geometry.coordinates.length; i++) {
+      const poly = mlsOut.geometry.coordinates[i];
+      t.true(
+        signedArea2d(poly[0]) > 0,
+        `mlsOut member[${i}] outer ring is CCW`
+      );
+      for (let h = 1; h < poly.length; h++) {
+        t.true(
+          signedArea2d(poly[h]) < 0,
+          `mlsOut member[${i}] hole[${h - 1}] is CW`
+        );
+      }
+    }
+  }
+
+  t.end();
+});

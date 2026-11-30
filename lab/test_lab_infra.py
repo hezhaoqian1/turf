@@ -2228,15 +2228,21 @@ def test_audit_b1_spherical_aeqd_winding_and_bowed_high_lat_polygons() -> None:
     from shapely.geometry.polygon import orient as shapely_orient
     from shapely.ops import transform as shapely_transform
 
-    tri_np_ccw = polygon_geom([[[-89.0, 80.0], [0.0, 89.0], [89.0, 80.0], [-89.0, 80.0]]])
+    tri_cw = polygon_geom([[[-89.0, 80.0], [0.0, 89.0], [89.0, 80.0], [-89.0, 80.0]]])
+    tri_ccw_undense = polygon_geom([list(reversed(tri_cw["coordinates"][0]))])
+    tri_np_ccw = polygon_geom([[[-89.0, 80.0], [0.0, 80.0], [89.0, 80.0], [0.0, 89.0], [-89.0, 80.0]]])
     tri_np_cw = polygon_geom([list(reversed(tri_np_ccw["coordinates"][0]))])
 
+    # Un-densified CW-in-lonlat tri_cw and CW-in-AEQD reverse are both rejected at (0, 84.5),
+    # while properly CCW high-lat triangle is accepted and its CW reverse is rejected.
+    assert _check_rfc7946_winding(tri_cw, lon0=0.0, lat0=84.5) is not None
+    assert _check_rfc7946_winding(tri_ccw_undense, lon0=0.0, lat0=84.5) is not None
     assert _check_rfc7946_winding(tri_np_ccw, lon0=0.0, lat0=84.5) is None
     assert _check_rfc7946_winding(tri_np_cw, lon0=0.0, lat0=84.5) is not None
 
     # Returning UNDEFINED on triNP + 10km must be caught as SUSPECTED_TURF_BUG (not masked as PASS)
     ev_trinp_undef = evaluate_buffer(
-        {"geom": tri_np_ccw, "radius": 10.0, "units": "kilometers", "steps": 8},
+        {"geom": tri_cw, "radius": 10.0, "units": "kilometers", "steps": 8},
         TurfResult(ok=True, result=UNDEFINED),
     )
     assert ev_trinp_undef.verdict == Verdict.SUSPECTED_TURF_BUG
@@ -2371,6 +2377,395 @@ def test_audit_b2_evaluate_buffer_holed_aeqd_distortion() -> None:
         TurfResult(ok=True, result=corrupt_polar_d),
     )
     assert ev_corrupt.verdict != Verdict.PASS
+
+
+def test_audit51_adaptive_holes_max_rho_and_winding_regressions() -> None:
+    """Audit #51 Findings #1, #3, #4A, #4B: adaptive input repair, post-repair max_rho check, and winding fixes."""
+    from oracles import (
+        _aeqd_forward,
+        _aeqd_inverse,
+        _bbox_center,
+        _check_rfc7946_winding,
+        _is_pure_planar_chord_ring,
+        _prepare_buffer_member_expected,
+        to_shapely,
+    )
+    from shapely.geometry import Polygon as ShpPolygon
+    from shapely.geometry.polygon import orient as shapely_orient
+
+    # Finding #1a: Sub-0.0625 deg mid-latitude valid holed polygons (30N, 45N, 60N) and 2x2 regional
+    # repair cleanly in AEQD and catch dropped holes for BOTH r=0 and r=-0.05m (no ORACLE_LIMITATION!)
+    for lat in (30.0, 45.0, 60.0):
+        city = polygon_geom(
+            [
+                [[0.0, lat], [0.06, lat], [0.06, lat + 0.06], [0.0, lat + 0.06], [0.0, lat]],
+                [[0.012, lat + 0.048], [0.048, lat + 0.048], [0.03, lat + 0.000002], [0.012, lat + 0.048]],
+            ]
+        )
+        dropped = feature(polygon_geom([city["coordinates"][0]]))
+        for rad_m in (0.0, -0.05):
+            _, _, _, _, dr, orig_proj, exp_proj = _prepare_buffer_member_expected(city, rad_m, 8)
+            assert dr == "" and orig_proj is not None and orig_proj.is_valid
+            assert exp_proj is not None and len(exp_proj.interiors) == 1
+            ev_drop = evaluate_buffer(
+                {"geom": city, "radius": rad_m, "units": "meters", "steps": 8},
+                TurfResult(ok=True, result=dropped),
+            )
+            assert ev_drop.verdict == Verdict.SUSPECTED_TURF_BUG, f"lat={lat} r={rad_m} dropped hole masked: {ev_drop}"
+
+    # Finding #1b: 16-hole Arctic polygon exceeding uniform 0.25 deg 20k budget repairs with all 16 holes
+    outer16 = [[-88.0, 70.0], [88.0, 70.0], [88.0, 89.0], [-88.0, 89.0], [-88.0, 70.0]]
+    holes16 = []
+    for k in range(16):
+        y = 71.0 + k * 1.05
+        if k < 8:
+            holes16.append([[-86.0, y], [0.0, y + 0.8], [86.0, y], [-86.0, y]])
+        else:
+            holes16.append(
+                [[-86.0, y], [-86.0, y + 0.00015], [0.5, y + 0.00015], [86.0, y + 0.00015], [86.0, y], [-86.0, y]]
+            )
+    poly16 = polygon_geom([outer16, *holes16])
+    _, _, _, _, dr16, orig16_proj, exp16_proj = _prepare_buffer_member_expected(poly16, -0.05, 8)
+    assert dr16 == "" and orig16_proj is not None and orig16_proj.is_valid
+    assert exp16_proj is not None and len(exp16_proj.interiors) == 16
+    ev16_drop = evaluate_buffer(
+        {"geom": poly16, "radius": -0.05, "units": "meters", "steps": 8},
+        TurfResult(ok=True, result=feature(polygon_geom([outer16]))),
+    )
+    assert ev16_drop.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Finding #3: Valid max_rho >= pi/2 MultiLineString + 50 km is in-domain (UNDEFINED -> SUSPECTED_TURF_BUG!)
+    mls3 = {
+        "type": "MultiLineString",
+        "coordinates": [
+            [[-85.0, 75.0], [85.0, 75.0], [0.0, 78.0], [-85.0, 75.0]],
+            [[0.0, -85.0], [1.0, -85.0]],
+        ],
+    }
+    _, _, _, _, dr_mls, _, exp_mls = _prepare_buffer_member_expected(mls3, 50_000.0, 8)
+    assert dr_mls == "", f"mls3 falsely flagged out-of-domain: {dr_mls}"
+    assert exp_mls is not None and not exp_mls.is_empty
+    ev_mls_undef = evaluate_buffer(
+        {"geom": mls3, "radius": 50.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=UNDEFINED),
+    )
+    assert ev_mls_undef.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Finding #4A: Projected max_rho < pi/2 winding also enforces planar <=180 deg lon/lat winding
+    holed_ccw_hole = polygon_geom(
+        [
+            [[-88.0, 70.0], [88.0, 70.0], [88.0, 89.0], [-88.0, 89.0], [-88.0, 70.0]],
+            [[-85.0, 75.0], [85.0, 75.0], [0.0, 86.0], [-85.0, 75.0]],
+        ]
+    )
+    assert _check_rfc7946_winding(holed_ccw_hole, lon0=0.0, lat0=79.5) is not None
+    tri_cw = polygon_geom([[[-89.0, 80.0], [0.0, 89.0], [89.0, 80.0], [-89.0, 80.0]]])
+    assert _check_rfc7946_winding(tri_cw, lon0=0.0, lat0=84.5) is not None
+
+    # Finding #4B: Wide (>180 deg) Polygon buffer steps=1,2,4,8 bevel corners recognized without FP
+    wide_polys = [
+        ("wide_rect", [[[-100.0, -10.0], [100.0, -10.0], [100.0, 10.0], [-100.0, 10.0], [-100.0, -10.0]]], (100.0, 1000.0)),
+        ("asym_wide", [[[-110.0, -15.0], [95.0, -5.0], [100.0, 15.0], [-105.0, 10.0], [-110.0, -15.0]]], (200.0,)),
+        ("tilted_wide", [[[-110.0, -20.0], [110.0, 10.0], [100.0, 25.0], [-120.0, -5.0], [-110.0, -20.0]]], (100.0,)),
+        ("wide_L", [[[-100.0, 0.0], [100.0, 0.0], [100.0, 20.0], [90.0, 20.0], [90.0, 10.0], [-100.0, 10.0], [-100.0, 0.0]]], (100.0,)),
+    ]
+    for label, coords, radii in wide_polys:
+        g = polygon_geom(coords)
+        l0, p0 = _bbox_center(to_shapely(g))
+        proj_p = ShpPolygon([_aeqd_forward(x, y, l0, p0) for x, y in coords[0]])
+        for rad_km in radii:
+            for steps in (1, 2, 4, 8):
+                buf_p = shapely_orient(proj_p.buffer(rad_km * 1000.0, quad_segs=steps), sign=1.0)
+                ring = [list(_aeqd_inverse(float(x), float(y), l0, p0)) for x, y in buf_p.exterior.coords]
+                assert _is_pure_planar_chord_ring(ring), f"{label} r={rad_km} s={steps} missed"
+                assert _check_rfc7946_winding(polygon_geom([ring])) is None, f"{label} r={rad_km} s={steps} CCW rejected"
+                assert _check_rfc7946_winding(polygon_geom([list(reversed(ring))])) is not None, f"{label} r={rad_km} s={steps} CW accepted"
+
+    # Adversarial antimeridian octagons must NOT be misclassified as pure planar chords
+    for label, ring in (
+        ("am_oct", [[175.0, -5.0], [-175.0, -5.0], [-170.0, -2.0], [-170.0, 2.0], [-175.0, 5.0], [175.0, 5.0], [170.0, 2.0], [170.0, -2.0], [175.0, -5.0]]),
+        ("am_70", [[110.0, -10.0], [100.0, -20.0], [-100.0, -20.0], [-110.0, -10.0], [-110.0, 10.0], [-100.0, 20.0], [100.0, 20.0], [110.0, 10.0], [110.0, -10.0]]),
+    ):
+        assert not _is_pure_planar_chord_ring(ring), f"{label} falsely classified as pure planar chord"
+        assert _check_rfc7946_winding(polygon_geom([ring])) is None, f"{label} CCW rejected"
+        assert _check_rfc7946_winding(polygon_geom([list(reversed(ring))])) is not None, f"{label} CW accepted"
+
+
+def test_audit51_r2_multipolygon_containment_and_touching_bisection() -> None:
+    """Audit #51 R2/R3: targeted MultiPolygon containment/touch bisection and critical-transition component guard."""
+    from oracles import _aeqd_inverse, _prepare_buffer_member_expected, count_polygon_components
+    from shapely.geometry import MultiPolygon as ShpMultiPolygon
+    from shapely.geometry import Polygon as ShpPolygon
+    from shapely.geometry.polygon import orient as shapely_orient
+
+    def _unproject_to_geojson(geom_proj: ShpPolygon | ShpMultiPolygon, lon0: float, lat0: float) -> dict:
+        def _poly_rings(p: ShpPolygon) -> list[list[list[float]]]:
+            po = shapely_orient(p, sign=1.0)
+            out_r = [list(_aeqd_inverse(float(x), float(y), lon0, lat0)) for x, y in po.exterior.coords]
+            holes_r = [
+                [list(_aeqd_inverse(float(x), float(y), lon0, lat0)) for x, y in h.coords]
+                for h in po.interiors
+            ]
+            return [out_r, *holes_r]
+
+        if isinstance(geom_proj, ShpPolygon):
+            return {"type": "Polygon", "coordinates": _poly_rings(geom_proj)}
+        return {"type": "MultiPolygon", "coordinates": [_poly_rings(g) for g in geom_proj.geoms]}
+
+    # Reproducer 1B-2 (mp_zero_cross): tiny member wholly inside bowed chord of member 0 with zero crossings.
+    # Oracle must bisect ONLY member 0's northern edge (6 verts, matching Turf), NOT global fallback.
+    mp_zero_cross = {
+        "type": "MultiPolygon",
+        "coordinates": [
+            [[[0.0, 45.0], [0.06, 45.0], [0.06, 45.06], [0.0, 45.06], [0.0, 45.0]]],
+            [[[0.0299995, 45.0600005], [0.0300005, 45.0600005], [0.0300005, 45.060001], [0.0299995, 45.060001], [0.0299995, 45.0600005]]],
+        ],
+    }
+    _, l0, p0, _, dr2, orig2_proj, exp2_proj = _prepare_buffer_member_expected(mp_zero_cross, 0.0, 8)
+    assert dr2 == "" and isinstance(orig2_proj, ShpMultiPolygon) and orig2_proj.is_valid
+    assert isinstance(exp2_proj, ShpMultiPolygon) and len(exp2_proj.geoms) == 2
+    assert len(orig2_proj.geoms[0].exterior.coords) == 6
+    exact_1b2 = _unproject_to_geojson(exp2_proj, l0, p0)
+    ev_1b2 = evaluate_buffer(
+        {"geom": mp_zero_cross, "radius": 0.0, "units": "meters", "steps": 8},
+        TurfResult(ok=True, result=feature(exact_1b2)),
+    )
+    assert ev_1b2.verdict == Verdict.PASS, ev_1b2
+    drop_1b2_tiny = feature({"type": "Polygon", "coordinates": exact_1b2["coordinates"][0]})
+    ev_1b2_drop = evaluate_buffer(
+        {"geom": mp_zero_cross, "radius": 0.0, "units": "meters", "steps": 8},
+        TurfResult(ok=True, result=drop_1b2_tiny),
+    )
+    assert ev_1b2_drop.verdict == Verdict.SUSPECTED_TURF_BUG, ev_1b2_drop
+
+    # Reproducer 1B-5 (mp_island_nocross_plus_touch): island-in-hole with zero crossings + legal vertex touch.
+    # Touching edges must NOT pre-empt containment/island-in-hole repair; orig_proj must be valid (no ORACLE_LIMITATION).
+    mp_island_nocross_plus_touch = {
+        "type": "MultiPolygon",
+        "coordinates": [
+            [
+                [[0.0, 44.9], [0.1, 44.9], [0.1, 45.1], [0.0, 45.1], [0.0, 44.9]],
+                [[0.02, 45.0], [0.02, 45.06], [0.08, 45.06], [0.08, 45.0], [0.02, 45.0]],
+            ],
+            [
+                [[0.0499995, 45.0000008], [0.0500005, 45.0000008], [0.0500005, 45.0000014], [0.0499995, 45.0000014], [0.0499995, 45.0000008]],
+            ],
+            [
+                [[0.1, 45.1], [0.15, 45.1], [0.15, 45.15], [0.1, 45.15], [0.1, 45.1]],
+            ],
+        ],
+    }
+    _, l5, p5, _, dr5, orig5_proj, exp5_proj = _prepare_buffer_member_expected(mp_island_nocross_plus_touch, 0.0, 8)
+    assert dr5 == "" and isinstance(orig5_proj, ShpMultiPolygon) and orig5_proj.is_valid
+    assert isinstance(exp5_proj, ShpMultiPolygon) and len(exp5_proj.geoms) == 3
+    assert len(orig5_proj.geoms[0].interiors) == 1
+    assert len(orig5_proj.geoms[2].exterior.coords) == 5
+    exact_1b5 = _unproject_to_geojson(exp5_proj, l5, p5)
+    ev_1b5 = evaluate_buffer(
+        {"geom": mp_island_nocross_plus_touch, "radius": 0.0, "units": "meters", "steps": 8},
+        TurfResult(ok=True, result=feature(exact_1b5)),
+    )
+    assert ev_1b5.verdict == Verdict.PASS, ev_1b5
+
+    # Dropping ONLY the tiny island (keeping exact repaired member 0 & member 2) must be caught as SUSPECTED_TURF_BUG
+    drop_island_exact = feature(
+        {
+            "type": "MultiPolygon",
+            "coordinates": [exact_1b5["coordinates"][0], exact_1b5["coordinates"][2]],
+        }
+    )
+    ev_1b5_drop_island = evaluate_buffer(
+        {"geom": mp_island_nocross_plus_touch, "radius": 0.0, "units": "meters", "steps": 8},
+        TurfResult(ok=True, result=drop_island_exact),
+    )
+    assert ev_1b5_drop_island.verdict == Verdict.SUSPECTED_TURF_BUG, ev_1b5_drop_island
+
+    # Dropping ONLY the hole from member 0 (with or without keeping the island) must be caught as SUSPECTED_TURF_BUG
+    drop_hole_keep_island = feature(
+        {
+            "type": "MultiPolygon",
+            "coordinates": [[exact_1b5["coordinates"][0][0]], exact_1b5["coordinates"][1], exact_1b5["coordinates"][2]],
+        }
+    )
+    assert evaluate_buffer(
+        {"geom": mp_island_nocross_plus_touch, "radius": 0.0, "units": "meters", "steps": 8},
+        TurfResult(ok=True, result=drop_hole_keep_island),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+    drop_hole_and_island = feature(
+        {
+            "type": "MultiPolygon",
+            "coordinates": [[exact_1b5["coordinates"][0][0]], exact_1b5["coordinates"][2]],
+        }
+    )
+    assert evaluate_buffer(
+        {"geom": mp_island_nocross_plus_touch, "radius": 0.0, "units": "meters", "steps": 8},
+        TurfResult(ok=True, result=drop_hole_and_island),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Reproducer 1B-6 (poly_touch_plus_nocross): legal 1-vertex touch hole + tiny zero-crossing hole.
+    # Oracle must bisect ONLY Outer's southern edge (6 verts) and leave touching Hole 1 untouched (4 verts).
+    poly_touch_plus_nocross = polygon_geom(
+        [
+            [[0.0, 45.0], [0.06, 45.0], [0.06, 45.06], [0.0, 45.06], [0.0, 45.0]],
+            [[0.06, 45.06], [0.05, 45.055], [0.055, 45.05], [0.06, 45.06]],
+            [[0.0299995, 45.000001], [0.0299995, 45.000002], [0.0300005, 45.000002], [0.0300005, 45.000001], [0.0299995, 45.000001]],
+        ]
+    )
+    _, l6, p6, _, dr6, orig6_proj, exp6_proj = _prepare_buffer_member_expected(poly_touch_plus_nocross, 0.0, 8)
+    assert dr6 == "" and isinstance(orig6_proj, ShpPolygon) and orig6_proj.is_valid
+    assert isinstance(exp6_proj, ShpPolygon) and len(exp6_proj.interiors) == 2
+    assert len(orig6_proj.exterior.coords) == 6
+    assert len(orig6_proj.interiors[0].coords) == 4
+    exact_1b6 = _unproject_to_geojson(exp6_proj, l6, p6)
+    ev_1b6 = evaluate_buffer(
+        {"geom": poly_touch_plus_nocross, "radius": 0.0, "units": "meters", "steps": 8},
+        TurfResult(ok=True, result=feature(exact_1b6)),
+    )
+    assert ev_1b6.verdict == Verdict.PASS, ev_1b6
+    assert evaluate_buffer(
+        {"geom": poly_touch_plus_nocross, "radius": 0.0, "units": "meters", "steps": 8},
+        TurfResult(ok=True, result=feature(polygon_geom([exact_1b6["coordinates"][0], exact_1b6["coordinates"][1]]))),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_buffer(
+        {"geom": poly_touch_plus_nocross, "radius": 0.0, "units": "meters", "steps": 8},
+        TurfResult(ok=True, result=feature(polygon_geom([exact_1b6["coordinates"][0], exact_1b6["coordinates"][2]]))),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # R3: Critical-transition component count tolerance (Class A/B/C) vs non-critical dropped island (1B-5)
+    def _aeqd_rect_ring(x0: float, y0: float, x1: float, y1: float, lon0: float = 0.0, lat0: float = 0.0) -> list[list[float]]:
+        pts = [
+            list(_aeqd_inverse(x0, y0, lon0, lat0)),
+            list(_aeqd_inverse(x1, y0, lon0, lat0)),
+            list(_aeqd_inverse(x1, y1, lon0, lat0)),
+            list(_aeqd_inverse(x0, y1, lon0, lat0)),
+        ]
+        pts.append(pts[0])
+        return pts
+
+    # Class A1: GEOS premature erosion (isErodedCompletely) on mp2 at r = -(111.1950826949 - 0.001) m
+    mp2_erode = {
+        "type": "MultiPolygon",
+        "coordinates": [
+            [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]],
+            [[[2.0, 0.0], [2.002, 0.0], [2.002, 0.002], [2.0, 0.002], [2.0, 0.0]]],
+        ],
+    }
+    r_mp2 = -(111.1950826949 - 0.001)
+    _, la1, pa1, _, dra1, orig_a1, exp_a1 = _prepare_buffer_member_expected(mp2_erode, r_mp2, 8)
+    assert dra1 == "" and orig_a1 is not None and exp_a1 is not None
+    assert count_polygon_components(exp_a1) == 1
+    small_a1_cx, small_a1_cy = orig_a1.geoms[1].centroid.x, orig_a1.geoms[1].centroid.y
+    tiny_surv_a1 = ShpPolygon(
+        [
+            (small_a1_cx - 0.001, small_a1_cy - 0.001),
+            (small_a1_cx + 0.001, small_a1_cy - 0.001),
+            (small_a1_cx + 0.001, small_a1_cy + 0.001),
+            (small_a1_cx - 0.001, small_a1_cy + 0.001),
+            (small_a1_cx - 0.001, small_a1_cy - 0.001),
+        ]
+    )
+    turf_a1_2parts = _unproject_to_geojson(ShpMultiPolygon([exp_a1, tiny_surv_a1]), la1, pa1)
+    assert evaluate_buffer(
+        {"geom": mp2_erode, "radius": r_mp2, "units": "meters", "steps": 8},
+        TurfResult(ok=True, result=feature(turf_a1_2parts)),
+    ).verdict == Verdict.PASS
+
+    # Class A2: GEOS premature erosion on 200km + 20km MultiPolygon at r = -9999.8 m
+    mp_200_20 = {
+        "type": "MultiPolygon",
+        "coordinates": [
+            [_aeqd_rect_ring(-250_000.0, -100_000.0, -50_000.0, 100_000.0)],
+            [_aeqd_rect_ring(230_000.0, -10_000.0, 250_000.0, 10_000.0)],
+        ],
+    }
+    _, la2, pa2, _, dra2, orig_a2, exp_a2 = _prepare_buffer_member_expected(mp_200_20, -9999.8, 8)
+    assert dra2 == "" and orig_a2 is not None and exp_a2 is not None
+    assert count_polygon_components(exp_a2) == 1
+    small_a2_cx, small_a2_cy = orig_a2.geoms[1].centroid.x, orig_a2.geoms[1].centroid.y
+    tiny_surv_a2 = ShpPolygon(
+        [
+            (small_a2_cx - 0.2, small_a2_cy - 0.2),
+            (small_a2_cx + 0.2, small_a2_cy - 0.2),
+            (small_a2_cx + 0.2, small_a2_cy + 0.2),
+            (small_a2_cx - 0.2, small_a2_cy + 0.2),
+            (small_a2_cx - 0.2, small_a2_cy - 0.2),
+        ]
+    )
+    turf_a2_2parts = _unproject_to_geojson(ShpMultiPolygon([exp_a2, tiny_surv_a2]), la2, pa2)
+    assert evaluate_buffer(
+        {"geom": mp_200_20, "radius": -9999.8, "units": "meters", "steps": 8},
+        TurfResult(ok=True, result=feature(turf_a2_2parts)),
+    ).verdict == Verdict.PASS
+    # Fabricating an extra 3rd component outside [lo, hi] = [1, 2] must STILL be caught as SUSPECTED_TURF_BUG
+    bogus_a2_3rd = ShpPolygon(
+        [(0.0, 0.0), (0.2, 0.0), (0.2, 0.2), (0.0, 0.2), (0.0, 0.0)]
+    )
+    assert evaluate_buffer(
+        {"geom": mp_200_20, "radius": -9999.8, "units": "meters", "steps": 8},
+        TurfResult(ok=True, result=feature(_unproject_to_geojson(ShpMultiPolygon([exp_a2, tiny_surv_a2, bogus_a2_3rd]), la2, pa2))),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Class B: Dumbbell near-pinch (1e-11 m remaining neck at r = -50.0 m) -> PASS in both directions
+    nh_open = 50.0 + 0.5e-11
+    db_open_pts = [
+        (-1000.0, -500.0), (-100.0, -500.0), (-100.0, -nh_open), (100.0, -nh_open),
+        (100.0, -500.0), (1000.0, -500.0), (1000.0, 500.0), (100.0, 500.0),
+        (100.0, nh_open), (-100.0, nh_open), (-100.0, 500.0), (-1000.0, 500.0), (-1000.0, -500.0),
+    ]
+    dumbbell_open = polygon_geom([[list(_aeqd_inverse(x, y, 0.0, 0.0)) for x, y in db_open_pts]])
+    _, lb, pb, _, drb, orig_b, exp_b = _prepare_buffer_member_expected(dumbbell_open, -50.0, 8)
+    assert drb == "" and orig_b is not None and exp_b is not None
+    assert count_polygon_components(exp_b) == 1
+    pinched_b = orig_b.buffer(-50.0 - 1e-10, quad_segs=8)
+    assert count_polygon_components(pinched_b) == 2
+    assert evaluate_buffer(
+        {"geom": dumbbell_open, "radius": -50.0, "units": "meters", "steps": 8},
+        TurfResult(ok=True, result=feature(_unproject_to_geojson(pinched_b, lb, pb))),
+    ).verdict == Verdict.PASS
+
+    # Class C: Two squares near-merge (200 m gap at r = +100.0 m) -> PASS when one merges and the other keeps 2 parts
+    gh_1ulp = math.nextafter(100.0, float("inf"))
+    two_sq_200m = {
+        "type": "MultiPolygon",
+        "coordinates": [
+            [_aeqd_rect_ring(-1100.0, -500.0, -gh_1ulp, 500.0)],
+            [_aeqd_rect_ring(gh_1ulp, -500.0, 1100.0, 500.0)],
+        ],
+    }
+    _, lc, pc, _, drc, orig_c, exp_c = _prepare_buffer_member_expected(two_sq_200m, 100.0, 8)
+    assert drc == "" and orig_c is not None and exp_c is not None
+    assert count_polygon_components(exp_c) == 2
+    merged_c = orig_c.buffer(100.0 + 1e-9, quad_segs=8)
+    assert count_polygon_components(merged_c) == 1
+    assert evaluate_buffer(
+        {"geom": two_sq_200m, "radius": 100.0, "units": "meters", "steps": 8},
+        TurfResult(ok=True, result=feature(_unproject_to_geojson(merged_c, lc, pc))),
+    ).verdict == Verdict.PASS
+
+    # Non-critical dropped-island 1B-5 at r = -0.005 m (in addition to r = 0 above) -> STILL strictly SUSPECTED_TURF_BUG
+    _, l5n, p5n, _, dr5n, orig5n_proj, exp5n_proj = _prepare_buffer_member_expected(
+        mp_island_nocross_plus_touch, -0.005, 8
+    )
+    assert dr5n == "" and isinstance(orig5n_proj, ShpMultiPolygon) and orig5n_proj.is_valid
+    assert isinstance(exp5n_proj, ShpMultiPolygon) and count_polygon_components(exp5n_proj) == 3
+    exact_1b5_neg = _unproject_to_geojson(exp5n_proj, l5n, p5n)
+    assert evaluate_buffer(
+        {"geom": mp_island_nocross_plus_touch, "radius": -0.005, "units": "meters", "steps": 8},
+        TurfResult(ok=True, result=feature(exact_1b5_neg)),
+    ).verdict == Verdict.PASS
+    # Drop the smallest member (the tiny island inside member 0's hole)
+    areas_5n = [g.area for g in exp5n_proj.geoms]
+    island_idx_5n = areas_5n.index(min(areas_5n))
+    drop_island_1b5_neg = feature(
+        {
+            "type": "MultiPolygon",
+            "coordinates": [c for i, c in enumerate(exact_1b5_neg["coordinates"]) if i != island_idx_5n],
+        }
+    )
+    assert evaluate_buffer(
+        {"geom": mp_island_nocross_plus_touch, "radius": -0.005, "units": "meters", "steps": 8},
+        TurfResult(ok=True, result=drop_island_1b5_neg),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
 
 
 def test_audit_b3_standalone_antimeridian_triangle_and_chevron_winding() -> None:
