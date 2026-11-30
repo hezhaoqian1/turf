@@ -795,3 +795,675 @@ test("boolean-point-in-polygon -- #5A unclosed 3-pt hole and #2A antimeridian bb
 
   t.end();
 });
+
+test("boolean-point-in-polygon -- Audit D regressions (D-PIP-1..D-PIP-6)", (t) => {
+  // D-PIP-1: splitLon round-to-even collapse for 1-ULP-separated (maxX, minX) pairs
+  const minX1 = 170 + 2 ** -45;
+  const maxX1 = 170;
+  const polyCollapsePos = polygon(
+    [
+      [
+        [minX1, -5],
+        [maxX1, -5],
+        [maxX1, 5],
+        [minX1, 5],
+        [minX1, -5],
+      ],
+    ],
+    {},
+    { bbox: [minX1, -5, maxX1, 5] }
+  );
+  t.true(
+    booleanPointInPolygon([180, 0], polyCollapsePos),
+    "D-PIP-1: positive 1-ULP AM gap contains [180, 0]"
+  );
+  t.true(
+    booleanPointInPolygon([0, 0], polyCollapsePos),
+    "D-PIP-1: positive 1-ULP AM gap contains [0, 0]"
+  );
+  t.true(
+    booleanPointInPolygon([169, 0], polyCollapsePos),
+    "D-PIP-1: positive 1-ULP AM gap contains [169, 0]"
+  );
+  t.true(
+    booleanPointInPolygon([170.5, 0], polyCollapsePos),
+    "D-PIP-1: positive 1-ULP AM gap contains [170.5, 0]"
+  );
+
+  const nMinX = -170 - 2 ** -45;
+  const nMaxX = -170 - 2 * 2 ** -45;
+  const polyCollapseNeg = polygon(
+    [
+      [
+        [nMinX, -5],
+        [nMaxX, -5],
+        [nMaxX, 5],
+        [nMinX, 5],
+        [nMinX, -5],
+      ],
+    ],
+    {},
+    { bbox: [nMinX, -5, nMaxX, 5] }
+  );
+  t.true(
+    booleanPointInPolygon([0, 0], polyCollapseNeg),
+    "D-PIP-1: negative 1-ULP AM gap contains [0, 0]"
+  );
+  t.true(
+    booleanPointInPolygon([180, 0], polyCollapseNeg),
+    "D-PIP-1: negative 1-ULP AM gap contains [180, 0]"
+  );
+  t.true(
+    booleanPointInPolygon([-175, 0], polyCollapseNeg),
+    "D-PIP-1: negative 1-ULP AM gap contains [-175, 0]"
+  );
+
+  const polyCollapseAt1 = polygon(
+    [
+      [
+        [1 + Number.EPSILON, -5],
+        [1, -5],
+        [1, 5],
+        [1 + Number.EPSILON, 5],
+        [1 + Number.EPSILON, -5],
+      ],
+    ],
+    {},
+    { bbox: [1 + Number.EPSILON, -5, 1, 5] }
+  );
+  t.true(
+    booleanPointInPolygon([180, 0], polyCollapseAt1),
+    "D-PIP-1: AM gap at x=1 contains [180, 0]"
+  );
+
+  const polyCollapseAt0 = polygon(
+    [
+      [
+        [Number.MIN_VALUE, -5],
+        [0, -5],
+        [0, 5],
+        [Number.MIN_VALUE, 5],
+        [Number.MIN_VALUE, -5],
+      ],
+    ],
+    {},
+    { bbox: [Number.MIN_VALUE, -5, 0, 5] }
+  );
+  t.true(
+    booleanPointInPolygon([180, 0], polyCollapseAt0),
+    "D-PIP-1: subnormal AM gap at x=0 contains [180, 0]"
+  );
+
+  // D-PIP-2: Float64 x + 360 rounding FP/FN in AM polygons, holes, and AM bbox
+  const amHoled0 = polygon(
+    [
+      [
+        [10, -10],
+        [5, -10],
+        [5, 10],
+        [10, 10],
+        [10, -10],
+      ],
+      [
+        [-2, -5],
+        [0, -5],
+        [0, 5],
+        [-2, 5],
+        [-2, -5],
+      ],
+    ],
+    {},
+    { bbox: [10, -10, 5, 10] }
+  );
+  t.false(
+    booleanPointInPolygon([-1e-14, 0], amHoled0),
+    "D-PIP-2: point strictly inside AM hole near x=0 returns false"
+  );
+  t.true(
+    booleanPointInPolygon([1e-14, 0], amHoled0),
+    "D-PIP-2: point strictly outside AM hole near x=0 returns true"
+  );
+
+  const amEdge0 = polygon(
+    [
+      [
+        [10, -10],
+        [0, -10],
+        [0, 10],
+        [10, 10],
+        [10, -10],
+      ],
+    ],
+    {},
+    { bbox: [10, -10, 0, 10] }
+  );
+  t.true(
+    booleanPointInPolygon([-1e-14, 0], amEdge0, { ignoreBoundary: true }),
+    "D-PIP-2: point strictly inside AM edge at x=0 returns true with ignoreBoundary"
+  );
+
+  const amEdge0Loose = polygon(
+    [
+      [
+        [10, -10],
+        [0, -10],
+        [0, 10],
+        [10, 10],
+        [10, -10],
+      ],
+    ],
+    {},
+    { bbox: [10, -10, 1, 10] }
+  );
+  t.false(
+    booleanPointInPolygon([1e-14, 0], amEdge0Loose),
+    "D-PIP-2: point strictly outside AM edge at x=0 returns false"
+  );
+
+  const u46 = 2 ** -46;
+  const am100 = polygon(
+    [
+      [
+        [175, -10],
+        [-100.5, -10],
+        [-100.5, 10],
+        [175, 10],
+        [175, -10],
+      ],
+    ],
+    {},
+    { bbox: [175, -10, -100, 10] }
+  );
+  t.false(
+    booleanPointInPolygon([-100.5 + u46, 0], am100),
+    "D-PIP-2: point 1 ULP outside AM edge at -100.5 returns false"
+  );
+  t.true(
+    booleanPointInPolygon([-100.5 - u46, 0], am100, { ignoreBoundary: true }),
+    "D-PIP-2: point 1 ULP inside AM edge at -100.5 returns true with ignoreBoundary"
+  );
+
+  const roundUpMaxX = -100 + 3 * 2 ** -46;
+  const amRoundUp = polygon(
+    [
+      [
+        [175, -5],
+        [roundUpMaxX, -5],
+        [roundUpMaxX, 5],
+        [175, 5],
+        [175, -5],
+      ],
+    ],
+    {},
+    { bbox: [175, -5, roundUpMaxX, 5] }
+  );
+  t.false(
+    booleanPointInPolygon([260 + 2 ** -44, 0], amRoundUp),
+    "D-PIP-2: east-unwrapped point past exact maxX+360 is not admitted by float64 round-up"
+  );
+
+  // D-PIP-3: RFC 7946 §3.1.9 AM-split MultiPolygon at x = ±180 under ignoreBoundary: true
+  const pacificSplit = multiPolygon(
+    [
+      [
+        [
+          [175, -5],
+          [180, -5],
+          [180, 5],
+          [175, 5],
+          [175, -5],
+        ],
+      ],
+      [
+        [
+          [-180, -5],
+          [-175, -5],
+          [-175, 5],
+          [-180, 5],
+          [-180, -5],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [175, -5, -175, 5] }
+  );
+  t.true(
+    booleanPointInPolygon([180, 0], pacificSplit, { ignoreBoundary: true }),
+    "D-PIP-3: [180, 0] on stitched AM seam is strictly interior"
+  );
+  t.true(
+    booleanPointInPolygon([-180, 0], pacificSplit, { ignoreBoundary: true }),
+    "D-PIP-3: [-180, 0] on stitched AM seam is strictly interior"
+  );
+  t.false(
+    booleanPointInPolygon([180, 5], pacificSplit, { ignoreBoundary: true }),
+    "D-PIP-3: [180, 5] on outer top seam corner is boundary under ignoreBoundary: true"
+  );
+
+  const pacificSplitHoled = multiPolygon(
+    [
+      [
+        [
+          [175, -5],
+          [180, -5],
+          [180, -2],
+          [178, -2],
+          [178, 2],
+          [180, 2],
+          [180, 5],
+          [175, 5],
+          [175, -5],
+        ],
+      ],
+      [
+        [
+          [-180, -5],
+          [-175, -5],
+          [-175, 5],
+          [-180, 5],
+          [-180, 2],
+          [-178, 2],
+          [-178, -2],
+          [-180, -2],
+          [-180, -5],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [175, -5, -175, 5] }
+  );
+  t.true(
+    booleanPointInPolygon([180, 3], pacificSplitHoled, {
+      ignoreBoundary: true,
+    }),
+    "D-PIP-3: [180, 3] north of hole on AM seam is strictly interior"
+  );
+  t.true(
+    booleanPointInPolygon([-180, 3], pacificSplitHoled, {
+      ignoreBoundary: true,
+    }),
+    "D-PIP-3: [-180, 3] north of hole on AM seam is strictly interior"
+  );
+  t.false(
+    booleanPointInPolygon([180, 0], pacificSplitHoled),
+    "D-PIP-3: [180, 0] inside AM split hole returns false"
+  );
+  t.false(
+    booleanPointInPolygon([180, 5], pacificSplitHoled, {
+      ignoreBoundary: true,
+    }),
+    "D-PIP-3: [180, 5] on outer top corner returns false under ignoreBoundary: true"
+  );
+  t.false(
+    booleanPointInPolygon([180, 2], pacificSplitHoled, {
+      ignoreBoundary: true,
+    }),
+    "D-PIP-3: [180, 2] on hole boundary returns false under ignoreBoundary: true"
+  );
+  t.true(
+    booleanPointInPolygon([180, 2], pacificSplitHoled, {
+      ignoreBoundary: false,
+    }),
+    "D-PIP-3: [180, 2] on hole boundary returns true under ignoreBoundary: false"
+  );
+
+  // D-PIP-4: BBox precedence (Geometry.bbox > Feature.bbox), inverted/malformed/stale AM bbox
+  const malformedFeatureShadow: Feature<Polygon> = {
+    type: "Feature",
+    bbox: [Number.NaN, -5, -175, 5],
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      bbox: [175, -5, -175, 5],
+      coordinates: [
+        [
+          [175, -5],
+          [-175, -5],
+          [-175, 5],
+          [175, 5],
+          [175, -5],
+        ],
+      ],
+    },
+  };
+  t.true(
+    booleanPointInPolygon([179, 0], malformedFeatureShadow),
+    "D-PIP-4: malformed Feature.bbox does not shadow valid AM Geometry.bbox"
+  );
+  t.false(
+    booleanPointInPolygon([0, 0], malformedFeatureShadow),
+    "D-PIP-4: valid AM Geometry.bbox rejects Atlantic [0, 0]"
+  );
+
+  const invertedShadow: Feature<Polygon> = {
+    type: "Feature",
+    bbox: [175, 5, -175, -5],
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      bbox: [175, -5, -175, 5],
+      coordinates: [
+        [
+          [175, -5],
+          [-175, -5],
+          [-175, 5],
+          [175, 5],
+          [175, -5],
+        ],
+      ],
+    },
+  };
+  t.true(
+    booleanPointInPolygon([179, 0], invertedShadow),
+    "D-PIP-4: inverted Feature.bbox does not shadow valid AM Geometry.bbox"
+  );
+
+  const invertedYFeat = polygon(
+    [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+    ],
+    {},
+    { bbox: [0, 10, 10, 0] }
+  );
+  t.true(
+    booleanPointInPolygon([5, 5], invertedYFeat),
+    "D-PIP-4: inverted minY > maxY bbox is ignored instead of rejecting interior point"
+  );
+
+  const outOfRangeInvertedX = polygon(
+    [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+    ],
+    {},
+    { bbox: [200, 0, 190, 10] }
+  );
+  t.true(
+    booleanPointInPolygon([5, 5], outOfRangeInvertedX),
+    "D-PIP-4: inverted minX > maxX outside [-180, 180] is ignored safely"
+  );
+
+  const staleAm = polygon(
+    [
+      [
+        [-10, -5],
+        [10, -5],
+        [10, 5],
+        [-10, 5],
+        [-10, -5],
+      ],
+    ],
+    {},
+    { bbox: [175, -5, -175, 5] }
+  );
+  t.false(
+    booleanPointInPolygon([180, 0], staleAm),
+    "D-PIP-4: stale AM bbox on Atlantic polygon does not warp to include [180, 0]"
+  );
+  t.true(
+    booleanPointInPolygon([0, 0], staleAm),
+    "D-PIP-4: stale AM bbox on Atlantic polygon falls back to planar PIP for [0, 0]"
+  );
+
+  const arrayLikeBBoxFeat: Feature<Polygon> = {
+    type: "Feature",
+    bbox: { length: 4, 0: 100, 1: 100, 2: 200, 3: 200 } as unknown as [
+      number,
+      number,
+      number,
+      number,
+    ],
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+      ],
+    },
+  };
+  t.true(
+    booleanPointInPolygon([5, 5], arrayLikeBBoxFeat),
+    "D-PIP-4: non-array array-like bbox object is ignored"
+  );
+
+  // D-PIP-5: Full-ring coordinate validation (NaN, Infinity, null, sparse, string)
+  const nanOuter: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [Number.NaN, 8],
+        [0, 0],
+      ],
+    ],
+  };
+  t.false(
+    booleanPointInPolygon([-999999, 5], nanOuter),
+    "D-PIP-5: intermediate NaN in outer ring returns false instead of infinite half-plane"
+  );
+
+  const nanHole: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+      [
+        [2, 2],
+        [Number.NaN, 8],
+        [8, 8],
+        [8, 2],
+        [2, 2],
+      ],
+    ],
+  };
+  t.false(
+    booleanPointInPolygon([1, 5], nanHole),
+    "D-PIP-5: intermediate NaN in hole invalidates polygon for [1, 5]"
+  );
+  t.false(
+    booleanPointInPolygon([9, 5], nanHole),
+    "D-PIP-5: intermediate NaN in hole invalidates polygon for [9, 5]"
+  );
+
+  const nanEndpoint: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [Number.NaN, 0],
+        [10, 0],
+        [10, 10],
+        [Number.NaN, 0],
+      ],
+    ],
+  };
+  t.false(
+    booleanPointInPolygon([5, 5], nanEndpoint),
+    "D-PIP-5: NaN ring endpoint returns false instead of throwing closure error"
+  );
+
+  const infOuter: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [Number.POSITIVE_INFINITY, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+    ],
+  };
+  t.false(
+    booleanPointInPolygon([1e100, 5], infOuter),
+    "D-PIP-5: intermediate Infinity in outer ring returns false"
+  );
+
+  const nullVertexPoly = {
+    type: "Polygon",
+    coordinates: [[[0, 0], null, [10, 10], [0, 0]]],
+  } as unknown as Polygon;
+  t.false(
+    booleanPointInPolygon([5, 5], nullVertexPoly),
+    "D-PIP-5: null intermediate vertex returns false without TypeError"
+  );
+
+  const sparseRing: unknown[] = [[0, 0], undefined, [10, 10], [0, 0]];
+  delete sparseRing[1];
+  const sparsePoly = {
+    type: "Polygon",
+    coordinates: [sparseRing],
+  } as unknown as Polygon;
+  t.false(
+    booleanPointInPolygon([5, 5], sparsePoly),
+    "D-PIP-5: sparse hole in ring returns false without TypeError"
+  );
+
+  const strAmPoly = {
+    type: "Polygon",
+    bbox: [175, -5, -175, 5],
+    coordinates: [
+      [
+        [175, -5],
+        ["-175", -5],
+        [-175, 5],
+        [175, 5],
+        [175, -5],
+      ],
+    ],
+  } as unknown as Polygon;
+  t.false(
+    booleanPointInPolygon([179, 0], strAmPoly),
+    "D-PIP-5: string coordinate in AM ring returns false"
+  );
+  t.false(
+    booleanPointInPolygon([-175000, 0], strAmPoly),
+    "D-PIP-5: string coordinate in AM ring does not concatenate into -175360"
+  );
+
+  // D-PIP-6: options guard, eager MultiPolygon validation, Feature(null) point
+  const sq = polygon([
+    [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+      [0, 0],
+    ],
+  ]);
+  t.throws(
+    () =>
+      booleanPointInPolygon(
+        [0, 5],
+        sq,
+        null as unknown as { ignoreBoundary?: boolean }
+      ),
+    /options must be an object/,
+    "D-PIP-6: options = null on boundary throws clean domain Error"
+  );
+  t.throws(
+    () =>
+      booleanPointInPolygon(
+        [5, 5],
+        sq,
+        null as unknown as { ignoreBoundary?: boolean }
+      ),
+    /options must be an object/,
+    "D-PIP-6: options = null on interior throws clean domain Error"
+  );
+  t.throws(
+    () =>
+      booleanPointInPolygon(
+        [20, 5],
+        sq,
+        [] as unknown as { ignoreBoundary?: boolean }
+      ),
+    /options must be an object/,
+    "D-PIP-6: options = [] throws clean domain Error"
+  );
+  t.throws(
+    () =>
+      booleanPointInPolygon(
+        [5, 5],
+        sq,
+        true as unknown as { ignoreBoundary?: boolean }
+      ),
+    /options must be an object/,
+    "D-PIP-6: primitive boolean options throws clean domain Error"
+  );
+
+  const mpAmUnclosedHole: MultiPolygon = {
+    type: "MultiPolygon",
+    bbox: [175, -5, -175, 5],
+    coordinates: [
+      [
+        [
+          [175, -5],
+          [180, -5],
+          [180, 5],
+          [175, 5],
+          [175, -5],
+        ],
+      ],
+      [
+        [
+          [-180, -5],
+          [-175, -5],
+          [-175, 5],
+          [-180, 5],
+          [-180, -5],
+        ],
+        [
+          [-179, -1],
+          [-176, -1],
+          [-177, 1],
+        ],
+      ],
+    ],
+  };
+  t.throws(
+    () => booleanPointInPolygon([177, 0], mpAmUnclosedHole),
+    /First and last coordinates in a ring must be the same/,
+    "D-PIP-6: eager MultiPolygon validation throws for unclosed hole in poly #2 even when point hits poly #1"
+  );
+  t.throws(
+    () => booleanPointInPolygon([-177, 0], mpAmUnclosedHole),
+    /First and last coordinates in a ring must be the same/,
+    "D-PIP-6: eager MultiPolygon validation throws for unclosed hole in poly #2"
+  );
+
+  const nullPtFeat: Feature<null> = {
+    type: "Feature",
+    properties: {},
+    geometry: null,
+  };
+  t.false(
+    booleanPointInPolygon(nullPtFeat as unknown as Point, sq),
+    "D-PIP-6: Feature(null) point returns false symmetrically with Feature(null) polygon"
+  );
+
+  t.end();
+});
