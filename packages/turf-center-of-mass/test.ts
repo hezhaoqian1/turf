@@ -2063,3 +2063,183 @@ test("center-of-mass -- MultiPolygon dominant-member neutralization, zero-weight
 
   t.end();
 });
+
+test("center-of-mass -- winding/rotation-invariant quantized collinearity and 1-midpoint decimal coincident holes", (t) => {
+  // 4A: isQuantizedCollinear must not drop CW or rotated valid dart holes while keeping CCW
+  for (const [B, s] of [
+    [1e15, 0.125],
+    [100, 2 ** -46],
+  ] as const) {
+    const outer = [
+      [B - 10 * s, B - 10 * s],
+      [B + 10010 * s, B + 9990 * s],
+      [B + 10010 * s, B + 10010 * s],
+      [B - 10 * s, B + 10 * s],
+      [B - 10 * s, B - 10 * s],
+    ];
+    const holeCCW = [
+      [B, B],
+      [B + 10000 * s, B + 9998 * s],
+      [B + 10000 * s, B + 10000 * s],
+      [B + 5001 * s, B + 5000 * s],
+      [B, B],
+    ];
+    const holeCW = [...holeCCW].reverse();
+    const outerOnly = centerOfMass(polygon([outer])).geometry.coordinates;
+    const withCCW = centerOfMass(polygon([outer, holeCCW])).geometry
+      .coordinates;
+    const withCW = centerOfMass(polygon([outer, holeCW])).geometry.coordinates;
+    const dartCCW = centerOfMass(polygon([holeCCW])).geometry.coordinates;
+    const dartCW = centerOfMass(polygon([holeCW])).geometry.coordinates;
+
+    t.true(
+      withCCW[0] !== outerOnly[0] &&
+        Math.abs(withCCW[0] - withCW[0]) <= s &&
+        Math.abs(withCCW[1] - withCW[1]) <= s,
+      `4A B=${B}: CW and CCW dart holes both subtracted identically (CCW=${JSON.stringify(withCCW)}, CW=${JSON.stringify(withCW)})`
+    );
+    t.true(
+      Math.abs(dartCCW[0] - dartCW[0]) <= s &&
+        Math.abs(dartCCW[1] - dartCW[1]) <= s,
+      `4A B=${B}: standalone CW and CCW darts agree identically (CCW=${JSON.stringify(dartCCW)}, CW=${JSON.stringify(dartCW)})`
+    );
+
+    if (B === 1e15) {
+      t.deepEqual(
+        withCW.map((v) => v - B),
+        [614.375, 614.375],
+        "4A B=1e15: CW hole matches exact [614.375, 614.375] offset"
+      );
+      t.deepEqual(
+        dartCW.map((v) => v - B),
+        [1041.625, 1041.5],
+        "4A B=1e15: standalone CW dart matches exact [1041.625, 1041.5] offset"
+      );
+    }
+
+    // All 4 rotations x 2 windings = 8 variants (and transposed x<->y) must keep the hole identically
+    const swap = (ring: number[][]) => ring.map(([x, y]) => [y, x]);
+    for (const [axisLabel, oRing, hRing] of [
+      ["xy", outer, holeCCW],
+      ["yx", swap(outer), swap(holeCCW)],
+    ] as const) {
+      const oRef = centerOfMass(polygon([oRing])).geometry.coordinates;
+      const hRef = centerOfMass(polygon([oRing, hRing])).geometry.coordinates;
+      const dRef = centerOfMass(polygon([hRing])).geometry.coordinates;
+      t.true(
+        hRef[0] !== oRef[0] || hRef[1] !== oRef[1],
+        `4A B=${B} (${axisLabel}): valid dart hole is preserved`
+      );
+      const verts = hRing.slice(0, 4);
+      for (let rot = 0; rot < 4; rot++) {
+        const r = verts.slice(rot).concat(verts.slice(0, rot));
+        const rClosed = [...r, r[0]];
+        const rRevClosed = [...rClosed].reverse();
+        for (const variant of [rClosed, rRevClosed]) {
+          const hRes = centerOfMass(polygon([oRing, variant])).geometry
+            .coordinates;
+          const dRes = centerOfMass(polygon([variant])).geometry.coordinates;
+          t.true(
+            Math.abs(hRes[0] - hRef[0]) <= s &&
+              Math.abs(hRes[1] - hRef[1]) <= s &&
+              Math.abs(dRes[0] - dRef[0]) <= s &&
+              Math.abs(dRes[1] - dRef[1]) <= s,
+            `4A B=${B} (${axisLabel}) rot=${rot}: holed & standalone dart invariant to rotation and winding`
+          );
+        }
+      }
+    }
+  }
+
+  // Non-regression locks for netDiagQuantErr: 1-midpoint decimal coincident holes must fall back cleanly
+  const island10 = [
+    [
+      [10, 10],
+      [10 + 1e-8, 10],
+      [10 + 1e-8, 10 + 1e-8],
+      [10, 10 + 1e-8],
+      [10, 10],
+    ],
+  ];
+
+  // Repro A: San Francisco WGS84 1-midpoint decimal coincident diamond (standalone + MultiPolygon)
+  const sfDiamondOuter = [
+    [-122.42, 37.76],
+    [-122.41, 37.77],
+    [-122.42, 37.78],
+    [-122.43, 37.77],
+    [-122.42, 37.76],
+  ];
+  const sfDiamondHole1Mid = [
+    [-122.42, 37.76],
+    [-122.415, 37.765],
+    [-122.41, 37.77],
+    [-122.42, 37.78],
+    [-122.43, 37.77],
+    [-122.42, 37.76],
+  ];
+  const sfDiamond1Mid = polygon([sfDiamondOuter, sfDiamondHole1Mid]);
+  t.deepEqual(
+    centerOfMass(sfDiamond1Mid),
+    centroid(sfDiamond1Mid),
+    "Repro A: SF WGS84 1-midpoint decimal coincident diamond falls back cleanly to centroid"
+  );
+  const [sfMpX, sfMpY] = centerOfMass(
+    multiPolygon([[sfDiamondOuter, sfDiamondHole1Mid], island10])
+  ).geometry.coordinates;
+  t.true(
+    Math.abs(sfMpX - (10 + 5e-9)) < 1e-12 &&
+      Math.abs(sfMpY - (10 + 5e-9)) < 1e-12,
+    `Repro A: SF 1-midpoint decimal coincident diamond does not poison 1e-8 MultiPolygon island (got [${sfMpX}, ${sfMpY}])`
+  );
+
+  // Repro B: 1-midpoint subdividedCoincident quad (standalone + MultiPolygon)
+  const qA = [170.1, 80.1];
+  const qB = [171.1, 80.2];
+  const qC = [171.3, 81.9];
+  const qD = [170.3, 81.1];
+  const qM1 = [170.6, 80.15];
+  const subdiv1Mid = polygon([
+    [qA, qB, qC, qD, qA],
+    [qA, qM1, qB, qC, qD, qA],
+  ]);
+  t.deepEqual(
+    centerOfMass(subdiv1Mid),
+    centroid(subdiv1Mid),
+    "Repro B: 1-midpoint subdividedCoincident falls back cleanly to centroid"
+  );
+  const [subMpX, subMpY] = centerOfMass(
+    multiPolygon([subdiv1Mid.geometry.coordinates, island10])
+  ).geometry.coordinates;
+  t.true(
+    Math.abs(subMpX - (10 + 5e-9)) < 1e-12 &&
+      Math.abs(subMpY - (10 + 5e-9)) < 1e-12,
+    `Repro B: 1-midpoint subdividedCoincident does not poison 1e-8 MultiPolygon island (got [${subMpX}, ${subMpY}])`
+  );
+
+  // Near-zero endpoint scale contrast (errA >> errB) must not cancel in endpoint bound interpolation
+  const nearZeroCollinear = polygon([
+    [
+      [-180, -54],
+      [-54, -16.2],
+      [3e-15, 9e-16],
+      [1e-14, 3e-15],
+      [-180, -54],
+    ],
+  ]);
+  t.deepEqual(
+    centerOfMass(nearZeroCollinear),
+    centroid(nearZeroCollinear),
+    "near-zero WGS84 collinear ring falls back cleanly to centroid without errA-errB cancellation"
+  );
+  const [nzMpX, nzMpY] = centerOfMass(
+    multiPolygon([nearZeroCollinear.geometry.coordinates, island10])
+  ).geometry.coordinates;
+  t.true(
+    Math.abs(nzMpX - (10 + 5e-9)) < 1e-12 &&
+      Math.abs(nzMpY - (10 + 5e-9)) < 1e-12,
+    `near-zero WGS84 collinear ring does not poison 1e-8 MultiPolygon island (got [${nzMpX}, ${nzMpY}])`
+  );
+
+  t.end();
+});

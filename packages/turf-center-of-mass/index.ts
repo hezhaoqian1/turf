@@ -182,6 +182,11 @@ function scaledUlp(x: number, k: number): number {
   return Math.pow(2, rawExp);
 }
 
+function halfSumDD(a: DD, b: DD): DD {
+  const s = ddAdd(a, b);
+  return [s[0] * 0.5, s[1] * 0.5];
+}
+
 // Checks whether every vertex lies within +-0.5 ULP float64 quantization of a single slanted line.
 function isQuantizedCollinear(
   ring: Position[],
@@ -191,49 +196,83 @@ function isQuantizedCollinear(
   sx: number,
   sy: number
 ): boolean {
-  let minXi = 0;
-  let maxXi = 0;
-  let minYi = 0;
-  let maxYi = 0;
+  let minX = ring[0][0];
+  let maxX = minX;
+  let minY = ring[0][1];
+  let maxY = minY;
   for (let i = 1; i < edgeCount; i++) {
-    if (ring[i][0] < ring[minXi][0]) minXi = i;
-    if (ring[i][0] > ring[maxXi][0]) maxXi = i;
-    if (ring[i][1] < ring[minYi][1]) minYi = i;
-    if (ring[i][1] > ring[maxYi][1]) maxYi = i;
+    const [x, y] = ring[i];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
   }
-  const spanX = Math.abs(scaleDiff(ring[maxXi][0], ring[minXi][0], kx, sx)[0]);
-  const spanY = Math.abs(scaleDiff(ring[maxYi][1], ring[minYi][1], ky, sy)[0]);
+  const spanX = Math.abs(scaleDiff(maxX, minX, kx, sx)[0]);
+  const spanY = Math.abs(scaleDiff(maxY, minY, ky, sy)[0]);
   if (spanX === 0 || spanY === 0) return true;
 
+  // Use canonical midpoint anchors at the major-axis extrema so the check is winding- and rotation-invariant.
   const useX = spanX >= spanY;
-  const pA = ring[useX ? minXi : minYi];
-  const pB = ring[useX ? maxXi : maxYi];
-  const dxAB = scaleDiff(pB[0], pA[0], kx, sx);
-  const dyAB = scaleDiff(pB[1], pA[1], ky, sy);
-  const adxAB = Math.abs(dxAB[0]);
-  const adyAB = Math.abs(dyAB[0]);
-  if (adxAB === 0 || adyAB === 0) return false;
+  const [maj, min] = useX ? [0, 1] : [1, 0];
+  const [ku, su, kv, sv] = useX ? [kx, sx, ky, sy] : [ky, sy, kx, sx];
+  const [uA, uB] = useX ? [minX, maxX] : [minY, maxY];
+  let aLo = Number.POSITIVE_INFINITY;
+  let aHi = Number.NEGATIVE_INFINITY;
+  let bLo = Number.POSITIVE_INFINITY;
+  let bHi = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < edgeCount; i++) {
+    const u = ring[i][maj];
+    const v = ring[i][min];
+    if (u === uA) {
+      if (v < aLo) aLo = v;
+      if (v > aHi) aHi = v;
+    }
+    if (u === uB) {
+      if (v < bLo) bLo = v;
+      if (v > bHi) bHi = v;
+    }
+  }
 
-  const ulpAx = scaledUlp(pA[0], kx);
-  const ulpAy = scaledUlp(pA[1], ky);
-  const ulpBx = scaledUlp(pB[0], kx);
-  const ulpBy = scaledUlp(pB[1], ky);
+  const duAB = scaleDiff(uB, uA, ku, su);
+  const dvAB = halfSumDD(
+    scaleDiff(bLo, aLo, kv, sv),
+    scaleDiff(bHi, aHi, kv, sv)
+  );
+  const aduAB = Math.abs(duAB[0]);
+  const advAB = Math.abs(dvAB[0]);
+  if (aduAB === 0 || advAB === 0) return false;
+
+  const ulpAu = scaledUlp(uA, ku);
+  const ulpAv = Math.max(scaledUlp(aLo, kv), scaledUlp(aHi, kv));
+  const ulpBu = scaledUlp(uB, ku);
+  const ulpBv = Math.max(scaledUlp(bLo, kv), scaledUlp(bHi, kv));
+  const errA =
+    0.5 * (ulpAu * advAB + (ulpAv - scaleDiff(aHi, aLo, kv, sv)[0]) * aduAB);
+  const errB =
+    0.5 * (ulpBu * advAB + (ulpBv - scaleDiff(bHi, bLo, kv, sv)[0]) * aduAB);
+  if (errA < 0 || errB < 0) return false;
 
   for (let i = 0; i < edgeCount; i++) {
     const p = ring[i];
-    const dxAP = scaleDiff(p[0], pA[0], kx, sx);
-    const dyAP = scaleDiff(p[1], pA[1], ky, sy);
-    const prod1 = ddMul(dxAP, dyAB);
-    const prod2 = ddMul(dyAP, dxAB);
+    const duAP = scaleDiff(p[maj], uA, ku, su);
+    const dvAP =
+      aLo === aHi
+        ? scaleDiff(p[min], aLo, kv, sv)
+        : halfSumDD(
+            scaleDiff(p[min], aLo, kv, sv),
+            scaleDiff(p[min], aHi, kv, sv)
+          );
+    const prod1 = ddMul(duAP, dvAB);
+    const prod2 = ddMul(dvAP, duAB);
     const cross = ddAdd(prod1, [-prod2[0], -prod2[1]]);
     const absCross = Math.abs(cross[0] + cross[1]);
     if (absCross === 0) continue;
-    let t = adxAB >= adyAB ? dxAP[0] / dxAB[0] : dyAP[0] / dyAB[0];
+    let t = duAP[0] / duAB[0];
     if (t < 0) t = 0;
     else if (t > 1) t = 1;
-    const errX = 0.5 * (scaledUlp(p[0], kx) + (1 - t) * ulpAx + t * ulpBx);
-    const errY = 0.5 * (scaledUlp(p[1], ky) + (1 - t) * ulpAy + t * ulpBy);
-    if (absCross > errX * adyAB + errY * adxAB) return false;
+    const errP =
+      0.5 * (scaledUlp(p[maj], ku) * advAB + scaledUlp(p[min], kv) * aduAB);
+    if (absCross >= errP + (1 - t) * errA + t * errB) return false;
   }
   return true;
 }
