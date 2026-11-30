@@ -5,7 +5,13 @@ import { glob } from "glob";
 import { loadJsonFileSync } from "load-json-file";
 import { writeJsonFileSync } from "write-json-file";
 import { getCoords } from "@turf/invariant";
-import { lineString, featureCollection, point } from "@turf/helpers";
+import {
+  degreesToRadians,
+  featureCollection,
+  lineString,
+  point,
+  radiansToLength,
+} from "@turf/helpers";
 import { truncate } from "@turf/truncate";
 import { destination } from "./index.js";
 
@@ -284,7 +290,7 @@ test("turf-destination -- options, units, input validation, and properties cloni
   t.end();
 });
 
-test("turf-destination -- tiny distances at poles and |lat| > 90 quadrant", (t) => {
+test("turf-destination -- tiny distances at poles and |lat| > 90 continuity", (t) => {
   // D-DEST-5: no 180-degree azimuth cliff at tiny distances from exact poles
   const tinyDistances = [1e-13, 3.9e-13, 4.0e-13, 1e-12, 1e-11];
   const northCases: Array<[number, number]> = [
@@ -339,23 +345,82 @@ test("turf-destination -- tiny distances at poles and |lat| > 90 quadrant", (t) 
     "zero distance at [10, -90] preserves coordinates"
   );
 
-  // D-DEST-6: |lat1| > 90 preserves pre-cancellation atan2 spherical quadrant
-  for (const [lat1, expectedLon] of [
-    [91, -40.866415722065256],
-    [100, -21.516524447722478],
-    [-91, -130.16087082926873],
-  ] as const) {
-    const [lon] = destination([0, lat1], 1000, 45).geometry.coordinates;
+  // D-DEST-6: smooth pole continuity across +-90, exact d=0 non-teleport, and
+  // S^2 great-circle roundtrip consistency for |lat1| > 90
+  const sphericalDistKm = (a: number[], b: number[]): number => {
+    const lon1 = degreesToRadians(a[0]);
+    const lat1 = degreesToRadians(a[1]);
+    const lon2 = degreesToRadians(b[0]);
+    const lat2 = degreesToRadians(b[1]);
+    const x1 = Math.cos(lat1) * Math.cos(lon1);
+    const y1 = Math.cos(lat1) * Math.sin(lon1);
+    const z1 = Math.sin(lat1);
+    const x2 = Math.cos(lat2) * Math.cos(lon2);
+    const y2 = Math.cos(lat2) * Math.sin(lon2);
+    const z2 = Math.sin(lat2);
+    const dot = x1 * x2 + y1 * y2 + z1 * z2;
+    const cross = Math.hypot(
+      y1 * z2 - z1 * y2,
+      z1 * x2 - x1 * z2,
+      x1 * y2 - y1 * x2
+    );
+    return radiansToLength(Math.atan2(cross, dot), "kilometers");
+  };
+
+  for (const brg of [45, -135, 0, 180]) {
+    const nBefore = destination([0, 89.99], 1000, brg).geometry.coordinates;
+    const nAt = destination([0, 90], 1000, brg).geometry.coordinates;
+    const nAfter = destination([0, 90.01], 1000, brg).geometry.coordinates;
+    const nJump = sphericalDistKm(nBefore, nAfter);
     t.true(
-      Math.abs(lon - expectedLon) < 1e-9,
-      `lat1=${lat1} matches spherical quadrant (got ${lon}, expected ${expectedLon})`
+      nJump < 3 &&
+        sphericalDistKm(nBefore, nAt) < 1.5 &&
+        sphericalDistKm(nAt, nAfter) < 1.5,
+      `north pole continuity brg=${brg}: 89.99->90->90.01 jump=${nJump.toFixed(4)} km`
+    );
+
+    const sBefore = destination([0, -89.99], 1000, brg).geometry.coordinates;
+    const sAt = destination([0, -90], 1000, brg).geometry.coordinates;
+    const sAfter = destination([0, -90.01], 1000, brg).geometry.coordinates;
+    const sJump = sphericalDistKm(sBefore, sAfter);
+    t.true(
+      sJump < 3 &&
+        sphericalDistKm(sBefore, sAt) < 1.5 &&
+        sphericalDistKm(sAt, sAfter) < 1.5,
+      `south pole continuity brg=${brg}: -89.99->-90->-90.01 jump=${sJump.toFixed(4)} km`
     );
   }
-  const zeroAt180 = destination([10, 180], 0, 45).geometry.coordinates;
-  t.true(
-    Math.abs(zeroAt180[0] - 10) < 1e-12,
-    `zero distance at lat1=180 preserves longitude (got ${zeroAt180[0]})`
-  );
+
+  for (const [origin, expectedLon, expectedLat] of [
+    [[0, 180], 180, 0],
+    [[10, 180], 190, 0],
+    [[0, 95], 180, 85],
+    [[0, -95], 180, -85],
+  ] as const) {
+    const dest = destination([...origin], 0, 45).geometry.coordinates;
+    const d0 = sphericalDistKm([...origin], dest);
+    t.true(
+      d0 < 1e-9 &&
+        Math.abs(dest[0] - expectedLon) < 1e-9 &&
+        Math.abs(dest[1] - expectedLat) < 1e-9,
+      `d=0 at [${origin[0]}, ${origin[1]}] stays at S^2 point [${expectedLon}, ${expectedLat}] (got [${dest[0]}, ${dest[1]}], dist=${d0})`
+    );
+  }
+
+  for (const lat1 of [91, 95, 100, 180, -91, -95, -100, -180]) {
+    for (const [d, brg] of [
+      [1000, 45],
+      [5000, -120],
+    ] as const) {
+      const origin: [number, number] = [0, lat1];
+      const dest = destination(origin, d, brg).geometry.coordinates;
+      const roundtrip = sphericalDistKm(origin, dest);
+      t.true(
+        Math.abs(roundtrip - d) < 1e-6,
+        `lat1=${lat1} d=${d} brg=${brg} roundtrips to ${d} km (got ${roundtrip})`
+      );
+    }
+  }
 
   t.end();
 });

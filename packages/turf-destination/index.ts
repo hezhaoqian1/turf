@@ -104,17 +104,14 @@ function destination<P extends GeoJsonProperties = GeoJsonProperties>(
   const sinLat2 = sinLat1 * cosRad + cosLat1 * sinRad * cosBearing;
   const latitude2 = Math.asin(sinLat2 > 1 ? 1 : sinLat2 < -1 ? -1 : sinLat2);
 
-  // Use the algebraically equivalent form with |cos(lat1)| cancelled out of
+  // Use the algebraically equivalent form with cos(lat1) cancelled out of
   // both atan2 arguments:
   //   cos(r) - sin(lat1)*sin(lat2) = cos(lat1)*(cos(lat1)*cos(r) - sin(lat1)*sin(r)*cos(brg))
-  // This avoids catastrophic cancellation when departing from the poles,
-  // while preserving the sign when cos(lat1) < 0 (|lat1| > 90).
-  let deltaLonY = sinBearing * sinRad;
-  let deltaLonX = cosLat1 * cosRad - sinLat1 * sinRad * cosBearing;
-  if (cosLat1 < 0) {
-    deltaLonY = -deltaLonY;
-    deltaLonX = -deltaLonX;
-  }
+  // Since cos(lat2) >= 0 for lat2 in [-pi/2, pi/2], dividing out cos(lat1)
+  // yields the smooth S^2 geodesic solution across both poles (cos(lat1) = 0)
+  // and |lat1| > 90 (cos(lat1) < 0) without a 180-degree jump.
+  const deltaLonY = sinBearing * sinRad;
+  const deltaLonX = cosLat1 * cosRad - sinLat1 * sinRad * cosBearing;
   const longitude2 = longitude1 + Math.atan2(deltaLonY, deltaLonX);
   const lng = radiansToDegrees(longitude2);
   const lat = radiansToDegrees(latitude2);
