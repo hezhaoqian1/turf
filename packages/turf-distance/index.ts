@@ -33,10 +33,39 @@ function distance(
     units?: Units;
   } = {}
 ) {
+  if (
+    options === null ||
+    typeof options !== "object" ||
+    Array.isArray(options)
+  ) {
+    throw new Error("options must be an object");
+  }
   var coordinates1 = getCoord(from);
   var coordinates2 = getCoord(to);
-  var dLat = degreesToRadians(coordinates2[1] - coordinates1[1]);
-  var dLon = degreesToRadians(coordinates2[0] - coordinates1[0]);
+  if (
+    typeof coordinates1[0] !== "number" ||
+    typeof coordinates1[1] !== "number" ||
+    typeof coordinates2[0] !== "number" ||
+    typeof coordinates2[1] !== "number"
+  ) {
+    throw new Error("coordinates must contain numbers");
+  }
+  const rawDLat = coordinates2[1] - coordinates1[1];
+  const rawDLon = coordinates2[0] - coordinates1[0];
+  var dLat = degreesToRadians(
+    !Number.isFinite(rawDLat) &&
+      Number.isFinite(coordinates1[1]) &&
+      Number.isFinite(coordinates2[1])
+      ? (coordinates2[1] % 360) - (coordinates1[1] % 360)
+      : rawDLat
+  );
+  var dLon = degreesToRadians(
+    !Number.isFinite(rawDLon) &&
+      Number.isFinite(coordinates1[0]) &&
+      Number.isFinite(coordinates2[0])
+      ? (coordinates2[0] % 360) - (coordinates1[0] % 360)
+      : rawDLon
+  );
   var lat1 = degreesToRadians(coordinates1[1]);
   var lat2 = degreesToRadians(coordinates2[1]);
 
@@ -64,8 +93,9 @@ function distance(
     return radiansToLength(Math.atan2(num, den), options.units);
   }
 
+  const clampedA = a < 0 ? 0 : a;
   return radiansToLength(
-    2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)),
+    2 * Math.atan2(Math.sqrt(clampedA), Math.sqrt(1 - clampedA)),
     options.units
   );
 }

@@ -127,3 +127,146 @@ test("distance -- integer and floating-point antipodal pairs never return NaN an
 
   t.end();
 });
+
+test("turf-distance -- options, units, input validation, overflow, and |lat| > 90", (t) => {
+  type DistCoord = Parameters<typeof distance>[0];
+  type DistOptions = Parameters<typeof distance>[2];
+
+  // D-DIST-1: non-object options throw on both Haversine and Vincenty paths
+  for (const [label, badOpt] of [
+    ["null", null],
+    ["string", "miles"],
+    ["array", []],
+    ["number", 123],
+  ] as const) {
+    t.throws(
+      () => distance([0, 0], [1, 1], badOpt as unknown as DistOptions),
+      /^Error: options must be an object$/,
+      `Haversine rejects ${label} options`
+    );
+    t.throws(
+      () => distance([0, 0], [180, 0], badOpt as unknown as DistOptions),
+      /^Error: options must be an object$/,
+      `Vincenty rejects ${label} options`
+    );
+  }
+
+  // D-DIST-2: prototype-key, Symbol, and null-prototype units throw clean Error
+  for (const key of [
+    "toString",
+    "constructor",
+    "valueOf",
+    "hasOwnProperty",
+    "__proto__",
+  ]) {
+    t.throws(
+      () => distance([0, 0], [1, 1], { units: key } as unknown as DistOptions),
+      new RegExp(`^Error: ${key} units is invalid$`),
+      `Haversine rejects prototype unit ${key}`
+    );
+    t.throws(
+      () =>
+        distance([0, 0], [180, 0], { units: key } as unknown as DistOptions),
+      new RegExp(`^Error: ${key} units is invalid$`),
+      `Vincenty rejects prototype unit ${key}`
+    );
+  }
+  for (const [label, badUnit] of [
+    ["Symbol", Symbol("km")],
+    ["Object.create(null)", Object.create(null)],
+  ] as const) {
+    for (const [pathName, toPt] of [
+      ["Haversine", [1, 1]],
+      ["Vincenty", [180, 0]],
+    ] as const) {
+      let caught: unknown;
+      try {
+        distance([0, 0], [...toPt], {
+          units: badUnit,
+        } as unknown as DistOptions);
+      } catch (err) {
+        caught = err;
+      }
+      t.ok(
+        caught instanceof Error && !(caught instanceof TypeError),
+        `${pathName} throws domain Error (not TypeError) for ${label} unit`
+      );
+      t.ok(
+        caught instanceof Error && /units is invalid/.test(caught.message),
+        `${pathName} mentions units is invalid for ${label} unit`
+      );
+    }
+  }
+
+  // D-DIST-3: reject non-number coordinates while preserving NaN propagation
+  for (const [label, badCoord] of [
+    ["null lon", [null, 0]],
+    ["null lat", [0, null]],
+    ["string coords", ["0", "0"]],
+    ["empty Point", { type: "Point", coordinates: [] }],
+    ["1D Point", { type: "Point", coordinates: [0] }],
+  ] as const) {
+    t.throws(
+      () => distance(badCoord as unknown as DistCoord, [1, 1]),
+      /^Error: coordinates must contain numbers$/,
+      `rejects invalid from coordinate (${label})`
+    );
+    t.throws(
+      () => distance([1, 1], badCoord as unknown as DistCoord),
+      /^Error: coordinates must contain numbers$/,
+      `rejects invalid to coordinate (${label})`
+    );
+  }
+  t.true(
+    Number.isNaN(distance([Number.POSITIVE_INFINITY, 0], [0, 0])),
+    "Infinity coordinate still returns NaN"
+  );
+
+  // D-DIST-3: +/-1e308 subtraction overflow reduces cleanly mod 360
+  const dHugeLon = distance([-1e308, 0], [1e308, 0]);
+  const dHugeLonRef = distance([-1e308 % 360, 0], [1e308 % 360, 0]);
+  t.true(
+    Number.isFinite(dHugeLon) && Math.abs(dHugeLon - dHugeLonRef) < 1e-9,
+    `huge lon difference does not overflow to NaN (got ${dHugeLon}, ref ${dHugeLonRef})`
+  );
+  const dHugeLat = distance([0, -1e308], [0, 1e308]);
+  const dHugeLatRef = distance([0, -1e308 % 360], [0, 1e308 % 360]);
+  t.true(
+    Number.isFinite(dHugeLat) && Math.abs(dHugeLat - dHugeLatRef) < 1e-9,
+    `huge lat difference does not overflow to NaN (got ${dHugeLat}, ref ${dHugeLatRef})`
+  );
+
+  // D-DIST-4: |lat| > 90 pairs with lat1 + lat2 = +/-180 and dLon = 180 never return NaN
+  for (const [p1, p2] of [
+    [
+      [0, 94],
+      [180, 86],
+    ],
+    [
+      [0, 95],
+      [180, 85],
+    ],
+    [
+      [0, 100],
+      [180, 80],
+    ],
+    [
+      [0, -94],
+      [180, -86],
+    ],
+  ] as const) {
+    const d = distance([...p1], [...p2]);
+    t.true(
+      Number.isFinite(d) && d >= 0 && d < 1e-4,
+      `${JSON.stringify(p1)} -> ${JSON.stringify(p2)} is finite ~0 (got ${d})`
+    );
+  }
+  let nanCount = 0;
+  for (let lat = 91; lat <= 269; lat++) {
+    if (!Number.isFinite(distance([0, lat], [180, 180 - lat]))) nanCount++;
+    if (!Number.isFinite(distance([0, -lat], [180, -180 + lat]))) nanCount++;
+  }
+  t.equal(nanCount, 0, "no NaN across swept |lat| > 90 coincident pairs");
+
+  t.end();
+});
