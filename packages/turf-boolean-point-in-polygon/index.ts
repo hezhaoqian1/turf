@@ -115,8 +115,8 @@ function booleanPointInPolygon<
     return false;
   }
 
-  // Eagerly validate all polygon components and rings so unclosed rings throw
-  // consistently regardless of component order or point location.
+  // Once past the O(1) normal-bbox fast-reject, eagerly validate all polygon
+  // components and rings so unclosed rings throw regardless of component order.
   const preparedPolys: Position[][][] = [];
   for (let i = 0; i < rawPolys.length; ++i) {
     const candidate = preparePolygonRings(rawPolys[i]);
