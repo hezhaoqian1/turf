@@ -22,15 +22,17 @@ type Inspection = { hasValidCoord: boolean; needsSanitize: boolean };
 
 // Higham floating-point rounding bound for float64 shoelace collinearity (~1.42e-14).
 const COLLINEAR_EPS = 64 * Number.EPSILON;
-// Input coordinate quantization bound for decimal-to-float64 collinearity (~4.44e-16).
-// Worst-case ±0.5-ULP perturbation per vertex shifts 2*area by at most 0.5 * EPS * coordErrScale.
-const COORD_QUANT_EPS = 2 * Number.EPSILON;
 // 106-bit double-double zero-area tolerance (far above ~1e-31 DD rounding, below 1-ULP strips).
 const DD_ZERO_EPS = 1e-26;
 // Veltkamp float64 splitting factor (2^27 + 1) for error-free double-double products.
 const DD_SPLIT = 134217729;
 // Operand magnitude limit below Number.MAX_VALUE / DD_SPLIT where twoProd stays error-free.
 const DD_SAFE_MAX = 1e299;
+// Safe unscaled span range where dx*dy*dx and Veltkamp products neither overflow nor hit subnormals.
+const SCALE_MIN_SPAN = 2 ** -90;
+const SCALE_MAX_SPAN = 2 ** 90;
+// Power-of-two exponent bound keeping both 2^k and 2^-k normal finite IEEE-754 floats.
+const SCALE_EXP_LIMIT = 1020;
 
 type DD = [number, number];
 
@@ -83,6 +85,35 @@ function isValidPos(c: unknown): c is Position {
   );
 }
 
+// Compute overflow-safe vertex mean of a finite coordinate list.
+function coordsMean(coords: Position[]): [number, number] {
+  const n = coords.length;
+  const x0 = coords[0][0];
+  const y0 = coords[0][1];
+  let dx = 0;
+  let dy = 0;
+  let overflow = false;
+  for (let i = 0; i < n; i++) {
+    dx += coords[i][0] - x0;
+    dy += coords[i][1] - y0;
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) overflow = true;
+  }
+  if (!overflow) {
+    const mx = x0 + dx / n;
+    const my = y0 + dy / n;
+    if (Number.isFinite(mx) && Number.isFinite(my)) return [mx, my];
+  }
+  let hx = 0;
+  let hy = 0;
+  for (let i = 0; i < n; i++) {
+    hx += (coords[i][0] * 0.5) / n;
+    hy += (coords[i][1] * 0.5) / n;
+  }
+  const mx = hx * 2;
+  const my = hy * 2;
+  return [Number.isFinite(mx) ? mx : x0, Number.isFinite(my) ? my : y0];
+}
+
 // Compute overflow-safe vertex average of a ring (excluding duplicate closing vertex).
 function ringMean(ring: Position[]): [number, number] | null {
   if (!Array.isArray(ring) || ring.length < 3) return null;
@@ -108,110 +139,140 @@ function ringMean(ring: Position[]): [number, number] | null {
     const my = y0 + dy / n;
     if (Number.isFinite(mx) && Number.isFinite(my)) return [mx, my];
   }
-  let mx = 0;
-  let my = 0;
+  let hx = 0;
+  let hy = 0;
   for (let i = 0; i < n; i++) {
-    mx += ring[i][0] / n;
-    my += ring[i][1] / n;
+    hx += (ring[i][0] * 0.5) / n;
+    hy += (ring[i][1] * 0.5) / n;
   }
-  return Number.isFinite(mx) && Number.isFinite(my) ? [mx, my] : [x0, y0];
+  const mx = hx * 2;
+  const my = hy * 2;
+  return [Number.isFinite(mx) ? mx : x0, Number.isFinite(my) ? my : y0];
 }
 
-function isNonCollinearRing(
-  twoArea: number,
-  absAreaSum: number,
-  coordErrScale: number,
-  areaEps: number
-): boolean {
-  const absArea = Math.abs(twoArea);
-  return (
-    absArea > absAreaSum * areaEps && absArea > coordErrScale * COORD_QUANT_EPS
-  );
+function scaleExpForSpan(maxSpan: number): number {
+  if (
+    maxSpan === 0 ||
+    (maxSpan >= SCALE_MIN_SPAN && maxSpan <= SCALE_MAX_SPAN)
+  ) {
+    return 0;
+  }
+  if (!Number.isFinite(maxSpan)) return -SCALE_EXP_LIMIT;
+  const k = -Math.floor(Math.log2(maxSpan));
+  if (k > SCALE_EXP_LIMIT) return SCALE_EXP_LIMIT;
+  if (k < -SCALE_EXP_LIMIT) return -SCALE_EXP_LIMIT;
+  return k;
 }
 
-// Computes raw signed (2*area, 6*Mx, 6*My) and summed absolute edge terms of a
-// single ring translated by (tx, ty). Automatically closes unclosed 3+ rings.
-function ringMoments(
+// Exact power-of-two scaled difference (a - b) * 2^k with zero IEEE-754 rounding error.
+function scaleDiff(a: number, b: number, k: number, s: number): DD {
+  if (k === 0) return twoDiff(a, b);
+  if (k < 0) return twoDiff(a * s, b * s);
+  const d = twoDiff(a, b);
+  return [d[0] * s, d[1] * s];
+}
+
+// Exact IEEE-754 ulp(x) * 2^k without intermediate overflow or underflow.
+function scaledUlp(x: number, k: number): number {
+  const ax = Math.abs(x);
+  if (ax === 0) return 0;
+  const rawExp = Math.max(Math.floor(Math.log2(ax)) - 52, -1074) + k;
+  if (rawExp < -1074) return 0;
+  if (rawExp > 1023) return Number.MAX_VALUE;
+  return Math.pow(2, rawExp);
+}
+
+// Checks whether every vertex lies within +-0.5 ULP float64 quantization of a single slanted line.
+function isQuantizedCollinear(
   ring: Position[],
-  tx: number,
-  ty: number
-): {
-  twoArea: number;
-  sixMx: number;
-  sixMy: number;
-  absAreaSum: number;
-  coordErrScale: number;
-} {
-  if (!Array.isArray(ring) || ring.length < 3) {
-    return { twoArea: 0, sixMx: 0, sixMy: 0, absAreaSum: 0, coordErrScale: 0 };
+  edgeCount: number,
+  kx: number,
+  ky: number,
+  sx: number,
+  sy: number
+): boolean {
+  let minXi = 0;
+  let maxXi = 0;
+  let minYi = 0;
+  let maxYi = 0;
+  for (let i = 1; i < edgeCount; i++) {
+    if (ring[i][0] < ring[minXi][0]) minXi = i;
+    if (ring[i][0] > ring[maxXi][0]) maxXi = i;
+    if (ring[i][1] < ring[minYi][1]) minYi = i;
+    if (ring[i][1] > ring[maxYi][1]) maxYi = i;
   }
-  const last = ring.length - 1;
-  if (!isValidPos(ring[0]) || !isValidPos(ring[last])) {
-    return { twoArea: 0, sixMx: 0, sixMy: 0, absAreaSum: 0, coordErrScale: 0 };
-  }
-  const isClosed = ring[0][0] === ring[last][0] && ring[0][1] === ring[last][1];
-  const edgeCount = isClosed ? last : ring.length;
-  if (edgeCount < 3) {
-    return { twoArea: 0, sixMx: 0, sixMy: 0, absAreaSum: 0, coordErrScale: 0 };
-  }
+  const spanX = Math.abs(scaleDiff(ring[maxXi][0], ring[minXi][0], kx, sx)[0]);
+  const spanY = Math.abs(scaleDiff(ring[maxYi][1], ring[minYi][1], ky, sy)[0]);
+  if (spanX === 0 || spanY === 0) return true;
 
-  let twoArea = 0;
-  let sixMx = 0;
-  let sixMy = 0;
-  let absAreaSum = 0;
-  let coordErrScale = 0;
+  const useX = spanX >= spanY;
+  const pA = ring[useX ? minXi : minYi];
+  const pB = ring[useX ? maxXi : maxYi];
+  const dxAB = scaleDiff(pB[0], pA[0], kx, sx);
+  const dyAB = scaleDiff(pB[1], pA[1], ky, sy);
+  const adxAB = Math.abs(dxAB[0]);
+  const adyAB = Math.abs(dyAB[0]);
+  if (adxAB === 0 || adyAB === 0) return false;
+
+  const ulpAx = scaledUlp(pA[0], kx);
+  const ulpAy = scaledUlp(pA[1], ky);
+  const ulpBx = scaledUlp(pB[0], kx);
+  const ulpBy = scaledUlp(pB[1], ky);
 
   for (let i = 0; i < edgeCount; i++) {
-    const pi = ring[i];
-    const pj = ring[i + 1 === edgeCount ? 0 : i + 1];
-    if (!isValidPos(pi) || !isValidPos(pj)) {
-      return {
-        twoArea: 0,
-        sixMx: 0,
-        sixMy: 0,
-        absAreaSum: 0,
-        coordErrScale: 0,
-      };
-    }
-    const xi = pi[0] - tx;
-    const yi = pi[1] - ty;
-    const xj = pj[0] - tx;
-    const yj = pj[1] - ty;
-    const a = xi * yj - xj * yi;
-    twoArea += a;
-    absAreaSum += Math.abs(xi * yj) + Math.abs(xj * yi);
-    const absDx = Math.abs(xj - xi);
-    const absDy = Math.abs(yj - yi);
-    coordErrScale +=
-      Math.abs(pi[0]) * absDy +
-      Math.abs(pj[0]) * absDy +
-      Math.abs(pi[1]) * absDx +
-      Math.abs(pj[1]) * absDx;
-    sixMx += (xi + xj) * a;
-    sixMy += (yi + yj) * a;
+    const p = ring[i];
+    const dxAP = scaleDiff(p[0], pA[0], kx, sx);
+    const dyAP = scaleDiff(p[1], pA[1], ky, sy);
+    const prod1 = ddMul(dxAP, dyAB);
+    const prod2 = ddMul(dyAP, dxAB);
+    const cross = ddAdd(prod1, [-prod2[0], -prod2[1]]);
+    const absCross = Math.abs(cross[0] + cross[1]);
+    if (absCross === 0) continue;
+    let t = adxAB >= adyAB ? dxAP[0] / dxAB[0] : dyAP[0] / dyAB[0];
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+    const errX = 0.5 * (scaledUlp(p[0], kx) + (1 - t) * ulpAx + t * ulpBx);
+    const errY = 0.5 * (scaledUlp(p[1], ky) + (1 - t) * ulpAy + t * ulpBy);
+    if (absCross > errX * adyAB + errY * adxAB) return false;
   }
+  return true;
+}
 
-  return {
-    twoArea,
-    sixMx,
-    sixMy,
-    absAreaSum,
-    coordErrScale,
-  };
+function isCollinearRing(
+  ring: Position[],
+  edgeCount: number,
+  twoArea: number,
+  absAreaSum: number,
+  diagQuantErr: number,
+  areaEps: number,
+  kx: number,
+  ky: number,
+  sx: number,
+  sy: number
+): boolean {
+  const absArea = Math.abs(twoArea);
+  if (!(absArea > absAreaSum * areaEps)) return true;
+  if (diagQuantErr === 0 || absArea > diagQuantErr) return false;
+  return isQuantizedCollinear(ring, edgeCount, kx, ky, sx, sy);
 }
 
 // Computes compensated double-double (2*area, 6*Mx, 6*My) of a single ring translated
-// by (tx, ty) so outer-minus-hole subtraction keeps full float64 precision down to DD_ZERO_EPS.
+// by (tx, ty) and power-of-two scaled by (2^kx, 2^ky) so moments never overflow or underflow.
 function ringMomentsDD(
   ring: Position[],
   tx: number,
-  ty: number
+  ty: number,
+  kx: number,
+  ky: number,
+  sx: number,
+  sy: number
 ): {
   twoArea: DD;
   sixMx: DD;
   sixMy: DD;
   absAreaSum: number;
-  coordErrScale: number;
+  diagQuantErr: number;
+  edgeCount: number;
   ddExact: boolean;
 } {
   if (!Array.isArray(ring) || ring.length < 3) {
@@ -220,7 +281,8 @@ function ringMomentsDD(
       sixMx: [0, 0],
       sixMy: [0, 0],
       absAreaSum: 0,
-      coordErrScale: 0,
+      diagQuantErr: 0,
+      edgeCount: 0,
       ddExact: true,
     };
   }
@@ -231,7 +293,8 @@ function ringMomentsDD(
       sixMx: [0, 0],
       sixMy: [0, 0],
       absAreaSum: 0,
-      coordErrScale: 0,
+      diagQuantErr: 0,
+      edgeCount: 0,
       ddExact: true,
     };
   }
@@ -243,7 +306,8 @@ function ringMomentsDD(
       sixMx: [0, 0],
       sixMy: [0, 0],
       absAreaSum: 0,
-      coordErrScale: 0,
+      diagQuantErr: 0,
+      edgeCount: 0,
       ddExact: true,
     };
   }
@@ -252,7 +316,7 @@ function ringMomentsDD(
   let sixMx: DD = [0, 0];
   let sixMy: DD = [0, 0];
   let absAreaSum = 0;
-  let coordErrScale = 0;
+  let diagQuantErr = 0;
   let ddExact = true;
 
   for (let i = 0; i < edgeCount; i++) {
@@ -264,14 +328,15 @@ function ringMomentsDD(
         sixMx: [0, 0],
         sixMy: [0, 0],
         absAreaSum: 0,
-        coordErrScale: 0,
+        diagQuantErr: 0,
+        edgeCount: 0,
         ddExact: true,
       };
     }
-    const xi = twoDiff(pi[0], tx);
-    const yi = twoDiff(pi[1], ty);
-    const xj = twoDiff(pj[0], tx);
-    const yj = twoDiff(pj[1], ty);
+    const xi = scaleDiff(pi[0], tx, kx, sx);
+    const yi = scaleDiff(pi[1], ty, ky, sy);
+    const xj = scaleDiff(pj[0], tx, kx, sx);
+    const yj = scaleDiff(pj[1], ty, ky, sy);
     const p1 = ddMul(xi, yj);
     const p2 = ddMul(xj, yi);
     const a = ddAdd(p1, [-p2[0], -p2[1]]);
@@ -288,13 +353,13 @@ function ringMomentsDD(
     }
     twoArea = ddAdd(twoArea, a);
     absAreaSum += Math.abs(xi[0] * yj[0]) + Math.abs(xj[0] * yi[0]);
-    const absDx = Math.abs(xj[0] - xi[0]);
-    const absDy = Math.abs(yj[0] - yi[0]);
-    coordErrScale +=
-      Math.abs(pi[0]) * absDy +
-      Math.abs(pj[0]) * absDy +
-      Math.abs(pi[1]) * absDx +
-      Math.abs(pj[1]) * absDx;
+    if (pi[0] !== pj[0] && pi[1] !== pj[1]) {
+      const absDx = Math.abs(scaleDiff(pj[0], pi[0], kx, sx)[0]);
+      const absDy = Math.abs(scaleDiff(pj[1], pi[1], ky, sy)[0]);
+      const ux = Math.max(scaledUlp(pi[0], kx), scaledUlp(pj[0], kx));
+      const uy = Math.max(scaledUlp(pi[1], ky), scaledUlp(pj[1], ky));
+      diagQuantErr += 0.5 * (ux * absDy + uy * absDx);
+    }
     sixMx = ddAdd(sixMx, ddMul(ddAdd(xi, xj), a));
     sixMy = ddAdd(sixMy, ddMul(ddAdd(yi, yj), a));
   }
@@ -304,57 +369,70 @@ function ringMomentsDD(
     sixMx,
     sixMy,
     absAreaSum,
-    coordErrScale,
+    diagQuantErr,
+    edgeCount,
     ddExact,
   };
 }
 
-// Computes winding-invariant net (2*area, 6*Mx, 6*My) of a polygon with holes
-// (exterior ring added as positive mass; all holes subtracted regardless of winding).
-// Uses double-double accumulation and per-hole local neutralization so eccentric and
-// near-100% holes preserve full float64 precision without cancellation overshoot.
-function polygonMoments(
+// Computes winding-invariant scaled net moments and exact centroid of a single polygon
+// (outer ring + optional holes) with power-of-two scaling to eliminate overflow/underflow.
+function polygonCentroid(
   rings: Position[][],
   tx: number,
   ty: number
 ): {
-  twoArea: number;
-  sixMx: number;
-  sixMy: number;
-  absAreaSum: number;
-  coordErrScale: number;
-  ddExact: boolean;
+  valid: boolean;
+  twoAreaScaled: number;
+  areaExp: number;
+  cx: number;
+  cy: number;
 } {
   if (!Array.isArray(rings) || rings.length === 0) {
-    return {
-      twoArea: 0,
-      sixMx: 0,
-      sixMy: 0,
-      absAreaSum: 0,
-      coordErrScale: 0,
-      ddExact: true,
-    };
+    return { valid: false, twoAreaScaled: 0, areaExp: 0, cx: 0, cy: 0 };
   }
-  const outer = ringMomentsDD(rings[0], tx, ty);
+
+  let maxSpanX = 0;
+  let maxSpanY = 0;
+  for (let r = 0; r < rings.length; r++) {
+    const ring = rings[r];
+    if (!Array.isArray(ring) || ring.length < 3) continue;
+    for (let i = 0; i < ring.length; i++) {
+      const p = ring[i];
+      if (!isValidPos(p)) break;
+      const dx = Math.abs(p[0] - tx);
+      const dy = Math.abs(p[1] - ty);
+      if (dx > maxSpanX) maxSpanX = dx;
+      if (dy > maxSpanY) maxSpanY = dy;
+    }
+  }
+
+  const kx = scaleExpForSpan(maxSpanX);
+  const ky = scaleExpForSpan(maxSpanY);
+  const sx = kx === 0 ? 1 : Math.pow(2, kx);
+  const sy = ky === 0 ? 1 : Math.pow(2, ky);
+
+  const outer = ringMomentsDD(rings[0], tx, ty, kx, ky, sx, sy);
   const outerTwoAreaVal = outer.twoArea[0] + outer.twoArea[1];
   const outerAreaEps = outer.ddExact ? DD_ZERO_EPS : COLLINEAR_EPS;
   if (
-    !isNonCollinearRing(
+    outer.edgeCount < 3 ||
+    isCollinearRing(
+      rings[0],
+      outer.edgeCount,
       outerTwoAreaVal,
       outer.absAreaSum,
-      outer.coordErrScale,
-      outerAreaEps
+      outer.diagQuantErr,
+      outerAreaEps,
+      kx,
+      ky,
+      sx,
+      sy
     )
   ) {
-    return {
-      twoArea: 0,
-      sixMx: 0,
-      sixMy: 0,
-      absAreaSum: 0,
-      coordErrScale: 0,
-      ddExact: true,
-    };
+    return { valid: false, twoAreaScaled: 0, areaExp: 0, cx: 0, cy: 0 };
   }
+
   const outerSign =
     outer.twoArea[0] < 0 || (outer.twoArea[0] === 0 && outer.twoArea[1] < 0)
       ? -1
@@ -366,7 +444,8 @@ function polygonMoments(
   let netSixMx: DD = [outerSign * outer.sixMx[0], outerSign * outer.sixMx[1]];
   let netSixMy: DD = [outerSign * outer.sixMy[0], outerSign * outer.sixMy[1]];
   let absAreaSum = Math.max(netTwoArea[0] + netTwoArea[1], outer.absAreaSum);
-  let coordErrScale = outer.coordErrScale;
+  let maxHoleDiagQuantErr = 0;
+  let validHoleCount = 0;
   let ddExact = outer.ddExact;
 
   for (let r = 1; r < rings.length; r++) {
@@ -374,21 +453,28 @@ function polygonMoments(
     const mean = ringMean(holeRing);
     if (!mean) continue;
     const [htx, hty] = mean;
-    const hole = ringMomentsDD(holeRing, htx, hty);
+    const hole = ringMomentsDD(holeRing, htx, hty, kx, ky, sx, sy);
     const holeTwoAreaVal = hole.twoArea[0] + hole.twoArea[1];
     const holeAreaEps = hole.ddExact ? DD_ZERO_EPS : COLLINEAR_EPS;
     if (
-      !isNonCollinearRing(
+      hole.edgeCount < 3 ||
+      isCollinearRing(
+        holeRing,
+        hole.edgeCount,
         holeTwoAreaVal,
         hole.absAreaSum,
-        hole.coordErrScale,
-        holeAreaEps
+        hole.diagQuantErr,
+        holeAreaEps,
+        kx,
+        ky,
+        sx,
+        sy
       )
     ) {
       continue;
     }
-    const dtx = twoDiff(htx, tx);
-    const dty = twoDiff(hty, ty);
+    const dtx = scaleDiff(htx, tx, kx, sx);
+    const dty = scaleDiff(hty, ty, ky, sy);
     if (
       !hole.ddExact ||
       Math.abs(dtx[0]) > DD_SAFE_MAX ||
@@ -405,7 +491,10 @@ function polygonMoments(
     const holeSixMxRel = ddAdd(hole.sixMx, ddMul(threeArea, dtx));
     const holeSixMyRel = ddAdd(hole.sixMy, ddMul(threeArea, dty));
     absAreaSum += hole.absAreaSum;
-    coordErrScale += hole.coordErrScale;
+    if (hole.diagQuantErr > maxHoleDiagQuantErr) {
+      maxHoleDiagQuantErr = hole.diagQuantErr;
+    }
+    validHoleCount++;
     netTwoArea = ddAdd(netTwoArea, [
       -holeSign * hole.twoArea[0],
       -holeSign * hole.twoArea[1],
@@ -420,13 +509,31 @@ function polygonMoments(
     ]);
   }
 
+  const netTwoAreaVal = netTwoArea[0] + netTwoArea[1];
+  const netEps = ddExact ? DD_ZERO_EPS : COLLINEAR_EPS;
+  const netDiagQuantErr =
+    validHoleCount > 0 ? Math.max(outer.diagQuantErr, maxHoleDiagQuantErr) : 0;
+  if (!(
+    netTwoAreaVal > absAreaSum * netEps && netTwoAreaVal > netDiagQuantErr
+  )) {
+    return { valid: false, twoAreaScaled: 0, areaExp: 0, cx: 0, cy: 0 };
+  }
+
+  const invThreeArea = 1 / (3 * netTwoAreaVal);
+  const invSx = kx === 0 ? 1 : Math.pow(2, -kx);
+  const invSy = ky === 0 ? 1 : Math.pow(2, -ky);
+  const cx = tx + (netSixMx[0] + netSixMx[1]) * invThreeArea * invSx;
+  const cy = ty + (netSixMy[0] + netSixMy[1]) * invThreeArea * invSy;
+  if (!Number.isFinite(cx) || !Number.isFinite(cy)) {
+    return { valid: false, twoAreaScaled: 0, areaExp: 0, cx: 0, cy: 0 };
+  }
+
   return {
-    twoArea: netTwoArea[0] + netTwoArea[1],
-    sixMx: netSixMx[0] + netSixMx[1],
-    sixMy: netSixMy[0] + netSixMy[1],
-    absAreaSum,
-    coordErrScale,
-    ddExact,
+    valid: true,
+    twoAreaScaled: netTwoAreaVal,
+    areaExp: -(kx + ky),
+    cx,
+    cy,
   };
 }
 
@@ -518,6 +625,21 @@ function scanGeoJSON(
   }
 }
 
+function tryHullCenter<P extends GeoJsonProperties>(
+  input: AllGeoJSON,
+  properties?: P
+): Feature<Point, P> | null {
+  try {
+    const hull = convex(input);
+    if (!hull) return null;
+    const res = centerOfMass(hull, { properties });
+    const [cx, cy] = res.geometry.coordinates;
+    return Number.isFinite(cx) && Number.isFinite(cy) ? res : null;
+  } catch {
+    return null;
+  }
+}
+
 function fallbackCenter<P extends GeoJsonProperties>(
   input: AllGeoJSON,
   needsSanitize: boolean,
@@ -525,16 +647,25 @@ function fallbackCenter<P extends GeoJsonProperties>(
   properties?: P
 ): Feature<Point, P> {
   if (!needsSanitize) {
-    const hull = useHull ? convex(input) : null;
-    return hull
-      ? centerOfMass(hull, { properties })
-      : centroid(input, { properties });
+    if (useHull) {
+      const hullCenter = tryHullCenter(input, properties);
+      if (hullCenter) return hullCenter;
+    }
+    const c = centroid(input, { properties });
+    const [cx, cy] = c.geometry.coordinates;
+    if (Number.isFinite(cx) && Number.isFinite(cy)) return c;
+    const coords: Position[] = [];
+    scanGeoJSON(input, { hasValidCoord: false, needsSanitize: false }, coords);
+    return point(coordsMean(coords), properties);
   }
   const coords: Position[] = [];
   scanGeoJSON(input, { hasValidCoord: false, needsSanitize: false }, coords);
   if (useHull && coords.length >= 3) {
-    const hull = convex(featureCollection(coords.map((c) => point(c))));
-    if (hull) return centerOfMass(hull, { properties });
+    const hullCenter = tryHullCenter(
+      featureCollection(coords.map((c) => point(c))),
+      properties
+    );
+    if (hullCenter) return hullCenter;
   }
   let x = 0;
   let y = 0;
@@ -542,7 +673,12 @@ function fallbackCenter<P extends GeoJsonProperties>(
     x += cx;
     y += cy;
   }
-  return point([x / coords.length, y / coords.length], properties);
+  const mx = x / coords.length;
+  const my = y / coords.length;
+  if (Number.isFinite(mx) && Number.isFinite(my)) {
+    return point([mx, my], properties);
+  }
+  return point(coordsMean(coords), properties);
 }
 
 /**
@@ -597,58 +733,25 @@ function centerOfMass<P extends GeoJsonProperties = GeoJsonProperties>(
 
     case "Polygon": {
       const rings = target.coordinates;
-      // First, we neutralize the feature (set it around coordinates [0,0]) to prevent rounding errors
-      // We take any point to translate all the points around 0
       const centre = fallbackCenter(input, info.needsSanitize, false, props);
       const [tx, ty] = centre.geometry.coordinates;
-
-      if (rings.length === 1) {
-        const m = ringMoments(rings[0], tx, ty);
-        if (
-          !isNonCollinearRing(
-            m.twoArea,
-            m.absAreaSum,
-            m.coordErrScale,
-            COLLINEAR_EPS
-          )
-        ) {
-          return centre;
-        }
-        const areaFactor = 1 / (6 * (m.twoArea * 0.5));
-        const cx = tx + areaFactor * m.sixMx;
-        const cy = ty + areaFactor * m.sixMy;
-        return Number.isFinite(cx) && Number.isFinite(cy)
-          ? point([cx, cy], props)
-          : centre;
-      }
-
-      // Multi-ring polygon with holes: integrate each ring independently and
-      // subtract all hole moments regardless of hole winding order.
       const [ptx, pty] = ringMean(rings[0]) ?? [tx, ty];
-      const m = polygonMoments(rings, ptx, pty);
-      const netEps = m.ddExact ? DD_ZERO_EPS : COLLINEAR_EPS;
-      if (!(
-        m.twoArea > m.absAreaSum * netEps &&
-        m.twoArea > m.coordErrScale * COORD_QUANT_EPS
-      )) {
-        return centre;
-      }
-      const invThreeArea = 1 / (3 * m.twoArea);
-      const cx = ptx + m.sixMx * invThreeArea;
-      const cy = pty + m.sixMy * invThreeArea;
-      return Number.isFinite(cx) && Number.isFinite(cy)
-        ? point([cx, cy], props)
-        : centre;
+      const res = polygonCentroid(rings, ptx, pty);
+      return res.valid ? point([res.cx, res.cy], props) : centre;
     }
 
     case "MultiPolygon": {
       const polys = target.coordinates;
       const centre = fallbackCenter(input, info.needsSanitize, false, props);
-      const [tx, ty] = centre.geometry.coordinates;
 
-      let totalArea = 0;
-      let weightedX = 0;
-      let weightedY = 0;
+      const members: Array<{
+        mantissa: number;
+        totalExp: number;
+        cx: number;
+        cy: number;
+      }> = [];
+      let maxTotalExp = Number.NEGATIVE_INFINITY;
+      let maxExpIdx = 0;
 
       for (let p = 0; p < polys.length; p++) {
         const poly = polys[p];
@@ -659,27 +762,68 @@ function centerOfMass<P extends GeoJsonProperties = GeoJsonProperties>(
         if (!memberOrigin) continue;
         // Local neutralization per member polygon avoids cancellation for small distant islands
         const [ltx, lty] = memberOrigin;
-        const m = polygonMoments(poly, ltx, lty);
-        const netEps = m.ddExact ? DD_ZERO_EPS : COLLINEAR_EPS;
-        if (!(
-          m.twoArea > m.absAreaSum * netEps &&
-          m.twoArea > m.coordErrScale * COORD_QUANT_EPS
-        )) {
-          continue;
+        const res = polygonCentroid(poly, ltx, lty);
+        if (!res.valid) continue;
+        const areaLog2 = Math.floor(Math.log2(res.twoAreaScaled));
+        const mantissa =
+          areaLog2 < -1022
+            ? res.twoAreaScaled *
+              Math.pow(2, 54) *
+              Math.pow(2, -(areaLog2 + 54))
+            : res.twoAreaScaled * Math.pow(2, -areaLog2);
+        const totalExp = res.areaExp + areaLog2;
+        if (
+          totalExp > maxTotalExp ||
+          (totalExp === maxTotalExp && mantissa > members[maxExpIdx].mantissa)
+        ) {
+          maxTotalExp = totalExp;
+          maxExpIdx = members.length;
         }
-        const polyArea = m.twoArea * 0.5;
-        const invThreeArea = 1 / (3 * m.twoArea);
-        const pcx = ltx + m.sixMx * invThreeArea;
-        const pcy = lty + m.sixMy * invThreeArea;
-        if (!Number.isFinite(pcx) || !Number.isFinite(pcy)) continue;
-        totalArea += polyArea;
-        weightedX += polyArea * (pcx - tx);
-        weightedY += polyArea * (pcy - ty);
+        members.push({ mantissa, totalExp, cx: res.cx, cy: res.cy });
       }
 
-      if (!(totalArea > 0)) return centre;
-      const cx = tx + weightedX / totalArea;
-      const cy = ty + weightedY / totalArea;
+      if (members.length === 0) return centre;
+      if (members.length === 1) {
+        return point([members[0].cx, members[0].cy], props);
+      }
+
+      let totalWeight = 0;
+      const weights = new Array<number>(members.length);
+      for (let i = 0; i < members.length; i++) {
+        const expDiff = members[i].totalExp - maxTotalExp;
+        const w =
+          expDiff < -1075 ? 0 : members[i].mantissa * Math.pow(2, expDiff);
+        weights[i] = w;
+        totalWeight += w;
+      }
+
+      if (!(totalWeight > 0) || !Number.isFinite(totalWeight)) return centre;
+
+      const refX = members[maxExpIdx].cx;
+      const refY = members[maxExpIdx].cy;
+      let weightedDx = 0;
+      let weightedDy = 0;
+      let directX = 0;
+      let directY = 0;
+      for (let i = 0; i < members.length; i++) {
+        const frac = weights[i] / totalWeight;
+        if (frac === 0) continue;
+        const dx = members[i].cx - refX;
+        const dy = members[i].cy - refY;
+        weightedDx += Number.isFinite(dx)
+          ? frac * dx
+          : frac * members[i].cx - frac * refX;
+        weightedDy += Number.isFinite(dy)
+          ? frac * dy
+          : frac * members[i].cy - frac * refY;
+        directX += frac * members[i].cx;
+        directY += frac * members[i].cy;
+      }
+
+      const shiftedX = refX + weightedDx;
+      const shiftedY = refY + weightedDy;
+      const cx = Number.isFinite(shiftedX) ? shiftedX : directX;
+      const cy = Number.isFinite(shiftedY) ? shiftedY : directY;
       return Number.isFinite(cx) && Number.isFinite(cy)
         ? point([cx, cy], props)
         : centre;

@@ -1516,3 +1516,550 @@ test("center-of-mass -- preserve micro-scale holes, eccentric thin-strip DD cent
 
   t.end();
 });
+
+test("center-of-mass -- exact-binary holes, multi-hole split invariance, Polygon/MultiPolygon parity, and extreme scale robustness", (t) => {
+  // C-2a: 80%-area and 50%-area exact-binary thin holes at [128, 128] must never be dropped
+  const u128 = 2 ** -45;
+  const outer80 = [
+    [128, 128],
+    [129, 128],
+    [129, 128 + 5 * u128],
+    [128, 128 + 5 * u128],
+    [128, 128],
+  ];
+  const hole80 = [
+    [128, 128],
+    [128, 128 + 4 * u128],
+    [129, 128 + 4 * u128],
+    [129, 128],
+    [128, 128],
+  ];
+  const [, unholed80Y] = centerOfMass(polygon([outer80])).geometry.coordinates;
+  const [holed80X, holed80Y] = centerOfMass(polygon([outer80, hole80])).geometry
+    .coordinates;
+  const exp80Y = 128 + 4.5 * u128;
+  t.true(
+    Math.abs(holed80X - 128.5) < 1e-12 &&
+      Math.abs(holed80Y - exp80Y) <= u128 &&
+      holed80Y !== unholed80Y,
+    `80%-area exact-binary hole @ [128,128] preserved (got [${holed80X}, ${holed80Y}], unholedY=${unholed80Y})`
+  );
+
+  // C-2b: 16%-area micro square hole at [170, 80] (os=5e-13, hs=2e-13) preserved
+  const sq = (x0: number, y0: number, s: number): number[][] => [
+    [x0, y0],
+    [x0 + s, y0],
+    [x0 + s, y0 + s],
+    [x0, y0 + s],
+    [x0, y0],
+  ];
+  const outer16 = sq(170, 80, 5e-13);
+  const hole16 = sq(170, 80, 2e-13);
+  const aOut16 =
+    (outer16[1][0] - outer16[0][0]) * (outer16[2][1] - outer16[0][1]);
+  const aHole16 = (hole16[1][0] - hole16[0][0]) * (hole16[2][1] - hole16[0][1]);
+  const exp16X =
+    (aOut16 * 0.5 * (outer16[0][0] + outer16[1][0]) -
+      aHole16 * 0.5 * (hole16[0][0] + hole16[1][0])) /
+    (aOut16 - aHole16);
+  const exp16Y =
+    (aOut16 * 0.5 * (outer16[0][1] + outer16[2][1]) -
+      aHole16 * 0.5 * (hole16[0][1] + hole16[2][1])) /
+    (aOut16 - aHole16);
+  const unholed16 = centerOfMass(polygon([outer16])).geometry.coordinates;
+  const holed16 = centerOfMass(polygon([outer16, hole16])).geometry.coordinates;
+  t.true(
+    holed16[0] !== unholed16[0] &&
+      Math.abs(holed16[0] - exp16X) < 1e-13 &&
+      Math.abs(holed16[1] - exp16Y) < 1e-13,
+    `16%-area micro square hole @ [170,80] preserved (got ${JSON.stringify(holed16)} vs [${exp16X}, ${exp16Y}])`
+  );
+
+  // C-2c: 8-ULP, 16-ULP, and 35-ULP strips invariant under splitting hole into 1, 2, or 10 sub-holes
+  const u170 = 2 ** -45;
+  const outer170 = [
+    [170, 80],
+    [171, 80],
+    [171, 81],
+    [170, 81],
+    [170, 80],
+  ];
+  const makeSplitStrip = (stripWidth: number, nHoles: number): number[][][] => {
+    const rings: number[][][] = [outer170];
+    const holeRight = 171 - stripWidth;
+    for (let k = 0; k < nHoles; k++) {
+      const y0 = 80 + k / nHoles;
+      const y1 = 80 + (k + 1) / nHoles;
+      rings.push([
+        [170, y0],
+        [170, y1],
+        [holeRight, y1],
+        [holeRight, y0],
+        [170, y0],
+      ]);
+    }
+    return rings;
+  };
+  for (const [wUlp, splits] of [
+    [8, [1, 2]],
+    [16, [1, 2, 8]],
+    [35, [1, 10]],
+  ] as const) {
+    const w = wUlp * u170;
+    const expX = 171 - w / 2;
+    const results = splits.map(
+      (n) => centerOfMass(polygon(makeSplitStrip(w, n))).geometry.coordinates
+    );
+    for (let i = 0; i < splits.length; i++) {
+      t.true(
+        Math.abs(results[i][0] - expX) < 1e-12 &&
+          Math.abs(results[i][1] - 80.5) < 1e-12,
+        `${wUlp}-ULP strip with ${splits[i]} hole(s) matches [${expX}, 80.5] (got ${JSON.stringify(results[i])})`
+      );
+    }
+  }
+
+  // C-3: Single-ring Polygon, MultiPolygon, and Polygon+0-area hole must agree identically
+  const diagTrapRing = [
+    [0, 0],
+    [1, 1],
+    [1, 1 + 2 ** -47],
+    [0, 2 ** -48],
+    [0, 0],
+  ];
+  const zeroHole = [
+    [0.2, 0.2],
+    [0.3, 0.3],
+    [0.4, 0.4],
+    [0.2, 0.2],
+  ];
+  const c3Poly = centerOfMass(polygon([diagTrapRing])).geometry.coordinates;
+  const c3Mp = centerOfMass(multiPolygon([[diagTrapRing]])).geometry
+    .coordinates;
+  const c3Poly0 = centerOfMass(polygon([diagTrapRing, zeroHole])).geometry
+    .coordinates;
+  t.true(
+    Math.abs(c3Poly[0] - 5 / 9) < 1e-12 &&
+      c3Poly[0] === c3Mp[0] &&
+      c3Poly[1] === c3Mp[1] &&
+      c3Poly[0] === c3Poly0[0] &&
+      c3Poly[1] === c3Poly0[1],
+    `Polygon, MultiPolygon, and Poly+0hole agree bit-exactly on exact-binary diagonal trap (got ${JSON.stringify(c3Poly)})`
+  );
+
+  // C-6a: Finite 1e308 polygons & MultiPolygons never overflow to Infinity
+  const bigPoly = polygon([
+    [
+      [1e308, 0],
+      [1e308, 1e307],
+      [0.9e308, 1e307],
+      [0.9e308, 0],
+      [1e308, 0],
+    ],
+  ]);
+  const [bpx, bpy] = centerOfMass(bigPoly).geometry.coordinates;
+  t.true(
+    Number.isFinite(bpx) &&
+      Number.isFinite(bpy) &&
+      Math.abs(bpx - 0.95e308) / 0.95e308 < 1e-12 &&
+      Math.abs(bpy - 0.5e307) / 0.5e307 < 1e-12,
+    `finite 1e308 polygon returns finite exact COM [0.95e308, 0.5e307] (got [${bpx}, ${bpy}])`
+  );
+  const bigCollinear = polygon([
+    [
+      [1e308, 0],
+      [1.1e308, 0],
+      [1.2e308, 0],
+      [1e308, 0],
+    ],
+  ]);
+  const [bcx, bcy] = centerOfMass(bigCollinear).geometry.coordinates;
+  t.true(
+    Number.isFinite(bcx) &&
+      Number.isFinite(bcy) &&
+      Math.abs(bcx - 1.1e308) / 1.1e308 < 1e-12 &&
+      bcy === 0,
+    `finite 1e308 collinear polygon returns finite exact centroid [1.1e308, 0] (got [${bcx}, ${bcy}])`
+  );
+  const bigBipolarMp = multiPolygon([
+    [
+      [
+        [-1e308, 0],
+        [-0.9e308, 0],
+        [-0.9e308, 1e307],
+        [-1e308, 1e307],
+        [-1e308, 0],
+      ],
+    ],
+    [
+      [
+        [0.9e308, 0],
+        [1e308, 0],
+        [1e308, 2e307],
+        [0.9e308, 2e307],
+        [0.9e308, 0],
+      ],
+    ],
+  ]);
+  const [bmpx, bmpy] = centerOfMass(bigBipolarMp).geometry.coordinates;
+  t.true(
+    Number.isFinite(bmpx) &&
+      Number.isFinite(bmpy) &&
+      Math.abs(bmpx - (0.95 / 3) * 1e308) / 1e308 < 1e-12 &&
+      Math.abs(bmpy - (2.5 / 3) * 1e307) / 1e307 < 1e-12,
+    `finite 1e308 bipolar MultiPolygon returns finite area-weighted COM (got [${bmpx}, ${bmpy}])`
+  );
+
+  // C-6b: 1e-108 and 1e-300 trapezoids avoid subnormal underflow via power-of-two scaling
+  for (const s of [1e-108, 1e-300]) {
+    const tinyTrap = polygon([
+      [
+        [0, 0],
+        [s, 0],
+        [s, 2 * s],
+        [0, s],
+        [0, 0],
+      ],
+    ]);
+    const [tx, ty] = centerOfMass(tinyTrap).geometry.coordinates;
+    const expX = (5 / 9) * s;
+    const expY = (7 / 9) * s;
+    t.true(
+      Math.abs(tx - expX) / expX < 1e-12 && Math.abs(ty - expY) / expY < 1e-12,
+      `tiny scale=${s} trapezoid preserves exact [5/9*s, 7/9*s] COM (got [${tx}, ${ty}])`
+    );
+  }
+
+  t.end();
+});
+
+test("center-of-mass -- MultiPolygon dominant-member neutralization, zero-weight overflow guard, and bipolar extreme weights", (t) => {
+  // 1. Pure-geographic [-180,180]x[-90,90] 3-member MP: tiny far-away island must not cancel dominant pair
+  const geoTiny = [
+    [
+      [100, 0],
+      [100 + 1e-13, 0],
+      [100 + 1e-13, 1e-100],
+      [100, 1e-100],
+      [100, 0],
+    ],
+  ];
+  const geoA = [
+    [
+      [0, 0],
+      [1e-18, 0],
+      [1e-18, 1e-18],
+      [0, 1e-18],
+      [0, 0],
+    ],
+  ];
+  const geoB = [
+    [
+      [1e-18, 0],
+      [2e-18, 0],
+      [2e-18, 1e-18],
+      [1e-18, 1e-18],
+      [1e-18, 0],
+    ],
+  ];
+  for (const [label, polys] of [
+    ["dominant first", [geoA, geoB, geoTiny]],
+    ["negligible first", [geoTiny, geoA, geoB]],
+  ] as const) {
+    const [gx, gy] = centerOfMass(multiPolygon([...polys])).geometry
+      .coordinates;
+    t.true(
+      Math.abs(gx - 1e-18) / 1e-18 < 1e-12 &&
+        Math.abs(gy - 5e-19) / 5e-19 < 1e-12,
+      `pure-geographic 3-member MP (${label}) preserves [1e-18, 5e-19] without cancellation (got [${gx}, ${gy}])`
+    );
+  }
+
+  // 2. Mixed-scale 3-member MP: two 1e150^2 squares + negligible 1e306x5e-324 rect at 1e308
+  const mixedScaleMp = multiPolygon([
+    [
+      [
+        [0, 0],
+        [1e150, 0],
+        [1e150, 1e150],
+        [0, 1e150],
+        [0, 0],
+      ],
+    ],
+    [
+      [
+        [2e150, 0],
+        [3e150, 0],
+        [3e150, 1e150],
+        [2e150, 1e150],
+        [2e150, 0],
+      ],
+    ],
+    [
+      [
+        [1e308, 0],
+        [1e308 + 1e306, 0],
+        [1e308 + 1e306, 5e-324],
+        [1e308, 5e-324],
+        [1e308, 0],
+      ],
+    ],
+  ]);
+  const [msx, msy] = centerOfMass(mixedScaleMp).geometry.coordinates;
+  t.true(
+    Math.abs(msx - 1.5e150) / 1.5e150 < 1e-12 &&
+      Math.abs(msy - 5e149) / 5e149 < 1e-12,
+    `mixed-scale 3-member MP preserves [1.5e150, 5e149] without cancellation (got [${msx}, ${msy}])`
+  );
+
+  // 3. Two valid [10..20]^2 & [12..22]x[10..20] squares + degenerate 0-area ring at [1e308, 0]
+  const degFarMp = multiPolygon([
+    [
+      [
+        [10, 10],
+        [20, 10],
+        [20, 20],
+        [10, 20],
+        [10, 10],
+      ],
+    ],
+    [
+      [
+        [12, 10],
+        [22, 10],
+        [22, 20],
+        [12, 20],
+        [12, 10],
+      ],
+    ],
+    [
+      [
+        [1e308, 0],
+        [1e308, 0],
+        [1e308, 0],
+        [1e308, 0],
+      ],
+    ],
+  ]);
+  const [dfx, dfy] = centerOfMass(degFarMp).geometry.coordinates;
+  t.true(
+    Math.abs(dfx - 16) < 1e-12 && Math.abs(dfy - 15) < 1e-12,
+    `degenerate 0-area ring at [1e308, 0] does not poison valid MP centroid [16, 15] (got [${dfx}, ${dfy}])`
+  );
+
+  // 4a. Zero-weight (expDiff < -1075) far-opposite member avoids 0 * Infinity NaN poison
+  const zeroWeightFarMp = multiPolygon([
+    [
+      [
+        [-1e308, 0],
+        [-0.99e308, 0],
+        [-0.99e308, 1e306],
+        [-1e308, 1e306],
+        [-1e308, 0],
+      ],
+    ],
+    [
+      [
+        [-0.99e308, 0],
+        [-0.98e308, 0],
+        [-0.98e308, 1e306],
+        [-0.99e308, 1e306],
+        [-0.99e308, 0],
+      ],
+    ],
+    [
+      [
+        [1e308, 0],
+        [1e308 + 1e293, 0],
+        [1e308 + 1e293, 1e-100],
+        [1e308, 1e-100],
+        [1e308, 0],
+      ],
+    ],
+  ]);
+  const [zwx, zwy] = centerOfMass(zeroWeightFarMp).geometry.coordinates;
+  t.true(
+    Number.isFinite(zwx) &&
+      Number.isFinite(zwy) &&
+      Math.abs(zwx - -0.99e308) / 0.99e308 < 1e-12 &&
+      Math.abs(zwy - 5e305) / 5e305 < 1e-12,
+    `zero-weight far-opposite member avoids 0*Infinity NaN and preserves [-0.99e308, 5e305] (got [${zwx}, ${zwy}])`
+  );
+
+  // 4b. Bipolar [-1e308, +1e308] equal-area squares fall back cleanly to directX = 0
+  const bipolarEqMp = multiPolygon([
+    [
+      [
+        [-1e308, 0],
+        [-0.9e308, 0],
+        [-0.9e308, 1e307],
+        [-1e308, 1e307],
+        [-1e308, 0],
+      ],
+    ],
+    [
+      [
+        [0.9e308, 0],
+        [1e308, 0],
+        [1e308, 1e307],
+        [0.9e308, 1e307],
+        [0.9e308, 0],
+      ],
+    ],
+  ]);
+  const [beqX, beqY] = centerOfMass(bipolarEqMp).geometry.coordinates;
+  t.true(
+    Number.isFinite(beqX) &&
+      Number.isFinite(beqY) &&
+      Math.abs(beqX) / 1e308 < 1e-12 &&
+      Math.abs(beqY - 5e306) / 5e306 < 1e-12,
+    `bipolar [-1e308, +1e308] equal-area MP returns [0, 5e306] via directX fallback (got [${beqX}, ${beqY}])`
+  );
+
+  // 4c. Bipolar [+1e308, -1e308] unequal weights 0.75 / 0.25 -> directX = 0.5e308
+  const bipolarUneqMp = multiPolygon([
+    [
+      [
+        [0.9e308, 0],
+        [1.1e308, 0],
+        [1.1e308, 3e306],
+        [0.9e308, 3e306],
+        [0.9e308, 0],
+      ],
+    ],
+    [
+      [
+        [-1.1e308, 0],
+        [-0.9e308, 0],
+        [-0.9e308, 1e306],
+        [-1.1e308, 1e306],
+        [-1.1e308, 0],
+      ],
+    ],
+  ]);
+  const [buqX, buqY] = centerOfMass(bipolarUneqMp).geometry.coordinates;
+  t.true(
+    Number.isFinite(buqX) &&
+      Number.isFinite(buqY) &&
+      Math.abs(buqX - 0.5e308) / 0.5e308 < 1e-12 &&
+      Math.abs(buqY - 1.25e306) / 1.25e306 < 1e-12,
+    `bipolar [+1e308, -1e308] 0.75/0.25 unequal-weight MP returns [0.5e308, 1.25e306] (got [${buqX}, ${buqY}])`
+  );
+
+  // 4d. Same-sign extreme [+1e308, +1.1e308] preserves exact shiftedX [1.055e308, 5e305]
+  const sameSignExtremeMp = multiPolygon([
+    [
+      [
+        [1e308, 0],
+        [1.01e308, 0],
+        [1.01e308, 1e306],
+        [1e308, 1e306],
+        [1e308, 0],
+      ],
+    ],
+    [
+      [
+        [1.1e308, 0],
+        [1.11e308, 0],
+        [1.11e308, 1e306],
+        [1.1e308, 1e306],
+        [1.1e308, 0],
+      ],
+    ],
+  ]);
+  const [ssx, ssy] = centerOfMass(sameSignExtremeMp).geometry.coordinates;
+  t.true(
+    Number.isFinite(ssx) &&
+      Number.isFinite(ssy) &&
+      Math.abs(ssx - 1.055e308) / 1.055e308 < 1e-12 &&
+      Math.abs(ssy - 5e305) / 5e305 < 1e-12,
+    `same-sign extreme [+1e308, +1.1e308] MP preserves shiftedX [1.055e308, 5e305] (got [${ssx}, ${ssy}])`
+  );
+
+  // 4e. Subnormal res.twoAreaScaled (< 2^-1023) in a normal-float64 valid OGC MultiPolygon must not overflow mantissa
+  const makePlusRing = (arm: number, halfW: number) => [
+    [-arm, -halfW],
+    [-halfW, -halfW],
+    [-halfW, -arm],
+    [halfW, -arm],
+    [halfW, -halfW],
+    [arm, -halfW],
+    [arm, halfW],
+    [halfW, halfW],
+    [halfW, arm],
+    [-halfW, arm],
+    [-halfW, halfW],
+    [-arm, halfW],
+    [-arm, -halfW],
+  ];
+  const subnormalAreaMp1 = multiPolygon([
+    [makePlusRing(Math.pow(2, -90), Math.pow(2, -938))],
+    [
+      [
+        [10, 10],
+        [20, 10],
+        [20, 20],
+        [10, 20],
+        [10, 10],
+      ],
+    ],
+  ]);
+  const [sa1x, sa1y] = centerOfMass(subnormalAreaMp1).geometry.coordinates;
+  t.true(
+    Math.abs(sa1x - 15) < 1e-12 && Math.abs(sa1y - 15) < 1e-12,
+    `subnormal twoAreaScaled (2^-90 x 2^-938) plus-sign MP preserves [15, 15] (got [${sa1x}, ${sa1y}])`
+  );
+  const subnormalAreaMp2 = multiPolygon([
+    [makePlusRing(1, Math.pow(2, -1028))],
+    [
+      [
+        [10, 10],
+        [20, 10],
+        [20, 20],
+        [10, 20],
+        [10, 10],
+      ],
+    ],
+  ]);
+  const [sa2x, sa2y] = centerOfMass(subnormalAreaMp2).geometry.coordinates;
+  t.true(
+    Math.abs(sa2x - 15) < 1e-12 && Math.abs(sa2y - 15) < 1e-12,
+    `subnormal twoAreaScaled (unit-arm x 2^-1028) plus-sign MP preserves [15, 15] (got [${sa2x}, ${sa2y}])`
+  );
+
+  // 4f. 11 dominant MAX_VALUE squares + 1 tiny opposite-sign -MAX_VALUE square avoids dx & directX overflow
+  const uMax = Math.pow(2, 971);
+  const maxDomSquare: GeoJSON.Position[][] = [
+    [
+      [Number.MAX_VALUE - 2 * uMax, 0],
+      [Number.MAX_VALUE, 0],
+      [Number.MAX_VALUE, 2 * uMax],
+      [Number.MAX_VALUE - 2 * uMax, 2 * uMax],
+      [Number.MAX_VALUE - 2 * uMax, 0],
+    ],
+  ];
+  const tinyNegSquare: GeoJSON.Position[][] = [
+    [
+      [-Number.MAX_VALUE, 0],
+      [-Number.MAX_VALUE + 2 * uMax, 0],
+      [-Number.MAX_VALUE + 2 * uMax, Math.pow(2, 660)],
+      [-Number.MAX_VALUE, Math.pow(2, 660)],
+      [-Number.MAX_VALUE, 0],
+    ],
+  ];
+  const dominantElevenMp = multiPolygon([
+    ...Array.from({ length: 11 }, () => maxDomSquare),
+    tinyNegSquare,
+  ]);
+  const [d11x, d11y] = centerOfMass(dominantElevenMp).geometry.coordinates;
+  const expectedD11X = Number.MAX_VALUE - uMax;
+  t.true(
+    Number.isFinite(d11x) &&
+      Number.isFinite(d11y) &&
+      Math.abs(d11x - expectedD11X) / expectedD11X < 1e-12 &&
+      Math.abs(d11y - uMax) / uMax < 1e-12,
+    `11 MAX_VALUE squares + 1 tiny -MAX_VALUE square preserves [MAX_VALUE-u, u] without dx/directX overflow (got [${d11x}, ${d11y}])`
+  );
+
+  t.end();
+});
