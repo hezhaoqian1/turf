@@ -3881,6 +3881,180 @@ def test_audit_56_pt2poly_spherical_pip_oracle_sync() -> None:
     assert ev_eq_bnd.verdict == Verdict.PASS
 
 
+def test_audit_58_pt2poly_pole_touching_and_both_poles_rfc7946() -> None:
+    """Findings 58-1 & 58-2: 1-pole opposite-enclosing rings and >2*pi both-poles RFC 7946 rings in spherical PIP oracle."""
+    from oracles_ext import (
+        _extract_kink_lines,
+        _is_point_in_spherical_polygon,
+        _min_distance_sphere_and_wgs84_m,
+    )
+
+    repro1_ring = [[0.0, -80.0], [180.0, -80.0], [-179.0, 70.0], [-60.0, 70.0], [60.0, 70.0], [179.0, 70.0], [178.0, -79.0], [0.0, -80.0]]
+    repro1 = polygon_geom([repro1_ring])
+    repro1_north_mirror = polygon_geom(
+        [[[0.0, 80.0], [180.0, 80.0], [178.0, 79.0], [179.0, -70.0], [60.0, -70.0], [-60.0, -70.0], [-179.0, -70.0], [0.0, 80.0]]]
+    )
+    repro1_stouch_hole_cw = [[0.0, -90.0], [179.4, 80.0], [60.0, 80.0], [-60.0, 80.0], [179.8, 80.0], [0.0, -90.0]]
+    repro2_ring = [[0.0, -90.0], [1.0, 70.0], [120.0, 70.0], [-120.0, 70.0], [-1.0, 70.0], [0.0, -90.0]]
+    repro2_north_mirror_ring = [[0.0, 90.0], [-1.0, -70.0], [-120.0, -70.0], [120.0, -70.0], [1.0, -70.0], [0.0, 90.0]]
+    repro2 = polygon_geom([repro2_ring])
+    polar_hole_85_cw = [[0.0, 85.0], [-90.0, 85.0], [180.0, 85.0], [90.0, 85.0], [0.0, 85.0]]
+    repro2_stouch_hole_cw = [[0.0, -90.0], [-0.5, 80.0], [-120.0, 80.0], [120.0, 80.0], [0.5, 80.0], [0.0, -90.0]]
+    repro2_ntouch_hole_cw = [[0.0, 90.0], [0.5, -80.0], [120.0, -80.0], [-120.0, -80.0], [-0.5, -80.0], [0.0, 90.0]]
+
+    global_mask_90_ring = [
+        [-170.0, -90.0], [-60.0, -90.0], [60.0, -90.0], [170.0, -90.0],
+        [170.0, 0.0], [170.0, 90.0], [60.0, 90.0], [-60.0, 90.0],
+        [-170.0, 90.0], [-170.0, 0.0], [-170.0, -90.0],
+    ]
+    sq_hole_cw = [[-10.0, -10.0], [-10.0, 10.0], [10.0, 10.0], [10.0, -10.0], [-10.0, -10.0]]
+    global_mask_90 = polygon_geom([global_mask_90_ring])
+    global_mask_90_holed_cw = polygon_geom([global_mask_90_ring, sq_hole_cw])
+    global_mask_90_holed_ccw = polygon_geom([global_mask_90_ring, list(reversed(sq_hole_cw))])
+    lune_240 = polygon_geom([[[0.0, -90.0], [-120.0, 0.0], [0.0, 90.0], [0.0, 0.0], [0.0, -90.0]]])
+    lune_60 = polygon_geom([[[0.0, -90.0], [60.0, 0.0], [0.0, 90.0], [0.0, 0.0], [0.0, -90.0]]])
+
+    world_touch_s_ring = [
+        [-170.0, -90.0], [-60.0, -90.0], [60.0, -90.0], [170.0, -90.0],
+        [170.0, 80.0], [60.0, 80.0], [-60.0, 80.0], [-170.0, 80.0], [-170.0, -90.0],
+    ]
+    world_touch_s_hole_cw = [
+        [0.0, -90.0], [-150.0, 0.0], [-150.0, 60.0], [-50.0, 60.0],
+        [50.0, 60.0], [150.0, 60.0], [150.0, 0.0], [0.0, -90.0],
+    ]
+    world_touch_n_hole_cw = [
+        [0.0, 90.0], [150.0, 0.0], [150.0, -60.0], [50.0, -60.0],
+        [-50.0, -60.0], [-150.0, -60.0], [-150.0, 0.0], [0.0, 90.0],
+    ]
+    world_touch_s = polygon_geom([world_touch_s_ring])
+    world_touch_s_holed_cw = polygon_geom([world_touch_s_ring, world_touch_s_hole_cw])
+    world_touch_s_holed_ccw = polygon_geom([world_touch_s_ring, list(reversed(world_touch_s_hole_cw))])
+    gm90_stouch_cw = polygon_geom([global_mask_90_ring, world_touch_s_hole_cw])
+    gm90_stouch_ccw = polygon_geom([global_mask_90_ring, list(reversed(world_touch_s_hole_cw))])
+    gm90_ntouch_cw = polygon_geom([global_mask_90_ring, world_touch_n_hole_cw])
+    gm90_ntouch_ccw = polygon_geom([global_mask_90_ring, list(reversed(world_touch_n_hole_cw))])
+
+    antarctica_ccw = [[0.0, -90.0], [-60.0, -75.0], [-120.0, -75.0], [180.0, -75.0], [120.0, -75.0], [60.0, -75.0], [0.0, -90.0]]
+    over_pole_ccw = [[0.0, 45.0], [180.0, 45.0], [-90.0, 45.0], [0.0, 45.0]]
+
+    cases: list[tuple[str, tuple[float, float], dict[str, object], bool]] = [
+        ("58-1 Repro1 [0,90] inside", (0.0, 90.0), repro1, True),
+        ("58-1 Repro1 [0,85] inside", (0.0, 85.0), repro1, True),
+        ("58-1 Repro1 [0,0] outside", (0.0, 0.0), repro1, False),
+        ("58-1 Repro1 NorthMirror [0,-90] inside", (0.0, -90.0), repro1_north_mirror, True),
+        ("58-1 Repro1 NorthMirror [0,0] outside", (0.0, 0.0), repro1_north_mirror, False),
+        ("58-1 Repro2 [0,90] inside", (0.0, 90.0), repro2, True),
+        ("58-1 Repro2 [180,0] outside", (180.0, 0.0), repro2, False),
+        ("58-1 Repro2+85N CW hole [0,90]", (0.0, 90.0), polygon_geom([repro2_ring, polar_hole_85_cw]), False),
+        ("58-1 Repro2+85N CW hole [0,80]", (0.0, 80.0), polygon_geom([repro2_ring, polar_hole_85_cw]), True),
+        ("58-1 Repro2+85N CCW hole [0,90]", (0.0, 90.0), polygon_geom([repro2_ring, list(reversed(polar_hole_85_cw))]), False),
+        ("58-1 Repro2+85N CCW hole [0,80]", (0.0, 80.0), polygon_geom([repro2_ring, list(reversed(polar_hole_85_cw))]), True),
+        ("58-1 Repro2+S-touch CW hole [0,90]", (0.0, 90.0), polygon_geom([repro2_ring, repro2_stouch_hole_cw]), False),
+        ("58-1 Repro2+S-touch CW hole [120,75]", (120.0, 75.0), polygon_geom([repro2_ring, repro2_stouch_hole_cw]), True),
+        ("58-1 Repro2+S-touch CCW hole [0,90]", (0.0, 90.0), polygon_geom([repro2_ring, list(reversed(repro2_stouch_hole_cw))]), False),
+        ("58-1 Repro2+S-touch CCW hole [120,75]", (120.0, 75.0), polygon_geom([repro2_ring, list(reversed(repro2_stouch_hole_cw))]), True),
+        ("58-1 Repro2N+N-touch CW hole [0,-90]", (0.0, -90.0), polygon_geom([repro2_north_mirror_ring, repro2_ntouch_hole_cw]), False),
+        ("58-1 Repro2N+N-touch CW hole [120,-75]", (120.0, -75.0), polygon_geom([repro2_north_mirror_ring, repro2_ntouch_hole_cw]), True),
+        ("58-1 Repro2N+N-touch CCW hole [0,-90]", (0.0, -90.0), polygon_geom([repro2_north_mirror_ring, list(reversed(repro2_ntouch_hole_cw))]), False),
+        ("58-1 Repro2N+N-touch CCW hole [120,-75]", (120.0, -75.0), polygon_geom([repro2_north_mirror_ring, list(reversed(repro2_ntouch_hole_cw))]), True),
+        ("58-1 Repro1+S-touch CW hole [0,90]", (0.0, 90.0), polygon_geom([repro1_ring, repro1_stouch_hole_cw]), False),
+        ("58-1 Repro1+S-touch CW hole [60,75]", (60.0, 75.0), polygon_geom([repro1_ring, repro1_stouch_hole_cw]), True),
+        ("58-1 Repro1+S-touch CCW hole [0,90]", (0.0, 90.0), polygon_geom([repro1_ring, list(reversed(repro1_stouch_hole_cw))]), False),
+        ("58-1 Repro1+S-touch CCW hole [60,75]", (60.0, 75.0), polygon_geom([repro1_ring, list(reversed(repro1_stouch_hole_cw))]), True),
+        ("58-2 GlobalMask90 [0,0] inside", (0.0, 0.0), global_mask_90, True),
+        ("58-2 GlobalMask90 [180,0] outside", (180.0, 0.0), global_mask_90, False),
+        ("58-2 GlobalMask90+sqCW [0,0] hole", (0.0, 0.0), global_mask_90_holed_cw, False),
+        ("58-2 GlobalMask90+sqCW [30,0] solid", (30.0, 0.0), global_mask_90_holed_cw, True),
+        ("58-2 GlobalMask90+sqCCW [0,0] hole", (0.0, 0.0), global_mask_90_holed_ccw, False),
+        ("58-2 GlobalMask90+sqCCW [30,0] solid", (30.0, 0.0), global_mask_90_holed_ccw, True),
+        ("58-2 GlobalMask90+S-touchCW [0,0] hole", (0.0, 0.0), gm90_stouch_cw, False),
+        ("58-2 GlobalMask90+S-touchCW [160,0] solid", (160.0, 0.0), gm90_stouch_cw, True),
+        ("58-2 GlobalMask90+S-touchCW [0,75] solid", (0.0, 75.0), gm90_stouch_cw, True),
+        ("58-2 GlobalMask90+S-touchCCW [0,0] hole", (0.0, 0.0), gm90_stouch_ccw, False),
+        ("58-2 GlobalMask90+S-touchCCW [160,0] solid", (160.0, 0.0), gm90_stouch_ccw, True),
+        ("58-2 GlobalMask90+S-touchCCW [0,75] solid", (0.0, 75.0), gm90_stouch_ccw, True),
+        ("58-2 GlobalMask90+N-touchCW [0,0] hole", (0.0, 0.0), gm90_ntouch_cw, False),
+        ("58-2 GlobalMask90+N-touchCW [160,0] solid", (160.0, 0.0), gm90_ntouch_cw, True),
+        ("58-2 GlobalMask90+N-touchCW [0,-75] solid", (0.0, -75.0), gm90_ntouch_cw, True),
+        ("58-2 GlobalMask90+N-touchCCW [0,0] hole", (0.0, 0.0), gm90_ntouch_ccw, False),
+        ("58-2 GlobalMask90+N-touchCCW [160,0] solid", (160.0, 0.0), gm90_ntouch_ccw, True),
+        ("58-2 GlobalMask90+N-touchCCW [0,-75] solid", (0.0, -75.0), gm90_ntouch_ccw, True),
+        ("58-2 Lune240CCW [120,0] inside", (120.0, 0.0), lune_240, True),
+        ("58-2 Lune240CCW [-60,0] outside", (-60.0, 0.0), lune_240, False),
+        ("58-2 Lune240CCW [180,0] antipode inside", (180.0, 0.0), lune_240, True),
+        ("58-2 Lune60CCW [30,0] inside", (30.0, 0.0), lune_60, True),
+        ("58-2 Lune60CCW [180,0] outside", (180.0, 0.0), lune_60, False),
+        ("WorldMaskTouchS [0,0] inside", (0.0, 0.0), world_touch_s, True),
+        ("WorldMaskTouchS [180,0] outside", (180.0, 0.0), world_touch_s, False),
+        ("WorldMaskTouchS [0,90] outside", (0.0, 90.0), world_touch_s, False),
+        ("WorldMaskTouchS+holeCW [0,0] hole", (0.0, 0.0), world_touch_s_holed_cw, False),
+        ("WorldMaskTouchS+holeCW [160,0] solid", (160.0, 0.0), world_touch_s_holed_cw, True),
+        ("WorldMaskTouchS+holeCCW [0,0] hole", (0.0, 0.0), world_touch_s_holed_ccw, False),
+        ("WorldMaskTouchS+holeCCW [160,0] solid", (160.0, 0.0), world_touch_s_holed_ccw, True),
+        ("Antarctica CCW [180,-85] inside", (180.0, -85.0), polygon_geom([antarctica_ccw]), True),
+        ("Antarctica CW [180,-85] inside", (180.0, -85.0), polygon_geom([list(reversed(antarctica_ccw))]), True),
+        ("Antarctica CW [0,90] outside", (0.0, 90.0), polygon_geom([list(reversed(antarctica_ccw))]), False),
+        ("overPolePoly CCW [-90,60] inside", (-90.0, 60.0), polygon_geom([over_pole_ccw]), True),
+        ("overPolePoly CW [-90,60] inside", (-90.0, 60.0), polygon_geom([list(reversed(over_pole_ccw))]), True),
+        ("overPolePoly CW [90,60] outside", (90.0, 60.0), polygon_geom([list(reversed(over_pole_ccw))]), False),
+    ]
+
+    for label, (plon, plat), poly, expected_inside in cases:
+        assert _is_point_in_spherical_polygon(plon, plat, poly) is expected_inside, (
+            f"{label}: spherical PIP mismatch"
+        )
+        sphere_m, _ = _min_distance_sphere_and_wgs84_m(plon, plat, _extract_kink_lines(poly))
+        signed_m = -sphere_m if expected_inside else sphere_m
+        payload = {
+            "point": point_geom(plon, plat),
+            "polygon": poly,
+            "method": "geodesic",
+            "units": "meters",
+        }
+        ev_ok = evaluate_point_to_polygon_distance(payload, TurfResult(ok=True, result=signed_m))
+        assert ev_ok.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), (
+            f"{label}: expected PASS/EXPECTED_MODEL_DIFF, got {ev_ok.verdict} ({ev_ok.summary})"
+        )
+        assert ev_ok.metrics["expected_sign"] == (-1 if expected_inside else 1)
+
+        ev_wrong_sign = evaluate_point_to_polygon_distance(
+            payload, TurfResult(ok=True, result=-signed_m)
+        )
+        assert ev_wrong_sign.verdict == Verdict.SUSPECTED_TURF_BUG, (
+            f"{label}: wrong sign slipped as {ev_wrong_sign.verdict} ({ev_wrong_sign.summary})"
+        )
+
+    # Continuity across +/-89.9999 -> +/-90.0 for CCW 1-pole-touching holes (Blockers 1 & 2)
+    gm_north_near = [
+        [-170.0, -90.0], [-60.0, -90.0], [60.0, -90.0], [170.0, -90.0],
+        [170.0, 0.0], [170.0, 89.9999], [60.0, 89.9999], [-60.0, 89.9999],
+        [-170.0, 89.9999], [-170.0, 0.0], [-170.0, -90.0],
+    ]
+    gm_south_near = [
+        [-170.0, -89.9999], [-60.0, -89.9999], [60.0, -89.9999], [170.0, -89.9999],
+        [170.0, 0.0], [170.0, 90.0], [60.0, 90.0], [-60.0, 90.0],
+        [-170.0, 90.0], [-170.0, 0.0], [-170.0, -89.9999],
+    ]
+    repro2_stouch_near_ccw = list(reversed([[0.0, -89.9999], [-0.5, 80.0], [-120.0, 80.0], [120.0, 80.0], [0.5, 80.0], [0.0, -89.9999]]))
+    repro2_ntouch_near_ccw = list(reversed([[0.0, 89.9999], [0.5, -80.0], [120.0, -80.0], [-120.0, -80.0], [-0.5, -80.0], [0.0, 89.9999]]))
+    assert _is_point_in_spherical_polygon(0.0, 0.0, polygon_geom([gm_north_near, list(reversed(world_touch_s_hole_cw))])) is False
+    assert _is_point_in_spherical_polygon(0.0, 0.0, gm90_stouch_ccw) is False
+    assert _is_point_in_spherical_polygon(0.0, 0.0, polygon_geom([gm_south_near, list(reversed(world_touch_n_hole_cw))])) is False
+    assert _is_point_in_spherical_polygon(0.0, 0.0, gm90_ntouch_ccw) is False
+    assert _is_point_in_spherical_polygon(0.0, 90.0, polygon_geom([repro2_ring, repro2_stouch_near_ccw])) is False
+    assert _is_point_in_spherical_polygon(0.0, 90.0, polygon_geom([repro2_ring, list(reversed(repro2_stouch_hole_cw))])) is False
+    assert _is_point_in_spherical_polygon(0.0, -90.0, polygon_geom([repro2_north_mirror_ring, repro2_ntouch_near_ccw])) is False
+    assert _is_point_in_spherical_polygon(0.0, -90.0, polygon_geom([repro2_north_mirror_ring, list(reversed(repro2_ntouch_hole_cw))])) is False
+
+    # Both-poles CW meridian lune holes (60 deg and 240 deg) inside globalMask90
+    gm_lune60 = polygon_geom([global_mask_90_ring, [[0.0, -90.0], [-30.0, 0.0], [0.0, 90.0], [30.0, 0.0], [0.0, -90.0]]])
+    gm_lune240 = polygon_geom([global_mask_90_ring, [[0.0, -90.0], [-120.0, 0.0], [0.0, 90.0], [120.0, 0.0], [0.0, -90.0]]])
+    assert _is_point_in_spherical_polygon(0.0, 0.0, gm_lune60) is False
+    assert _is_point_in_spherical_polygon(100.0, 0.0, gm_lune60) is True
+    assert _is_point_in_spherical_polygon(0.0, 0.0, gm_lune240) is False
+    assert _is_point_in_spherical_polygon(145.0, 0.0, gm_lune240) is True
+
+
 def test_audit_area44_narrow_equator_band_and_non_geo_hybrid_parity() -> None:
     """Findings 44-1 & 44-2: zero-cancellation narrow equatorial polar bands & non-geo hybrid parity."""
     from oracles import GEO_WGS84, _geodesic_polygon_area, _turf_hybrid_geom_area

@@ -1447,3 +1447,543 @@ test("turf-point-to-polygon-distance -- >2pi world masks, polar bands, equatoria
 
   t.end();
 });
+
+test("turf-point-to-polygon-distance -- single-pole opposite-enclosing and both-poles >2pi RFC 7946 rings (58-1, 58-2)", (t) => {
+  // 58-1 Repro 1: edge [0,-80]->[180,-80] crosses South Pole, encloses North Pole (< 0.24 sr, CCW)
+  const repro1Ring = [
+    [0, -80],
+    [180, -80],
+    [-179, 70],
+    [-60, 70],
+    [60, 70],
+    [179, 70],
+    [178, -79],
+    [0, -80],
+  ];
+  const repro1 = polygon([repro1Ring]);
+  const r1N = pointToPolygonDistance([0, 90], repro1);
+  const r1N85 = pointToPolygonDistance([0, 85], repro1);
+  const r1Eq = pointToPolygonDistance([0, 0], repro1);
+  t.ok(
+    Math.abs(r1N + 1146.88) < 0.05,
+    `58-1 Repro1 [0,90] inside is ~-1146.88 km, got ${r1N}`
+  );
+  t.ok(
+    Math.abs(r1N85 + 590.9) < 0.05,
+    `58-1 Repro1 [0,85] inside is ~-590.90 km, got ${r1N85}`
+  );
+  t.ok(
+    Math.abs(r1Eq - 8860.68) < 0.05,
+    `58-1 Repro1 [0,0] outside is ~+8860.68 km, got ${r1Eq}`
+  );
+
+  // North-Pole-crossing mirror enclosing South Pole (CCW)
+  const repro1NorthMirror = polygon([
+    [
+      [0, 80],
+      [180, 80],
+      [178, 79],
+      [179, -70],
+      [60, -70],
+      [-60, -70],
+      [-179, -70],
+      [0, 80],
+    ],
+  ]);
+  t.ok(
+    Math.abs(pointToPolygonDistance([0, -90], repro1NorthMirror) + 1146.88) <
+      0.05,
+    "58-1 Repro1 NorthMirror [0,-90] inside is ~-1146.88 km"
+  );
+  t.ok(
+    Math.abs(pointToPolygonDistance([0, 0], repro1NorthMirror) - 8860.68) <
+      0.05,
+    "58-1 Repro1 NorthMirror [0,0] outside is ~+8860.68 km"
+  );
+
+  // 58-1 Repro 2: vertex at South Pole, encloses North Pole (< 0.24 sr, CCW)
+  const repro2Ring = [
+    [0, -90],
+    [1, 70],
+    [120, 70],
+    [-120, 70],
+    [-1, 70],
+    [0, -90],
+  ];
+  const repro2 = polygon([repro2Ring]);
+  const r2N = pointToPolygonDistance([0, 90], repro2);
+  const r2Out = pointToPolygonDistance([180, 0], repro2);
+  t.ok(
+    Math.abs(r2N + 1146.88) < 0.05,
+    `58-1 Repro2 [0,90] inside is ~-1146.88 km, got ${r2N}`
+  );
+  t.ok(
+    Math.abs(r2Out - 8860.68) < 0.05,
+    `58-1 Repro2 [180,0] outside is ~+8860.68 km, got ${r2Out}`
+  );
+
+  // Repro 2 with polar hole (both CW and CCW) and with South-Pole-touching CW hole
+  const polarHole85CW = [
+    [0, 85],
+    [-90, 85],
+    [180, 85],
+    [90, 85],
+    [0, 85],
+  ];
+  for (const [label, hole] of [
+    ["CW", polarHole85CW],
+    ["CCW", [...polarHole85CW].reverse()],
+  ] as const) {
+    const holedR2 = polygon([repro2Ring, hole]);
+    t.ok(
+      pointToPolygonDistance([0, 90], holedR2) > 390,
+      `Repro2+85N(${label}) [0,90] inside hole is positive`
+    );
+    t.ok(
+      pointToPolygonDistance([0, 80], holedR2) < -550,
+      `Repro2+85N(${label}) [0,80] solid annulus is negative`
+    );
+  }
+  const repro2TouchSHoleCW = [
+    [0, -90],
+    [-0.5, 80],
+    [-120, 80],
+    [120, 80],
+    [0.5, 80],
+    [0, -90],
+  ];
+  for (const [label, hole] of [
+    ["CW", repro2TouchSHoleCW],
+    ["CCW", [...repro2TouchSHoleCW].reverse()],
+  ] as const) {
+    const repro2WithSTouchHole = polygon([repro2Ring, hole]);
+    t.ok(
+      Math.abs(pointToPolygonDistance([0, 90], repro2WithSTouchHole) - 560.24) <
+        0.05,
+      `Repro2+S-touch(${label}) hole [0,90] inside hole is ~+560.24 km`
+    );
+    t.ok(
+      Math.abs(
+        pointToPolygonDistance([120, 75], repro2WithSTouchHole) + 290.78
+      ) < 0.05,
+      `Repro2+S-touch(${label}) hole [120,75] solid annulus is ~-290.78 km`
+    );
+  }
+  // Continuity across south vertex -89.9999 -> -90.0 on CCW opposite-enclosing hole
+  const repro2TouchSHoleNearCCW = [
+    [0, -89.9999],
+    [-0.5, 80],
+    [-120, 80],
+    [120, 80],
+    [0.5, 80],
+    [0, -89.9999],
+  ].reverse();
+  t.ok(
+    Math.abs(
+      pointToPolygonDistance(
+        [0, 90],
+        polygon([repro2Ring, repro2TouchSHoleNearCCW])
+      ) -
+        pointToPolygonDistance(
+          [0, 90],
+          polygon([repro2Ring, [...repro2TouchSHoleCW].reverse()])
+        )
+    ) < 0.1,
+    "Repro2+S-touch(CCW) is continuous across south vertex -89.9999 -> -90.0"
+  );
+
+  // North mirror: Repro 2 touching North Pole enclosing South Pole + N-touching CW & CCW holes
+  const repro2NorthMirrorRing = [
+    [0, 90],
+    [-1, -70],
+    [-120, -70],
+    [120, -70],
+    [1, -70],
+    [0, 90],
+  ];
+  const repro2TouchNHoleCW = [
+    [0, 90],
+    [0.5, -80],
+    [120, -80],
+    [-120, -80],
+    [-0.5, -80],
+    [0, 90],
+  ];
+  for (const [label, hole] of [
+    ["CW", repro2TouchNHoleCW],
+    ["CCW", [...repro2TouchNHoleCW].reverse()],
+  ] as const) {
+    const repro2NWithNTouchHole = polygon([repro2NorthMirrorRing, hole]);
+    t.ok(
+      Math.abs(
+        pointToPolygonDistance([0, -90], repro2NWithNTouchHole) - 560.24
+      ) < 0.05,
+      `Repro2N+N-touch(${label}) hole [0,-90] inside hole is ~+560.24 km`
+    );
+    t.ok(
+      Math.abs(
+        pointToPolygonDistance([120, -75], repro2NWithNTouchHole) + 290.78
+      ) < 0.05,
+      `Repro2N+N-touch(${label}) hole [120,-75] solid annulus is ~-290.78 km`
+    );
+  }
+  const repro2TouchNHoleNearCCW = [
+    [0, 89.9999],
+    [0.5, -80],
+    [120, -80],
+    [-120, -80],
+    [-0.5, -80],
+    [0, 89.9999],
+  ].reverse();
+  t.ok(
+    Math.abs(
+      pointToPolygonDistance(
+        [0, -90],
+        polygon([repro2NorthMirrorRing, repro2TouchNHoleNearCCW])
+      ) -
+        pointToPolygonDistance(
+          [0, -90],
+          polygon([repro2NorthMirrorRing, [...repro2TouchNHoleCW].reverse()])
+        )
+    ) < 0.1,
+    "Repro2N+N-touch(CCW) is continuous across north vertex 89.9999 -> 90.0"
+  );
+
+  // Repro 1 + South-Pole-touching opposite-enclosing hole (CW & CCW)
+  const repro1TouchSHoleCW = [
+    [0, -90],
+    [179.4, 80],
+    [60, 80],
+    [-60, 80],
+    [179.8, 80],
+    [0, -90],
+  ];
+  for (const [label, hole] of [
+    ["CW", repro1TouchSHoleCW],
+    ["CCW", [...repro1TouchSHoleCW].reverse()],
+  ] as const) {
+    const repro1WithSTouchHole = polygon([repro1Ring, hole]);
+    t.ok(
+      Math.abs(pointToPolygonDistance([0, 90], repro1WithSTouchHole) - 558.56) <
+        0.05 &&
+        Math.abs(
+          pointToPolygonDistance([60, 75], repro1WithSTouchHole) + 290.78
+        ) < 0.05,
+      `Repro1+S-touch(${label}) hole [0,90] is ~+558.56 km and [60,75] solid is ~-290.78 km`
+    );
+  }
+
+  // 58-2: Full-latitude global mask [-170..170] x [-90..90] (3.78*pi > 2*pi, CCW)
+  const globalMask90Ring = [
+    [-170, -90],
+    [-60, -90],
+    [60, -90],
+    [170, -90],
+    [170, 0],
+    [170, 90],
+    [60, 90],
+    [-60, 90],
+    [-170, 90],
+    [-170, 0],
+    [-170, -90],
+  ];
+  const globalMask90 = polygon([globalMask90Ring]);
+  const gmIn = pointToPolygonDistance([0, 0], globalMask90);
+  const gmGap = pointToPolygonDistance([180, 0], globalMask90);
+  t.ok(
+    Math.abs(gmIn + 10007.56) < 0.05,
+    `58-2 globalMask90 [0,0] inside is ~-10007.56 km, got ${gmIn}`
+  );
+  t.ok(
+    Math.abs(gmGap - 1111.95) < 0.05,
+    `58-2 globalMask90 [180,0] outside Pacific gap is ~+1111.95 km, got ${gmGap}`
+  );
+  t.ok(
+    pointToPolygonDistance([0, 89.9999], globalMask90) < 0 &&
+      pointToPolygonDistance([180, 89.9999], globalMask90) > 0,
+    "58-2 globalMask90 preserves sign right up to North Pole"
+  );
+
+  // Global mask [-170..170]x[-90..90] with regular hole (CW & CCW) and CW meridian lune holes (60 & 240 deg)
+  const sqHoleCW = [
+    [-10, -10],
+    [-10, 10],
+    [10, 10],
+    [10, -10],
+    [-10, -10],
+  ];
+  for (const [label, hole] of [
+    ["CW", sqHoleCW],
+    ["CCW", [...sqHoleCW].reverse()],
+  ] as const) {
+    const holedGm = polygon([globalMask90Ring, hole]);
+    t.ok(
+      Math.abs(pointToPolygonDistance([0, 0], holedGm) - 1111.95) < 0.05,
+      `globalMask90+sqHole(${label}) [0,0] inside hole is ~+1111.95 km`
+    );
+    t.ok(
+      Math.abs(pointToPolygonDistance([30, 0], holedGm) + 2223.9) < 0.05,
+      `globalMask90+sqHole(${label}) [30,0] solid interior is ~-2223.90 km`
+    );
+    t.ok(
+      Math.abs(pointToPolygonDistance([180, 0], holedGm) - 1111.95) < 0.05,
+      `globalMask90+sqHole(${label}) [180,0] outside Pacific gap is ~+1111.95 km`
+    );
+  }
+  const gmLune60Hole = polygon([
+    globalMask90Ring,
+    [
+      [0, -90],
+      [-30, 0],
+      [0, 90],
+      [30, 0],
+      [0, -90],
+    ],
+  ]);
+  t.ok(
+    Math.abs(pointToPolygonDistance([0, 0], gmLune60Hole) - 3335.85) < 0.05,
+    "globalMask90+60deg CW lune hole [0,0] is ~+3335.85 km"
+  );
+  t.ok(
+    Math.abs(pointToPolygonDistance([100, 0], gmLune60Hole) + 7783.66) < 0.05,
+    "globalMask90+60deg CW lune hole [100,0] solid is ~-7783.66 km"
+  );
+  const gmLune240Hole = polygon([
+    globalMask90Ring,
+    [
+      [0, -90],
+      [-120, 0],
+      [0, 90],
+      [120, 0],
+      [0, -90],
+    ],
+  ]);
+  t.ok(
+    Math.abs(pointToPolygonDistance([0, 0], gmLune240Hole) - 10007.56) < 0.05,
+    "globalMask90+240deg CW lune hole [0,0] is ~+10007.56 km"
+  );
+  t.ok(
+    Math.abs(pointToPolygonDistance([145, 0], gmLune240Hole) + 2779.88) < 0.05,
+    "globalMask90+240deg CW lune hole [145,0] solid is ~-2779.88 km"
+  );
+
+  // 58-2: 240-deg CCW meridian lune (8*pi/3 > 2*pi), plus 60-deg & 180-deg CCW lunes and antipode probes
+  const lune240 = polygon([
+    [
+      [0, -90],
+      [-120, 0],
+      [0, 90],
+      [0, 0],
+      [0, -90],
+    ],
+  ]);
+  t.ok(
+    Math.abs(pointToPolygonDistance([120, 0], lune240) + 10007.56) < 0.05,
+    "58-2 240deg CCW lune [120,0] inside is ~-10007.56 km"
+  );
+  t.ok(
+    Math.abs(pointToPolygonDistance([-60, 0], lune240) - 6671.7) < 0.05,
+    "58-2 240deg CCW lune [-60,0] outside is ~+6671.70 km"
+  );
+  t.ok(
+    pointToPolygonDistance([180, 0], lune240) < -6600 &&
+      pointToPolygonDistance([60, 0], lune240) < -6600 &&
+      pointToPolygonDistance([180, 45], lune240) < -4100,
+    "58-2 240deg CCW lune antipode-of-vertex/edge probes stay strictly negative"
+  );
+  const lune60 = polygon([
+    [
+      [0, -90],
+      [60, 0],
+      [0, 90],
+      [0, 0],
+      [0, -90],
+    ],
+  ]);
+  t.ok(
+    Math.abs(pointToPolygonDistance([30, 0], lune60) + 3335.85) < 0.05 &&
+      Math.abs(pointToPolygonDistance([180, 0], lune60) - 10007.56) < 0.05,
+    "60deg CCW lune preserves exact inside/outside distances"
+  );
+
+  // World mask touching 1 pole [-170..170] x [-90..80] (CCW) with CW & CCW >2pi South-Pole-touching holes
+  const worldTouchSRing = [
+    [-170, -90],
+    [-60, -90],
+    [60, -90],
+    [170, -90],
+    [170, 80],
+    [60, 80],
+    [-60, 80],
+    [-170, 80],
+    [-170, -90],
+  ];
+  const worldTouchS = polygon([worldTouchSRing]);
+  t.ok(
+    pointToPolygonDistance([0, 0], worldTouchS) < -9000 &&
+      pointToPolygonDistance([180, 0], worldTouchS) > 1100 &&
+      pointToPolygonDistance([0, 90], worldTouchS) > 550,
+    "worldMask touching South Pole [-170..170]x[-90..80] classifies interior/gap/NorthPole cleanly"
+  );
+  const worldTouchSHoleCW = [
+    [0, -90],
+    [-150, 0],
+    [-150, 60],
+    [-50, 60],
+    [50, 60],
+    [150, 60],
+    [150, 0],
+    [0, -90],
+  ];
+  for (const [label, hole] of [
+    ["CW", worldTouchSHoleCW],
+    ["CCW", [...worldTouchSHoleCW].reverse()],
+  ] as const) {
+    const holedS = polygon([worldTouchSRing, hole]);
+    t.ok(
+      pointToPolygonDistance([0, 0], holedS) > 7700 &&
+        pointToPolygonDistance([160, 0], holedS) < -1100 &&
+        pointToPolygonDistance([0, 75], holedS) < -590,
+      `worldMaskTouchS + big S-touch hole (${label}) anchors North Pole as exterior`
+    );
+  }
+
+  // Global mask [-170..170]x[-90..90] + 1-pole-touching >2*pi holes (CW & CCW, S-touch & N-touch) + continuity
+  for (const [label, hole] of [
+    ["CW", worldTouchSHoleCW],
+    ["CCW", [...worldTouchSHoleCW].reverse()],
+  ] as const) {
+    const gmWithSHole = polygon([globalMask90Ring, hole]);
+    t.ok(
+      Math.abs(pointToPolygonDistance([0, 0], gmWithSHole) - 7743.56) < 0.05,
+      `globalMask90+worldTouchSHole(${label}) [0,0] inside hole is ~+7743.56 km`
+    );
+    t.ok(
+      Math.abs(pointToPolygonDistance([160, 0], gmWithSHole) + 1111.95) < 0.05,
+      `globalMask90+worldTouchSHole(${label}) [160,0] solid is ~-1111.95 km`
+    );
+    t.ok(
+      Math.abs(pointToPolygonDistance([0, 75], gmWithSHole) + 596.07) < 0.05,
+      `globalMask90+worldTouchSHole(${label}) [0,75] solid is ~-596.07 km`
+    );
+  }
+  const globalMask899999Ring = [
+    [-170, -90],
+    [-60, -90],
+    [60, -90],
+    [170, -90],
+    [170, 0],
+    [170, 89.9999],
+    [60, 89.9999],
+    [-60, 89.9999],
+    [-170, 89.9999],
+    [-170, 0],
+    [-170, -90],
+  ];
+  t.ok(
+    Math.abs(
+      pointToPolygonDistance(
+        [0, 0],
+        polygon([globalMask899999Ring, [...worldTouchSHoleCW].reverse()])
+      ) -
+        pointToPolygonDistance(
+          [0, 0],
+          polygon([globalMask90Ring, [...worldTouchSHoleCW].reverse()])
+        )
+    ) < 0.1,
+    "globalMask90+worldTouchSHole(CCW) is continuous across north edge 89.9999 -> 90.0"
+  );
+
+  const worldTouchNHoleCW = [
+    [0, 90],
+    [150, 0],
+    [150, -60],
+    [50, -60],
+    [-50, -60],
+    [-150, -60],
+    [-150, 0],
+    [0, 90],
+  ];
+  for (const [label, hole] of [
+    ["CW", worldTouchNHoleCW],
+    ["CCW", [...worldTouchNHoleCW].reverse()],
+  ] as const) {
+    const gmWithNHole = polygon([globalMask90Ring, hole]);
+    t.ok(
+      Math.abs(pointToPolygonDistance([0, 0], gmWithNHole) - 7743.56) < 0.05,
+      `globalMask90+worldTouchNHole(${label}) [0,0] inside hole is ~+7743.56 km`
+    );
+    t.ok(
+      Math.abs(pointToPolygonDistance([160, 0], gmWithNHole) + 1111.95) < 0.05,
+      `globalMask90+worldTouchNHole(${label}) [160,0] solid is ~-1111.95 km`
+    );
+    t.ok(
+      Math.abs(pointToPolygonDistance([0, -75], gmWithNHole) + 596.07) < 0.05,
+      `globalMask90+worldTouchNHole(${label}) [0,-75] solid is ~-596.07 km`
+    );
+  }
+  const globalMaskMinus899999Ring = [
+    [-170, -89.9999],
+    [-60, -89.9999],
+    [60, -89.9999],
+    [170, -89.9999],
+    [170, 0],
+    [170, 90],
+    [60, 90],
+    [-60, 90],
+    [-170, 90],
+    [-170, 0],
+    [-170, -89.9999],
+  ];
+  t.ok(
+    Math.abs(
+      pointToPolygonDistance(
+        [0, 0],
+        polygon([globalMaskMinus899999Ring, [...worldTouchNHoleCW].reverse()])
+      ) -
+        pointToPolygonDistance(
+          [0, 0],
+          polygon([globalMask90Ring, [...worldTouchNHoleCW].reverse()])
+        )
+    ) < 0.1,
+    "globalMask90+worldTouchNHole(CCW) is continuous across south edge -89.9999 -> -90.0"
+  );
+
+  // CW/CCW invariance preserved for < 2*pi 1-pole-touching rings (Antarctica & overPolePoly)
+  const antarcticaCCW = [
+    [0, -90],
+    [-60, -75],
+    [-120, -75],
+    [180, -75],
+    [120, -75],
+    [60, -75],
+    [0, -90],
+  ];
+  for (const [label, ring] of [
+    ["CCW", antarcticaCCW],
+    ["CW", [...antarcticaCCW].reverse()],
+  ] as const) {
+    const ant = polygon([ring]);
+    t.ok(
+      pointToPolygonDistance([180, -85], ant) < -550 &&
+        pointToPolygonDistance([0, 0], ant) > 9000 &&
+        pointToPolygonDistance([0, 90], ant) > 18000,
+      `Antarctica (${label}) keeps <2pi CW/CCW invariance`
+    );
+  }
+  const overPoleCW = polygon([
+    [
+      [0, 45],
+      [-90, 45],
+      [180, 45],
+      [0, 45],
+    ],
+  ]);
+  t.ok(
+    pointToPolygonDistance([-90, 60], overPoleCW) < -1000 &&
+      pointToPolygonDistance([90, 60], overPoleCW) > 1000,
+    "overPolePoly CW keeps <2pi CW/CCW invariance"
+  );
+
+  t.end();
+});

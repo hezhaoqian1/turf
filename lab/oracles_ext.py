@@ -1751,7 +1751,7 @@ def _spherical_ring_angle_sum_at_pole(
 def _classify_spherical_ring(
     ring: list[list[float]],
 ) -> tuple[str, int, float | None, float | None]:
-    """Classify a simple spherical ring as ('polar', +-1, sumN, sumS), ('nonpolar', 0, ref, None), or ('bothPoles', 0, None, None)."""
+    """Classify a simple spherical ring as ('polar'|'nonpolar'|'rfc7946', interior_pole, sum_n, sum_s)."""
     sum_n = _spherical_ring_angle_sum_at_pole(1, ring)
     sum_s = _spherical_ring_angle_sum_at_pole(-1, ring)
     if sum_n is not None and sum_s is not None:
@@ -1760,10 +1760,14 @@ def _classify_spherical_ring(
             return ("polar", 1 if diff > 0.0 else -1, sum_n, sum_s)
         return ("nonpolar", 0, sum_n, sum_s)
     if sum_n is not None:
-        return ("nonpolar", 0, sum_n, None)
+        if abs(sum_n) < math.pi - 1e-12:
+            return ("nonpolar", 0, sum_n, None)
+        return ("rfc7946", 1 if sum_n > 0.0 else 0, sum_n, None)
     if sum_s is not None:
-        return ("nonpolar", 0, sum_s, None)
-    return ("bothPoles", 0, None, None)
+        if abs(sum_s) < math.pi - 1e-12:
+            return ("nonpolar", 0, None, sum_s)
+        return ("rfc7946", -1 if sum_s > 0.0 else 0, None, sum_s)
+    return ("rfc7946", 0, None, None)
 
 
 def _spherical_ring_angle_sum(
@@ -1814,31 +1818,48 @@ def _is_point_in_spherical_ring(
     plat: float,
     ring: list[list[float]],
     info: tuple[str, int, float | None, float | None] | None = None,
-    hole_pole_context: int | None = None,
+    outer_info: tuple[str, int, float | None, float | None] | None = None,
 ) -> bool:
     """Exact spherical point-in-ring test on S^2 matching great-circle geodesic edges."""
     if len(ring) < 4:
         return False
     ring_info = _classify_spherical_ring(ring) if info is None else info
-    kind, interior_pole, sum_a, sum_b = ring_info
+    kind, interior_pole, sum_n, sum_s = ring_info
     total = _spherical_ring_angle_sum(plon, plat, ring)
     if kind == "polar":
-        if hole_pole_context == 0:
-            abs_sum = abs(total)
-            if abs(abs_sum - math.pi) <= 1e-12:
-                return total > 0.0
-            return abs_sum > math.pi
-        target_pole = interior_pole if hole_pole_context is None else hole_pole_context
-        ref_sum = sum_a if target_pole == 1 else sum_b
+        if outer_info is not None:
+            target_pole = 0 if outer_info[0] == "nonpolar" else outer_info[1]
+            if target_pole == 0:
+                abs_sum = abs(total)
+                if abs(abs_sum - math.pi) <= 1e-12:
+                    return total < 0.0
+                return abs_sum > math.pi
+            ref_sum = sum_n if target_pole == 1 else sum_s
+            assert ref_sum is not None
+            return abs(total - ref_sum) < math.pi
+        ref_sum = sum_n if interior_pole == 1 else sum_s
         assert ref_sum is not None
         return abs(total - ref_sum) < math.pi
     if kind == "nonpolar":
-        assert sum_a is not None
-        return abs(total - sum_a) > math.pi
-    abs_sum = abs(total)
-    if abs(abs_sum - math.pi) <= 1e-12:
-        return total > 0.0
-    return abs_sum > math.pi
+        ext_sum = sum_n if sum_n is not None else sum_s
+        assert ext_sum is not None
+        return abs(total - ext_sum) > math.pi
+    if outer_info is not None:
+        outer_interior_pole = 0 if outer_info[0] == "nonpolar" else outer_info[1]
+        if sum_n is not None:
+            return (
+                abs(total - sum_n) < math.pi
+                if outer_interior_pole == 1
+                else abs(total - sum_n) > math.pi
+            )
+        if sum_s is not None:
+            return (
+                abs(total - sum_s) < math.pi
+                if outer_interior_pole == -1
+                else abs(total - sum_s) > math.pi
+            )
+        return total < 0.0
+    return total > 0.0
 
 
 def _is_point_in_spherical_single_polygon(
@@ -1847,11 +1868,10 @@ def _is_point_in_spherical_single_polygon(
     if not rings:
         return False
     outer_info = _classify_spherical_ring(rings[0])
-    if not _is_point_in_spherical_ring(plon, plat, rings[0], outer_info, hole_pole_context=None):
+    if not _is_point_in_spherical_ring(plon, plat, rings[0], outer_info, outer_info=None):
         return False
-    hole_ctx = outer_info[1] if outer_info[0] == "polar" else 0
     for hole in rings[1:]:
-        if _is_point_in_spherical_ring(plon, plat, hole, None, hole_pole_context=hole_ctx):
+        if _is_point_in_spherical_ring(plon, plat, hole, None, outer_info=outer_info):
             return False
     return True
 

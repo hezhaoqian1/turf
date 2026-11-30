@@ -326,7 +326,10 @@ type SphericalRingInfo =
       readonly exteriorRefSum: number;
     }
   | {
-      readonly kind: "bothPoles";
+      readonly kind: "rfc7946";
+      readonly interiorPole: 1 | -1 | 0;
+      readonly sumN: number | null;
+      readonly sumS: number | null;
     };
 
 // Exact local-ENU angle sum evaluated at exact North (+1) or South (-1) pole via
@@ -383,8 +386,13 @@ function sphericalRingAngleSumAtPole(
 // Classifies a simple spherical ring by evaluating S(N) and S(S).
 // On S^2 \ R, S(P) = +A_right/2 on the left of R and -A_left/2 on the right, so the two
 // components always differ by exactly 2*pi regardless of ring area (0 < A < 4*pi).
-// A polar ring separates N and S (|S(N) - S(S)| = 2*pi); a non-polar ring leaves both
-// poles in the same exterior component (|S(N) - S(S)| = 0).
+// - Neither pole touched: polar separates N and S (|S(N) - S(S)| > pi); non-polar leaves
+//   both poles in the same exterior component.
+// - One pole touched: if |S(P_free)| < pi - 1e-12, P_free lies strictly in the > 2*pi
+//   component and is unambiguously exterior (both CW & CCW < 2*pi rings); otherwise
+//   P_free lies in the <= 2*pi component (enclosing P_free or > 2*pi mask excluding P_free),
+//   resolved by RFC 7946 right-hand rule.
+// - Both poles touched: resolved by RFC 7946 right-hand rule (supports both < 2*pi and > 2*pi).
 function classifySphericalRing(ring: Position[]): SphericalRingInfo {
   const sumN = sphericalRingAngleSumAtPole(1, ring);
   const sumS = sphericalRingAngleSumAtPole(-1, ring);
@@ -404,18 +412,39 @@ function classifySphericalRing(ring: Position[]): SphericalRingInfo {
     };
   }
   if (sumN !== null) {
+    if (Math.abs(sumN) < Math.PI - 1e-12) {
+      return {
+        kind: "nonpolar",
+        exteriorRefSum: sumN,
+      };
+    }
     return {
-      kind: "nonpolar",
-      exteriorRefSum: sumN,
+      kind: "rfc7946",
+      interiorPole: sumN > 0 ? 1 : 0,
+      sumN,
+      sumS: null,
     };
   }
   if (sumS !== null) {
+    if (Math.abs(sumS) < Math.PI - 1e-12) {
+      return {
+        kind: "nonpolar",
+        exteriorRefSum: sumS,
+      };
+    }
     return {
-      kind: "nonpolar",
-      exteriorRefSum: sumS,
+      kind: "rfc7946",
+      interiorPole: sumS > 0 ? -1 : 0,
+      sumN: null,
+      sumS,
     };
   }
-  return { kind: "bothPoles" };
+  return {
+    kind: "rfc7946",
+    interiorPole: 0,
+    sumN: null,
+    sumS: null,
+  };
 }
 
 // Exact Gauss-Bonnet half-solid-angle sum in the local ENU frame at pt:
@@ -474,42 +503,62 @@ function sphericalRingAngleSum(pt: Position, ring: Position[]): number {
 }
 
 // Exact spherical point-in-ring test on S^2 matching great-circle geodesic edges.
-// - Non-polar rings (both < 2*pi and > 2*pi world masks, CW or CCW): interior is the
-//   component opposite the exterior reference pole (|S(pt) - S(refPole)| > pi).
-// - Polar outer rings (holePoleContext === null): RFC 7946 right-hand rule (left side,
-//   containing interiorPole, continuous across the equator with zero tie-break cliff).
-// - Polar holes inside a polar outer ring (holePoleContext === +-1): cuts out the
-//   outer-enclosed pole side regardless of hole winding.
+// - Non-polar rings (including < 2*pi 1-pole-touched rings where P_free is in the > 2*pi
+//   exterior): interior is opposite exteriorRefSum (|S(pt) - exteriorRefSum| > pi), CW/CCW invariant.
+// - Polar outer rings (outerInfo === null): RFC 7946 right-hand rule (left side, containing
+//   interiorPole, continuous across the equator with zero tie-break cliff).
+// - Polar holes inside an outer enclosing a pole: cuts out the outer-enclosed pole side
+//   regardless of hole winding.
+// - Pole-touching rfc7946 rings (1 pole touched with |S(P_free)| >= pi - 1e-12, or both poles
+//   touched): outer uses RFC 7946 CCW left side (S > 0); 1-pole-touched holes use
+//   outerInteriorPole to choose the free-pole side iff the outer strictly encloses it (CW/CCW
+//   invariant), while both-poles-touched holes use RFC 7946 CW right side (S < 0).
 function isPointInSphericalRing(
   pt: Position,
   ring: Position[],
   info: SphericalRingInfo,
-  holePoleContext: 1 | -1 | 0 | null = null
+  outerInfo: SphericalRingInfo | null = null
 ): boolean {
   if (ring.length < 4) {
     return false;
   }
   const sum = sphericalRingAngleSum(pt, ring);
   if (info.kind === "polar") {
-    if (holePoleContext === 0) {
-      const absSum = Math.abs(sum);
-      if (Math.abs(absSum - Math.PI) <= 1e-12) {
-        return sum > 0;
+    if (outerInfo !== null) {
+      const targetPole =
+        outerInfo.kind === "nonpolar" ? 0 : outerInfo.interiorPole;
+      if (targetPole === 0) {
+        const absSum = Math.abs(sum);
+        if (Math.abs(absSum - Math.PI) <= 1e-12) {
+          return sum < 0;
+        }
+        return absSum > Math.PI;
       }
-      return absSum > Math.PI;
+      const refSum = targetPole === 1 ? info.sumN : info.sumS;
+      return Math.abs(sum - refSum) < Math.PI;
     }
-    const targetPole = holePoleContext ?? info.interiorPole;
-    const refSum = targetPole === 1 ? info.sumN : info.sumS;
+    const refSum = info.interiorPole === 1 ? info.sumN : info.sumS;
     return Math.abs(sum - refSum) < Math.PI;
   }
   if (info.kind === "nonpolar") {
     return Math.abs(sum - info.exteriorRefSum) > Math.PI;
   }
-  const absSum = Math.abs(sum);
-  if (Math.abs(absSum - Math.PI) <= 1e-12) {
-    return sum > 0;
+  if (outerInfo !== null) {
+    const outerInteriorPole =
+      outerInfo.kind === "nonpolar" ? 0 : outerInfo.interiorPole;
+    if (info.sumN !== null) {
+      return outerInteriorPole === 1
+        ? Math.abs(sum - info.sumN) < Math.PI
+        : Math.abs(sum - info.sumN) > Math.PI;
+    }
+    if (info.sumS !== null) {
+      return outerInteriorPole === -1
+        ? Math.abs(sum - info.sumS) < Math.PI
+        : Math.abs(sum - info.sumS) > Math.PI;
+    }
+    return sum < 0;
   }
-  return absSum > Math.PI;
+  return sum > 0;
 }
 
 function singleRingDistance(
@@ -520,7 +569,7 @@ function singleRingDistance(
   planarBBox: BBox | undefined,
   planarAm: { minX: number; maxX: number } | null,
   sphericalInfo: SphericalRingInfo | null,
-  holePoleContext: 1 | -1 | 0 | null
+  outerSphericalInfo: SphericalRingInfo | null
 ): number {
   let linePt = pt;
   let lineGeom: Polygon = { type: "Polygon", coordinates: [ring] };
@@ -566,7 +615,7 @@ function singleRingDistance(
 
   if (method === "geodesic") {
     const info = sphericalInfo ?? classifySphericalRing(ring);
-    return isPointInSphericalRing(pt, ring, info, holePoleContext)
+    return isPointInSphericalRing(pt, ring, info, outerSphericalInfo)
       ? -minDistance
       : minDistance;
   }
@@ -601,10 +650,6 @@ function polygonRingsDistance(
   if (rings.length === 1 || exteriorDistance >= 0) {
     return normalizeZero(exteriorDistance);
   }
-  const holePoleContext: 1 | -1 | 0 =
-    outerSphericalInfo !== null && outerSphericalInfo.kind === "polar"
-      ? outerSphericalInfo.interiorPole
-      : 0;
   // Point is strictly inside the exterior ring (exteriorDistance < 0).
   let insideAnyHole = false;
   let minInsideHoleDist = Infinity;
@@ -618,7 +663,7 @@ function polygonRingsDistance(
       planarBBox,
       planarAm,
       null,
-      holePoleContext
+      outerSphericalInfo
     );
     if (holeDistance === 0) {
       return 0;
