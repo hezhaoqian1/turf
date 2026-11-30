@@ -52,7 +52,8 @@ function polygonize<T extends LineString | MultiLineString>(
 
   // 4. Assign Holes to Shells
   holes.forEach((hole) => {
-    if (EdgeRing.findEdgeRingContaining(hole, shells)) shells.push(hole);
+    const shell = EdgeRing.findEdgeRingContaining(hole, shells);
+    if (shell) shell.addHole(hole);
   });
 
   // 5. EdgeRings to Polygons

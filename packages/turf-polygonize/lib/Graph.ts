@@ -1,7 +1,8 @@
 import { Node } from "./Node.js";
 import { Edge } from "./Edge.js";
 import { EdgeRing } from "./EdgeRing.js";
-import { flattenEach, coordReduce } from "@turf/meta";
+import { coordinatesEqual } from "./util.js";
+import { flattenEach } from "@turf/meta";
 import { featureOf } from "@turf/invariant";
 import {
   FeatureCollection,
@@ -9,7 +10,75 @@ import {
   MultiLineString,
   Feature,
 } from "geojson";
-import { AllGeoJSON } from "@turf/helpers";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validateAndNormalizeCoord(coord: unknown): number[] {
+  if (!Array.isArray(coord) || coord.length < 2) {
+    throw new Error("Coordinates must be an array of at least two numbers");
+  }
+  const out = new Array<number>(coord.length);
+  for (let i = 0; i < coord.length; i++) {
+    if (!(i in coord)) {
+      throw new Error("Coordinates must not contain empty slots");
+    }
+    const v = coord[i];
+    if (typeof v !== "number" || !Number.isFinite(v)) {
+      throw new Error("Coordinates must contain finite numbers");
+    }
+    out[i] = v === 0 ? 0 : v;
+  }
+  return out;
+}
+
+function validateGeometry(geometry: unknown): void {
+  if (!isRecord(geometry)) {
+    throw new Error(
+      "Invalid input to Graph::fromGeoJson, Feature with geometry required"
+    );
+  }
+  const type = geometry.type;
+  if (type === "LineString") {
+    if (!Array.isArray(geometry.coordinates)) {
+      throw new Error("Invalid LineString: coordinates must be an array");
+    }
+    return;
+  }
+  if (type === "MultiLineString") {
+    const coords = geometry.coordinates;
+    if (!Array.isArray(coords)) {
+      throw new Error("Invalid MultiLineString: coordinates must be an array");
+    }
+    for (let i = 0; i < coords.length; i++) {
+      if (!(i in coords) || !Array.isArray(coords[i])) {
+        throw new Error("Invalid MultiLineString: each line must be an array");
+      }
+    }
+    return;
+  }
+  if (type === "GeometryCollection") {
+    const geometries = geometry.geometries;
+    if (!Array.isArray(geometries)) {
+      throw new Error(
+        "Invalid GeometryCollection: geometries must be an array"
+      );
+    }
+    for (let i = 0; i < geometries.length; i++) {
+      if (!(i in geometries)) {
+        throw new Error(
+          "Invalid GeometryCollection: geometries must not contain empty slots"
+        );
+      }
+      validateGeometry(geometries[i]);
+    }
+    return;
+  }
+  throw new Error(
+    `Invalid input to Graph::fromGeoJson: must be a LineString, given ${String(type)}`
+  );
+}
 
 /**
  * Validates the geoJson.
@@ -17,19 +86,49 @@ import { AllGeoJSON } from "@turf/helpers";
  * @param {GeoJSON} geoJson - input geoJson.
  * @throws {Error} if geoJson is invalid.
  */
-function validateGeoJson(geoJson: AllGeoJSON) {
-  if (!geoJson) throw new Error("No geojson passed");
+function validateGeoJson(geoJson: unknown): void {
+  if (!isRecord(geoJson)) throw new Error("No geojson passed");
 
+  const type = geoJson.type;
   if (
-    geoJson.type !== "FeatureCollection" &&
-    geoJson.type !== "GeometryCollection" &&
-    geoJson.type !== "MultiLineString" &&
-    geoJson.type !== "LineString" &&
-    geoJson.type !== "Feature"
-  )
+    type !== "FeatureCollection" &&
+    type !== "GeometryCollection" &&
+    type !== "MultiLineString" &&
+    type !== "LineString" &&
+    type !== "Feature"
+  ) {
     throw new Error(
-      `Invalid input type '${geoJson.type}'. Geojson must be FeatureCollection, GeometryCollection, LineString, MultiLineString or Feature`
+      `Invalid input type '${String(type)}'. Geojson must be FeatureCollection, GeometryCollection, LineString, MultiLineString or Feature`
     );
+  }
+
+  if (type === "FeatureCollection") {
+    const features = geoJson.features;
+    if (!Array.isArray(features)) {
+      throw new Error("Invalid FeatureCollection: features must be an array");
+    }
+    for (let i = 0; i < features.length; i++) {
+      if (!(i in features) || !isRecord(features[i])) {
+        throw new Error(
+          "Invalid input to Graph::fromGeoJson, Feature with geometry required"
+        );
+      }
+      if (features[i].type !== "Feature") {
+        throw new Error(
+          "Invalid input to Graph::fromGeoJson, Feature with geometry required"
+        );
+      }
+      validateGeometry(features[i].geometry);
+    }
+    return;
+  }
+
+  if (type === "Feature") {
+    validateGeometry(geoJson.geometry);
+    return;
+  }
+
+  validateGeometry(geoJson);
 }
 
 /**
@@ -65,16 +164,22 @@ class Graph {
     const graph = new Graph();
     flattenEach(geoJson, (feature) => {
       featureOf(feature, "LineString", "Graph::fromGeoJson");
-      // When a LineString if formed by many segments, split them
-      coordReduce<number[]>(feature, (prev, cur) => {
-        if (prev) {
+      // When a LineString is formed by many segments, split them
+      const coords = feature.geometry.coordinates;
+      let prev: number[] | undefined;
+      for (let i = 0; i < coords.length; i++) {
+        if (!(i in coords)) {
+          throw new Error("Coordinates must not contain empty slots");
+        }
+        const cur = validateAndNormalizeCoord(coords[i]);
+        if (prev !== undefined && !coordinatesEqual(prev, cur)) {
           const start = graph.getNode(prev),
             end = graph.getNode(cur);
 
           graph.addEdge(start, end);
         }
-        return cur;
-      });
+        prev = cur;
+      }
     });
 
     return graph;
@@ -87,20 +192,23 @@ class Graph {
    * @returns {Node} - The created or stored node
    */
   getNode(coordinates: number[]) {
-    let node = this.nodes.get(coordinates[0])?.get(coordinates[1]);
+    const x = coordinates[0] === 0 ? 0 : coordinates[0];
+    const y = coordinates[1] === 0 ? 0 : coordinates[1];
+    const existing = this.nodes.get(x)?.get(y);
 
-    if (node == null) {
-      const node = new Node(this.nodeId++, coordinates);
-      let byLat = this.nodes.get(coordinates[0]);
+    if (existing == null) {
+      const cloned = coordinates.map((v) => (v === 0 ? 0 : v));
+      const node = new Node(this.nodeId++, cloned);
+      let byLat = this.nodes.get(x);
       if (byLat == null) {
         byLat = new Map();
-        this.nodes.set(coordinates[0], byLat);
+        this.nodes.set(x, byLat);
       }
-      byLat.set(coordinates[1], node);
+      byLat.set(y, node);
       return node;
     }
 
-    return node;
+    return existing;
   }
 
   /**
@@ -112,6 +220,10 @@ class Graph {
    * @param {Node} to - Node which ends the Edge
    */
   addEdge(from: Node, to: Node) {
+    // Ignore zero-length self-loops
+    if (from === to) {
+      return;
+    }
     // Note: Avoid creating duplicate Edges (#3045). This is done before the Edge constructor call, which modifies the Nodes that are passed in.
     if (this.edges.get(from)?.has(to)) {
       return;
@@ -141,22 +253,47 @@ class Graph {
    * Removes Dangle Nodes (nodes with grade 1).
    */
   deleteDangles() {
-    this._forEachNode((node) => this._removeIfDangle(node));
+    const stack: Node[] = [];
+    this._forEachNode((node) => {
+      if (node.innerEdges.length <= 1) {
+        stack.push(node);
+      }
+    });
+    this._processDangleStack(stack);
   }
 
   /**
    * Check if node is dangle, if so, remove it.
    *
-   * It calls itself recursively, removing a dangling node might cause another dangling node
+   * Removes dangling nodes iteratively to avoid call-stack overflow on long chains.
    *
    * @param {Node} node - Node to check if it's a dangle
    */
   _removeIfDangle(node: Node) {
     // As edges are directed and symetrical, we count only innerEdges
     if (node.innerEdges.length <= 1) {
-      const outerNodes = node.getOuterEdges().map((e) => e.to);
-      this.removeNode(node);
-      outerNodes.forEach((n) => this._removeIfDangle(n));
+      this._processDangleStack([node]);
+    }
+  }
+
+  private _processDangleStack(stack: Node[]) {
+    while (stack.length > 0) {
+      const node = stack.pop()!;
+      if (
+        this.nodes.get(node.coordinates[0])?.get(node.coordinates[1]) !== node
+      ) {
+        continue;
+      }
+      if (node.innerEdges.length <= 1) {
+        const neighbors = node.innerEdges.map((e) => e.from);
+        this.removeNode(node);
+        for (let i = 0; i < neighbors.length; i++) {
+          const neighbor = neighbors[i];
+          if (neighbor.innerEdges.length <= 1) {
+            stack.push(neighbor);
+          }
+        }
+      }
     }
   }
 
@@ -172,12 +309,17 @@ class Graph {
     this._findLabeledEdgeRings();
 
     // Cut-edges (bridges) are edges where both edges have the same label
+    const cutEdges: Edge[] = [];
     this._forEachEdge((edge) => {
       if (edge.label === edge.symetric!.label) {
-        this.removeEdge(edge.symetric!);
-        this.removeEdge(edge);
+        cutEdges.push(edge);
       }
     });
+    for (let i = 0; i < cutEdges.length; i++) {
+      const edge = cutEdges[i];
+      this.removeEdge(edge.symetric!);
+      this.removeEdge(edge);
+    }
   }
 
   /**
@@ -225,7 +367,7 @@ class Graph {
 
       if (sym!.label === label) inDE = sym;
 
-      if (!outDE || !inDE)
+      if (!outDE && !inDE)
         // This edge is not in edgering
         continue;
 
@@ -309,16 +451,22 @@ class Graph {
    * @returns {Node[]} - intersection nodes
    */
   _findIntersectionNodes(startEdge: Edge) {
-    const intersectionNodes = [];
+    const intersectionNodes: Node[] = [];
+    const seen = new Set<Node>();
     let edge = startEdge;
     do {
-      // getDegree
-      let degree = 0;
-      edge.from.getOuterEdges().forEach((e) => {
-        if (e.label === startEdge.label) ++degree;
-      });
+      if (!seen.has(edge.from)) {
+        // getDegree
+        let degree = 0;
+        edge.from.getOuterEdges().forEach((e) => {
+          if (e.label === startEdge.label) ++degree;
+        });
 
-      if (degree > 1) intersectionNodes.push(edge.from);
+        if (degree > 1) {
+          seen.add(edge.from);
+          intersectionNodes.push(edge.from);
+        }
+      }
 
       edge = edge.next!;
     } while (!startEdge.isEqual(edge));
@@ -354,7 +502,13 @@ class Graph {
   removeNode(node: Node) {
     node.getOuterEdges().forEach((edge) => this.removeEdge(edge));
     node.innerEdges.forEach((edge) => this.removeEdge(edge));
-    this.nodes.get(node.coordinates[0])?.delete(node.coordinates[1]);
+    const byLat = this.nodes.get(node.coordinates[0]);
+    if (byLat) {
+      byLat.delete(node.coordinates[1]);
+      if (byLat.size === 0) {
+        this.nodes.delete(node.coordinates[0]);
+      }
+    }
   }
 
   /**
@@ -363,7 +517,13 @@ class Graph {
    * @param {Edge} edge - Edge to be removed
    */
   removeEdge(edge: Edge) {
-    this.edges.get(edge.from)?.delete(edge.to);
+    const toMap = this.edges.get(edge.from);
+    if (toMap) {
+      toMap.delete(edge.to);
+      if (toMap.size === 0) {
+        this.edges.delete(edge.from);
+      }
+    }
     edge.deleteEdge();
   }
 

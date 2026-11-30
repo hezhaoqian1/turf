@@ -5,8 +5,18 @@ import { fileURLToPath } from "url";
 import { loadJsonFileSync } from "load-json-file";
 import { writeJsonFileSync } from "write-json-file";
 import { featureEach } from "@turf/meta";
-import { featureCollection, lineString } from "@turf/helpers";
+import {
+  feature,
+  featureCollection,
+  geometryCollection,
+  lineString,
+  multiLineString,
+  point,
+} from "@turf/helpers";
+import type { Feature, Polygon, Position } from "geojson";
 import { polygonize } from "./index.js";
+import { EdgeRing } from "./lib/EdgeRing.js";
+import { Graph } from "./lib/Graph.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -122,3 +132,536 @@ function colorize(feature, color = "#F00", width = 6) {
   feature.properties["stroke-width"] = width;
   return feature;
 }
+
+function squareCoords(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number
+): Position[] {
+  return [
+    [x0, y0],
+    [x1, y0],
+    [x1, y1],
+    [x0, y1],
+    [x0, y0],
+  ];
+}
+
+function ringArea2D(ring: Position[]): number {
+  const x0 = ring[0][0];
+  const y0 = ring[0][1];
+  let sum = 0;
+  for (let i = 0; i < ring.length - 1; i++) {
+    sum +=
+      (ring[i][0] - x0) * (ring[i + 1][1] - y0) -
+      (ring[i + 1][0] - x0) * (ring[i][1] - y0);
+  }
+  return Math.abs(sum) / 2;
+}
+
+function polygonArea2D(poly: Feature<Polygon>): number {
+  const rings = poly.geometry.coordinates;
+  let area = ringArea2D(rings[0]);
+  for (let i = 1; i < rings.length; i++) {
+    area -= ringArea2D(rings[i]);
+  }
+  return area;
+}
+
+function buildManualRing(coords: Position[]): EdgeRing {
+  const graph = new Graph();
+  const ring = new EdgeRing();
+  for (let i = 0; i < coords.length - 1; i++) {
+    const from = graph.getNode(coords[i]);
+    const to = graph.getNode(coords[i + 1]);
+    graph.addEdge(from, to);
+    const edge = from.getOuterEdges().find((e) => e.to === to)!;
+    ring.push(edge);
+  }
+  return ring;
+}
+
+test("turf-polygonize -- holes attached to shells", (t) => {
+  // Concentric 2 squares: outer shell with 1 hole (64) + inner square (36)
+  const two = polygonize(
+    featureCollection([
+      lineString(squareCoords(0, 0, 10, 10)),
+      lineString(squareCoords(2, 2, 8, 8)),
+    ])
+  );
+  t.equal(two.features.length, 2, "2 concentric squares yield 2 polygons");
+  t.deepEqual(
+    two.features.map((f) => f.geometry.coordinates.length - 1).sort(),
+    [0, 1],
+    "outer polygon has 1 hole and inner polygon has 0 holes"
+  );
+  const twoAreas = two.features.map(polygonArea2D).sort((a, b) => a - b);
+  t.ok(
+    Math.abs(twoAreas[0] - 36) < 1e-9 && Math.abs(twoAreas[1] - 64) < 1e-9,
+    "areas match 36 and 64"
+  );
+
+  // Concentric 3 squares: outer w/ hole (36) + middle w/ hole (48) + inner (16)
+  const three = polygonize(
+    featureCollection([
+      lineString(squareCoords(0, 0, 10, 10)),
+      lineString(squareCoords(1, 1, 9, 9)),
+      lineString(squareCoords(3, 3, 7, 7)),
+    ])
+  );
+  t.equal(three.features.length, 3, "3 concentric squares yield 3 polygons");
+  t.deepEqual(
+    three.features.map((f) => f.geometry.coordinates.length - 1).sort(),
+    [0, 1, 1],
+    "outer and middle shells each get 1 hole"
+  );
+  const threeTotal = three.features.reduce((s, f) => s + polygonArea2D(f), 0);
+  t.ok(Math.abs(threeTotal - 100) < 1e-9, "total area equals 100");
+
+  // Outer with 2 disjoint holes
+  const twoHoles = polygonize(
+    featureCollection([
+      lineString(squareCoords(0, 0, 20, 10)),
+      lineString(squareCoords(2, 2, 8, 8)),
+      lineString(squareCoords(12, 2, 18, 8)),
+    ])
+  );
+  t.equal(twoHoles.features.length, 3, "outer + 2 inner yield 3 polygons");
+  t.deepEqual(
+    twoHoles.features.map((f) => f.geometry.coordinates.length - 1).sort(),
+    [0, 0, 2],
+    "outer polygon attaches both disjoint holes"
+  );
+
+  // Bridge connecting outer shell to inner hole is removed cleanly
+  const bridged = polygonize(
+    featureCollection([
+      lineString(squareCoords(0, 0, 10, 10)),
+      lineString(squareCoords(2, 2, 8, 8)),
+      lineString([
+        [0, 0],
+        [2, 2],
+      ]),
+    ])
+  );
+  t.equal(bridged.features.length, 2, "bridge between outer and inner removed");
+  t.deepEqual(
+    bridged.features.map((f) => f.geometry.coordinates.length - 1).sort(),
+    [0, 1],
+    "bridged outer shell still attaches inner hole"
+  );
+
+  // MultiLineString with 2 concentric rings
+  const mls = polygonize(
+    multiLineString([squareCoords(0, 0, 10, 10), squareCoords(2, 2, 8, 8)])
+  );
+  t.equal(mls.features.length, 2, "MultiLineString concentric yields 2 polys");
+  t.end();
+});
+
+test("turf-polygonize -- vertex-touching faces and pinched holes", (t) => {
+  // Two triangles touching at apex (5, 10)
+  const apex = polygonize(
+    featureCollection([
+      lineString([
+        [0, 0],
+        [4, 0],
+        [5, 10],
+        [0, 0],
+      ]),
+      lineString([
+        [5, 10],
+        [6, 0],
+        [10, 0],
+        [5, 10],
+      ]),
+    ])
+  );
+  t.equal(
+    apex.features.length,
+    2,
+    "two apex-touching triangles yield 2 polygons (no phantom figure-8)"
+  );
+  const apexArea = apex.features.reduce((s, f) => s + polygonArea2D(f), 0);
+  t.ok(Math.abs(apexArea - 40) < 1e-9, "apex-touching total area is 40");
+
+  // Hole touching outer shell at 1 vertex (0, 0)
+  const touched = polygonize(
+    featureCollection([
+      lineString(squareCoords(0, 0, 10, 10)),
+      lineString([
+        [0, 0],
+        [4, 2],
+        [2, 4],
+        [0, 0],
+      ]),
+    ])
+  );
+  t.equal(touched.features.length, 2, "pinched hole yields 2 polygons");
+  const outer = touched.features.find(
+    (f) => f.geometry.coordinates.length === 2
+  );
+  t.ok(outer, "outer shell has 1 separate hole ring");
+  t.deepEqual(
+    outer?.geometry.coordinates.map((r) => r.length),
+    [5, 4],
+    "outer and hole rings are minimal (not fused 8-vertex ring)"
+  );
+
+  // Two holes touching each other at (5, 5) inside outer shell
+  const touchingHoles = polygonize(
+    featureCollection([
+      lineString(squareCoords(0, 0, 10, 10)),
+      lineString(squareCoords(2, 2, 5, 5)),
+      lineString(squareCoords(5, 5, 8, 8)),
+    ])
+  );
+  t.equal(touchingHoles.features.length, 3, "two touching holes yield 3 polys");
+  const outer2 = touchingHoles.features.find(
+    (f) => f.geometry.coordinates.length === 3
+  );
+  t.ok(outer2, "outer shell has 2 separate minimal hole rings");
+  t.deepEqual(
+    outer2?.geometry.coordinates.map((r) => r.length),
+    [5, 5, 5],
+    "each ring has 5 positions"
+  );
+
+  // Three triangles meeting at single vertex (degree 6)
+  const fan = polygonize(
+    featureCollection([
+      lineString([
+        [0, 0],
+        [2, 0],
+        [5, 10],
+        [0, 0],
+      ]),
+      lineString([
+        [4, 0],
+        [6, 0],
+        [5, 10],
+        [4, 0],
+      ]),
+      lineString([
+        [8, 0],
+        [10, 0],
+        [5, 10],
+        [8, 0],
+      ]),
+    ])
+  );
+  t.equal(fan.features.length, 3, "3 triangles at apex yield 3 polygons");
+  t.end();
+});
+
+test("turf-polygonize -- consecutive duplicate coordinates and ring validity", (t) => {
+  const dupVertex = polygonize(
+    lineString([
+      [0, 0],
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+      [0, 0],
+    ])
+  );
+  t.equal(dupVertex.features.length, 1, "consecutive dup vertex ignored");
+  t.ok(
+    Math.abs(polygonArea2D(dupVertex.features[0]) - 100) < 1e-9,
+    "square area is 100"
+  );
+
+  const zeroSeg = polygonize(
+    lineString([
+      [0, 0],
+      [0, 0],
+    ])
+  );
+  t.equal(zeroSeg.features.length, 0, "zero-length segment yields 0 polygons");
+
+  const collinear = polygonize(
+    lineString([
+      [0, 0],
+      [5, 5],
+      [10, 10],
+      [0, 0],
+    ])
+  );
+  t.equal(
+    collinear.features.length,
+    0,
+    "zero-area collinear cycle rejected by EdgeRing.isValid"
+  );
+
+  t.equal(new EdgeRing().isValid(), false, "empty EdgeRing is invalid");
+  t.end();
+});
+
+test("turf-polygonize -- concave shell hole assignment and shared vertices", (t) => {
+  const giantShell = buildManualRing([
+    [-10, -10],
+    [-10, 20],
+    [20, 20],
+    [20, -10],
+    [-10, -10],
+  ]);
+  const uShell = buildManualRing([
+    [0, 0],
+    [0, 10],
+    [3, 10],
+    [3, 2],
+    [7, 2],
+    [7, 10],
+    [10, 10],
+    [10, 0],
+    [0, 0],
+  ]);
+  const holeInBay = buildManualRing([
+    [3, 4],
+    [6, 4],
+    [6, 8],
+    [3, 8],
+    [3, 4],
+  ]);
+  t.equal(
+    EdgeRing.findEdgeRingContaining(holeInBay, [giantShell, uShell]),
+    giantShell,
+    "hole in concave U-bay assigned to giantShell ([giant, u] order)"
+  );
+  t.equal(
+    EdgeRing.findEdgeRingContaining(holeInBay, [uShell, giantShell]),
+    giantShell,
+    "hole in concave U-bay assigned to giantShell ([u, giant] order)"
+  );
+
+  // Hole sharing all 3 vertices with outer hexagon shell
+  const hexShell = buildManualRing([
+    [0, 0],
+    [2, 6],
+    [5, 10],
+    [8, 6],
+    [10, 0],
+    [5, -2],
+    [0, 0],
+  ]);
+  const triHole = buildManualRing([
+    [0, 0],
+    [10, 0],
+    [5, 10],
+    [0, 0],
+  ]);
+  t.equal(
+    EdgeRing.findEdgeRingContaining(triHole, [hexShell]),
+    hexShell,
+    "hole sharing all vertices with shell still matches containing shell"
+  );
+
+  // Full polygonize: concave C-shape + square inside its bay inside [0..20]
+  const bay = polygonize(
+    featureCollection([
+      lineString(squareCoords(0, 0, 20, 20)),
+      lineString([
+        [2, 2],
+        [18, 2],
+        [18, 5],
+        [5, 5],
+        [5, 15],
+        [18, 15],
+        [18, 18],
+        [2, 18],
+        [2, 2],
+      ]),
+      lineString(squareCoords(8, 8, 14, 12)),
+    ])
+  );
+  t.equal(bay.features.length, 3, "outer box + C-shape + bay square = 3 polys");
+  t.deepEqual(
+    bay.features.map((f) => f.geometry.coordinates.length - 1).sort(),
+    [0, 0, 2],
+    "both C-shape and bay square are holes of outer box (not of C-shape)"
+  );
+
+  // High-offset tiny nested squares (float64 origin-shift precision)
+  const tiny = polygonize(
+    featureCollection([
+      lineString(squareCoords(100, 50, 100 + 1e-6, 50 + 1e-6)),
+      lineString(squareCoords(100 + 2e-7, 50 + 2e-7, 100 + 8e-7, 50 + 8e-7)),
+    ])
+  );
+  t.equal(tiny.features.length, 2, "high-offset tiny nested squares = 2 polys");
+  t.deepEqual(
+    tiny.features.map((f) => f.geometry.coordinates.length - 1).sort(),
+    [0, 1],
+    "high-offset tiny nested squares attach hole cleanly"
+  );
+  t.end();
+});
+
+test("turf-polygonize -- long open polylines without stack overflow", (t) => {
+  const longCoords: Position[] = [];
+  for (let i = 0; i <= 25000; i++) {
+    longCoords.push([i * 0.001, 0]);
+  }
+  const empty = polygonize(lineString(longCoords));
+  t.equal(empty.features.length, 0, "25,000-segment open polyline -> 0 polys");
+
+  const tail: Position[] = [];
+  for (let i = 0; i <= 20000; i++) {
+    tail.push([10 + i * 0.001, 0]);
+  }
+  const withTail = polygonize(
+    featureCollection([
+      lineString([
+        [0, 0],
+        [10, 0],
+        [5, 10],
+        [0, 0],
+      ]),
+      lineString(tail),
+    ])
+  );
+  t.equal(
+    withTail.features.length,
+    1,
+    "triangle with 20,000-segment dangle tail still yields 1 triangle"
+  );
+  t.end();
+});
+
+test("turf-polygonize -- validation, non-finite coords, -0, and no aliasing", (t) => {
+  const callBad = (val: unknown) => () =>
+    polygonize(val as unknown as Parameters<typeof polygonize>[0]);
+
+  t.throws(
+    callBad(
+      lineString([
+        [0, 0],
+        [NaN, 0],
+        [1, 1],
+        [0, 0],
+      ])
+    ),
+    /finite/i,
+    "rejects NaN coordinate"
+  );
+  t.throws(
+    callBad(
+      lineString([
+        [0, 0],
+        [Infinity, 0],
+        [1, 1],
+        [0, 0],
+      ])
+    ),
+    /finite/i,
+    "rejects Infinity coordinate"
+  );
+  t.throws(
+    callBad(
+      lineString([
+        [0, 0],
+        [-Infinity, 0],
+        [1, 1],
+        [0, 0],
+      ])
+    ),
+    /finite/i,
+    "rejects -Infinity coordinate"
+  );
+  t.throws(
+    callBad({ type: "LineString", coordinates: [[NaN, 0]] }),
+    /finite/i,
+    "rejects single-point LineString with NaN"
+  );
+  t.throws(
+    callBad(
+      lineString([
+        [0, 0, NaN],
+        [1, 0, 1],
+        [1, 1, 2],
+        [0, 0, 0],
+      ])
+    ),
+    /finite/i,
+    "rejects non-finite 3D Z coordinate"
+  );
+
+  const sparse: Position[] = [
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [0, 0],
+  ];
+  delete sparse[1];
+  t.throws(
+    callBad({ type: "LineString", coordinates: sparse }),
+    Error,
+    "rejects sparse coordinates array"
+  );
+
+  for (const bad of [
+    null,
+    undefined,
+    feature(null),
+    featureCollection([lineString(squareCoords(0, 0, 1, 1)), feature(null)]),
+    point([0, 0]),
+    { type: "FeatureCollection", features: null },
+    { type: "GeometryCollection", geometries: null },
+    { type: "LineString", coordinates: null },
+    { type: "MultiLineString", coordinates: [null] },
+  ]) {
+    let caught: unknown;
+    try {
+      polygonize(bad as unknown as Parameters<typeof polygonize>[0]);
+    } catch (e) {
+      caught = e;
+    }
+    t.ok(
+      caught instanceof Error && !(caught instanceof TypeError),
+      `malformed input throws clean Error (not TypeError)`
+    );
+  }
+
+  // Empty FeatureCollection & GeometryCollection with LineString
+  t.equal(
+    polygonize(featureCollection([])).features.length,
+    0,
+    "empty FeatureCollection yields 0 polygons"
+  );
+  const gcOut = polygonize(
+    geometryCollection([
+      lineString(squareCoords(0, 0, 10, 10)).geometry,
+    ]) as unknown as Parameters<typeof polygonize>[0]
+  );
+  t.equal(gcOut.features.length, 1, "GeometryCollection of LineString works");
+
+  // -0 normalization, 3D preservation, and zero coordinate aliasing
+  const input3d = lineString([
+    [-0, 0, 5],
+    [10, -0, 6],
+    [10, 10, 7],
+    [0, 10, 8],
+    [0, 0, 5],
+  ]);
+  const out = polygonize(input3d);
+  t.equal(out.features.length, 1, "3D ring with -0 yields 1 polygon");
+  const ring = out.features[0].geometry.coordinates[0];
+  t.equal(
+    ring.some((c) => input3d.geometry.coordinates.includes(c)),
+    false,
+    "output coordinates do not alias input coordinate arrays"
+  );
+  t.notEqual(
+    ring[0],
+    ring[ring.length - 1],
+    "closing coordinate is a distinct array instance from opening coordinate"
+  );
+  t.equal(
+    ring.some((c) => c.some((v) => Object.is(v, -0))),
+    false,
+    "output coordinates normalize -0 to 0"
+  );
+  t.equal(ring[0].length, 3, "3D Z coordinate preserved");
+  t.end();
+});

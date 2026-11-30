@@ -2,9 +2,60 @@ import { Feature, Polygon } from "geojson";
 import { booleanPointInPolygon } from "@turf/boolean-point-in-polygon";
 import { point } from "@turf/helpers";
 
-// https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/sign#Polyfill
-function mathSign(x: number) {
-  return ((x > 0) as unknown as number) - ((x < 0) as unknown as number) || +x;
+const F64_BUF = new ArrayBuffer(8);
+const F64_VIEW = new DataView(F64_BUF);
+
+type Dyadic = [bigint, number];
+
+function isSafeFloatCoord(x: number): boolean {
+  const ax = Math.abs(x);
+  return ax === 0 || (ax >= 1e-120 && ax <= 1e120);
+}
+
+function floatToDyadic(x: number): Dyadic {
+  if (x === 0) return [0n, 0];
+  F64_VIEW.setFloat64(0, x, false);
+  const bits = F64_VIEW.getBigUint64(0, false);
+  const neg = bits >> 63n !== 0n;
+  const expBits = Number((bits >> 52n) & 0x7ffn);
+  const frac = bits & 0xfffffffffffffn;
+  const mag = expBits === 0 ? frac : (1n << 52n) | frac;
+  const exp = expBits === 0 ? -1074 : expBits - 1075;
+  return [neg ? -mag : mag, exp];
+}
+
+function scaleDyadic(m: bigint, e: number, minE: number): bigint {
+  return m === 0n ? 0n : m << BigInt(e - minE);
+}
+
+function orient2dBigSign(p1: number[], p2: number[], q: number[]): -1 | 0 | 1 {
+  const [x1m, x1e] = floatToDyadic(p1[0]);
+  const [x2m, x2e] = floatToDyadic(p2[0]);
+  const [x3m, x3e] = floatToDyadic(q[0]);
+  let minEx = Infinity;
+  if (x1m !== 0n && x1e < minEx) minEx = x1e;
+  if (x2m !== 0n && x2e < minEx) minEx = x2e;
+  if (x3m !== 0n && x3e < minEx) minEx = x3e;
+  if (minEx === Infinity) return 0;
+
+  const [y1m, y1e] = floatToDyadic(p1[1]);
+  const [y2m, y2e] = floatToDyadic(p2[1]);
+  const [y3m, y3e] = floatToDyadic(q[1]);
+  let minEy = Infinity;
+  if (y1m !== 0n && y1e < minEy) minEy = y1e;
+  if (y2m !== 0n && y2e < minEy) minEy = y2e;
+  if (y3m !== 0n && y3e < minEy) minEy = y3e;
+  if (minEy === Infinity) return 0;
+
+  const ax = scaleDyadic(x1m, x1e, minEx);
+  const bx = scaleDyadic(x2m, x2e, minEx);
+  const cx = scaleDyadic(x3m, x3e, minEx);
+  const ay = scaleDyadic(y1m, y1e, minEy);
+  const by = scaleDyadic(y2m, y2e, minEy);
+  const cy = scaleDyadic(y3m, y3e, minEy);
+
+  const det = (bx - ax) * (cy - by) - (cx - bx) * (by - ay);
+  return det > 0n ? 1 : det < 0n ? -1 : 0;
 }
 
 /**
@@ -22,12 +73,119 @@ function mathSign(x: number) {
  *     0 if q is colinear with p1->p2
  */
 export function orientationIndex(p1: number[], p2: number[], q: number[]) {
-  const dx1 = p2[0] - p1[0],
-    dy1 = p2[1] - p1[1],
-    dx2 = q[0] - p2[0],
-    dy2 = q[1] - p2[1];
+  const x1 = p1[0];
+  const y1 = p1[1];
+  const x2 = p2[0];
+  const y2 = p2[1];
+  const x3 = q[0];
+  const y3 = q[1];
 
-  return mathSign(dx1 * dy2 - dx2 * dy1);
+  if (
+    isSafeFloatCoord(x1) &&
+    isSafeFloatCoord(y1) &&
+    isSafeFloatCoord(x2) &&
+    isSafeFloatCoord(y2) &&
+    isSafeFloatCoord(x3) &&
+    isSafeFloatCoord(y3)
+  ) {
+    const dx1 = x2 - x1;
+    const dy1 = y2 - y1;
+    const dx2 = x3 - x2;
+    const dy2 = y3 - y2;
+    const det = dx1 * dy2 - dx2 * dy1;
+    const err =
+      16 *
+      Number.EPSILON *
+      ((Math.abs(x1) + Math.abs(x2)) * (Math.abs(y2) + Math.abs(y3)) +
+        (Math.abs(y1) + Math.abs(y2)) * (Math.abs(x2) + Math.abs(x3)));
+    if (Math.abs(det) > err) {
+      return det > 0 ? 1 : -1;
+    }
+  }
+
+  return orient2dBigSign(p1, p2, q);
+}
+
+// Computes origin-shifted signed 2D area of an open vertex sequence (positive for CCW, negative for CW).
+export function ringSignedArea(coords: number[][]): number {
+  const n = coords.length;
+  if (n < 3) return 0;
+  const x0 = coords[0][0];
+  const y0 = coords[0][1];
+  let sum = 0;
+  for (let i = 1; i < n - 1; i++) {
+    const ax = coords[i][0] - x0;
+    const ay = coords[i][1] - y0;
+    const bx = coords[i + 1][0] - x0;
+    const by = coords[i + 1][1] - y0;
+    sum += ax * by - bx * ay;
+  }
+  return sum / 2;
+}
+
+// Computes the exact sign of the signed 2D area of an open vertex sequence (1 = CCW, -1 = CW, 0 = zero area).
+export function ringSignedAreaExactSign(coords: number[][]): -1 | 0 | 1 {
+  const n = coords.length;
+  if (n < 3) return 0;
+
+  let allSafe = true;
+  for (let i = 0; i < n; i++) {
+    if (!isSafeFloatCoord(coords[i][0]) || !isSafeFloatCoord(coords[i][1])) {
+      allSafe = false;
+      break;
+    }
+  }
+
+  if (allSafe) {
+    const x0 = coords[0][0];
+    const y0 = coords[0][1];
+    const absX0 = Math.abs(x0);
+    const absY0 = Math.abs(y0);
+    let sum = 0;
+    let errScale = 0;
+    for (let i = 1; i < n - 1; i++) {
+      const a = coords[i];
+      const b = coords[i + 1];
+      const ax = a[0] - x0;
+      const ay = a[1] - y0;
+      const bx = b[0] - x0;
+      const by = b[1] - y0;
+      sum += ax * by - bx * ay;
+      errScale +=
+        (Math.abs(a[0]) + absX0) * (Math.abs(b[1]) + absY0) +
+        (Math.abs(b[0]) + absX0) * (Math.abs(a[1]) + absY0);
+    }
+    const err = Math.max(16, 4 * n) * Number.EPSILON * errScale;
+    if (Math.abs(sum) > err) {
+      return sum > 0 ? 1 : -1;
+    }
+  }
+
+  const dxList = new Array<Dyadic>(n);
+  const dyList = new Array<Dyadic>(n);
+  let minEx = Infinity;
+  let minEy = Infinity;
+  for (let i = 0; i < n; i++) {
+    const dx = floatToDyadic(coords[i][0]);
+    const dy = floatToDyadic(coords[i][1]);
+    dxList[i] = dx;
+    dyList[i] = dy;
+    if (dx[0] !== 0n && dx[1] < minEx) minEx = dx[1];
+    if (dy[0] !== 0n && dy[1] < minEy) minEy = dy[1];
+  }
+  if (minEx === Infinity || minEy === Infinity) return 0;
+
+  const x0 = scaleDyadic(dxList[0][0], dxList[0][1], minEx);
+  const y0 = scaleDyadic(dyList[0][0], dyList[0][1], minEy);
+  let sum = 0n;
+  for (let i = 1; i < n - 1; i++) {
+    const ax = scaleDyadic(dxList[i][0], dxList[i][1], minEx) - x0;
+    const ay = scaleDyadic(dyList[i][0], dyList[i][1], minEy) - y0;
+    const bx = scaleDyadic(dxList[i + 1][0], dxList[i + 1][1], minEx) - x0;
+    const by = scaleDyadic(dyList[i + 1][0], dyList[i + 1][1], minEy) - y0;
+    sum += ax * by - bx * ay;
+  }
+  return sum > 0n ? 1 : sum < 0n ? -1 : 0;
 }
 
 /**
