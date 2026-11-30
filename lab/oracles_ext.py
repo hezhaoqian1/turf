@@ -201,9 +201,16 @@ def evaluate_line_intersect(payload: dict[str, Any], turf_res: TurfResult) -> Ev
     except Exception as exc:
         return EvalResult(Verdict.ORACLE_LIMITATION, f"GEOS linework intersection failed: {exc}")
 
-    span = _geometry_span(unary_union([lw1, lw2]))
-    dedup_tol = 1e-12 * span if span > 0.0 else 0.0
-    match_tol = 1e-9 * span if span > 0.0 else 0.0
+    combined = unary_union([lw1, lw2])
+    if combined.is_empty:
+        span, coord_mag = 0.0, 0.0
+    else:
+        minx, miny, maxx, maxy = combined.bounds
+        span = max(abs(maxx - minx), abs(maxy - miny))
+        coord_mag = max(abs(minx), abs(maxx), abs(miny), abs(maxy))
+    eps = math.ulp(1.0)
+    dedup_tol = max(1e-12 * span, 8.0 * eps * coord_mag)
+    match_tol = max(1e-9 * span, 64.0 * eps * coord_mag)
 
     turf_pts = _dedup_points(turf_pts_raw, tol=dedup_tol)
 
@@ -458,13 +465,26 @@ def _lines_span(lines: list[list[list[float]]]) -> float:
     return max(max(xs) - min(xs), max(ys) - min(ys))
 
 
+def _lines_span_and_mag(lines: list[list[list[float]]]) -> tuple[float, float]:
+    xs = [float(p[0]) for line in lines for p in line if len(p) >= 2]
+    ys = [float(p[1]) for line in lines for p in line if len(p) >= 2]
+    if not xs or not ys:
+        return 0.0, 0.0
+    minx, maxx = min(xs), max(xs)
+    miny, maxy = min(ys), max(ys)
+    span = max(maxx - minx, maxy - miny)
+    coord_mag = max(abs(minx), abs(maxx), abs(miny), abs(maxy))
+    return span, coord_mag
+
+
 def _reference_kinks_detailed(
     geojson: dict[str, Any],
 ) -> tuple[list[tuple[float, float]], list[BaseGeometry]]:
     """Exact pairwise non-adjacent segment intersection reference for turf.kinks."""
     lines = _extract_kink_lines(geojson)
-    span = _lines_span(lines)
-    dedup_tol = 1e-12 * span if span > 0.0 else 0.0
+    span, coord_mag = _lines_span_and_mag(lines)
+    eps = math.ulp(1.0)
+    dedup_tol = max(1e-12 * span, 8.0 * eps * coord_mag)
     segs: list[tuple[int, int, tuple[float, float], tuple[float, float], bool, int]] = []
     for r_idx, ring in enumerate(lines):
         # Collapse consecutive duplicate vertices so zero-length segments do not break
@@ -528,9 +548,10 @@ def evaluate_kinks(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
         )
 
     expected_pts, collinear_geoms = _reference_kinks_detailed(payload["geom"])
-    span = _lines_span(_extract_kink_lines(payload["geom"]))
-    dedup_tol = 1e-12 * span if span > 0.0 else 0.0
-    match_tol = 1e-9 * span if span > 0.0 else 0.0
+    span, coord_mag = _lines_span_and_mag(_extract_kink_lines(payload["geom"]))
+    eps = math.ulp(1.0)
+    dedup_tol = max(1e-12 * span, 8.0 * eps * coord_mag)
+    match_tol = max(1e-9 * span, 64.0 * eps * coord_mag)
 
     turf_raw = [
         (float(f["geometry"]["coordinates"][0]), float(f["geometry"]["coordinates"][1]))

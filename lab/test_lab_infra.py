@@ -3561,3 +3561,241 @@ def test_audit_area44_narrow_equator_band_and_non_geo_hybrid_parity() -> None:
         hyb_val = _turf_hybrid_geom_area(g_ng)
         assert math.isfinite(hyb_val) and hyb_val > 1e13
         assert abs(hyb_val - cd_val) / cd_val < 1e-12
+
+
+def test_audit_57_1_antimeridian_cylinder_alignment() -> None:
+    """57-1: Cylinder-domain AM alignment for mixed/multi-AM collections, dual-AM overlap, and full-lon bands."""
+    from oracles import evaluate_binary_predicate
+    from oracles_ext import evaluate_predicate_ext
+
+    fiji = feature(
+        polygon_geom([[[170.0, -10.0], [-170.0, -10.0], [-170.0, 10.0], [170.0, 10.0], [170.0, -10.0]]])
+    )
+    fiji["bbox"] = [170.0, -10.0, -170.0, 10.0]
+    samoa = feature(
+        polygon_geom([[[178.0, -5.0], [-160.0, -5.0], [-160.0, 5.0], [178.0, 5.0], [178.0, -5.0]]])
+    )
+    samoa["bbox"] = [178.0, -5.0, -160.0, 5.0]
+    europe = feature(
+        polygon_geom([[[0.0, 40.0], [10.0, 40.0], [10.0, 50.0], [0.0, 50.0], [0.0, 40.0]]])
+    )
+
+    # 57-1a: Mixed AM + non-AM FeatureCollection & GeometryCollection
+    fc_mixed = feature_collection([fiji, europe])
+    gc_mixed = {
+        "type": "GeometryCollection",
+        "geometries": [
+            {**fiji["geometry"], "bbox": fiji["bbox"]},
+            europe["geometry"],
+        ],
+    }
+    pt_fiji_w = point_geom(-175.0, 0.0)
+    pt_samoa_w = point_geom(-165.0, 0.0)
+    pt_eu = point_geom(5.0, 45.0)
+    pt_atl = point_geom(0.0, 0.0)
+    pt_seam = point_geom(180.0, 0.0)
+    pt_seam_neg = point_geom(-180.0, 0.0)
+
+    for coll in (fc_mixed, gc_mixed):
+        assert evaluate_binary_predicate("booleanIntersects", {"geom1": coll, "geom2": pt_fiji_w}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+        assert evaluate_binary_predicate("booleanIntersects", {"geom1": coll, "geom2": pt_fiji_w}, TurfResult(ok=True, result=False)).verdict == Verdict.SUSPECTED_TURF_BUG
+        assert evaluate_predicate_ext("booleanDisjoint", {"geom1": coll, "geom2": pt_fiji_w}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+        assert evaluate_predicate_ext("booleanDisjoint", {"geom1": coll, "geom2": pt_fiji_w}, TurfResult(ok=True, result=True)).verdict == Verdict.SUSPECTED_TURF_BUG
+        assert evaluate_binary_predicate("booleanContains", {"geom1": coll, "geom2": pt_seam}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+        assert evaluate_binary_predicate("booleanContains", {"geom1": coll, "geom2": pt_seam_neg}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+        assert evaluate_binary_predicate("booleanIntersects", {"geom1": coll, "geom2": pt_eu}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+        assert evaluate_binary_predicate("booleanIntersects", {"geom1": coll, "geom2": pt_atl}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+
+    # 57-1a: Multi-AM FeatureCollection ([fiji, samoa]) covers points inside Samoa (-165, 0)
+    fc_multi = feature_collection([fiji, samoa])
+    assert evaluate_binary_predicate("booleanIntersects", {"geom1": fc_multi, "geom2": pt_samoa_w}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_binary_predicate("booleanIntersects", {"geom1": fc_multi, "geom2": pt_samoa_w}, TurfResult(ok=True, result=False)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_predicate_ext("booleanDisjoint", {"geom1": fc_multi, "geom2": pt_samoa_w}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+    assert evaluate_predicate_ext("booleanDisjoint", {"geom1": fc_multi, "geom2": pt_samoa_w}, TurfResult(ok=True, result=True)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_binary_predicate("booleanIntersects", {"geom1": fc_multi, "geom2": pt_atl}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+
+    # 57-1b: Dual-AM pair overlapping ONLY outside 180 deg ([15..20, -5..5])
+    am1 = feature(
+        polygon_geom([[[10.0, -5.0], [-175.0, -5.0], [-175.0, -3.0], [20.0, -3.0], [20.0, 5.0], [10.0, 5.0], [10.0, -5.0]]])
+    )
+    am1["bbox"] = [10.0, -5.0, -175.0, 5.0]
+    am2 = feature(
+        polygon_geom([[[175.0, 7.0], [15.0, 7.0], [15.0, -5.0], [20.0, -5.0], [20.0, 10.0], [175.0, 10.0], [175.0, 7.0]]])
+    )
+    am2["bbox"] = [175.0, -5.0, 20.0, 10.0]
+
+    assert evaluate_binary_predicate("booleanIntersects", {"geom1": am1, "geom2": am2}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_binary_predicate("booleanIntersects", {"geom1": am1, "geom2": am2}, TurfResult(ok=True, result=False)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_predicate_ext("booleanDisjoint", {"geom1": am1, "geom2": am2}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+    assert evaluate_predicate_ext("booleanDisjoint", {"geom1": am1, "geom2": am2}, TurfResult(ok=True, result=True)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_predicate_ext("booleanOverlap", {"geom1": am1, "geom2": am2}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_predicate_ext("booleanOverlap", {"geom1": am1, "geom2": am2}, TurfResult(ok=True, result=False)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_binary_predicate("booleanContains", {"geom1": am1, "geom2": am2}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+    assert evaluate_binary_predicate("booleanWithin", {"geom1": am1, "geom2": am2}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+
+    # 57-1c: Full-longitude band vs AM Fiji (containment, NOT overlap)
+    band = feature(
+        polygon_geom([[[-180.0, -20.0], [180.0, -20.0], [180.0, 20.0], [-180.0, 20.0], [-180.0, -20.0]]])
+    )
+    assert evaluate_predicate_ext("booleanOverlap", {"geom1": band, "geom2": fiji}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+    assert evaluate_predicate_ext("booleanOverlap", {"geom1": band, "geom2": fiji}, TurfResult(ok=True, result=True)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_binary_predicate("booleanContains", {"geom1": band, "geom2": fiji}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_binary_predicate("booleanContains", {"geom1": band, "geom2": fiji}, TurfResult(ok=True, result=False)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_binary_predicate("booleanWithin", {"geom1": fiji, "geom2": band}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_binary_predicate("booleanIntersects", {"geom1": band, "geom2": fiji}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_predicate_ext("booleanTouches", {"geom1": band, "geom2": fiji}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+
+    # Wide non-AM polygon [-175..175] leaves gap across 180 -> genuinely overlaps Fiji (does NOT contain Fiji)
+    wide = feature(
+        polygon_geom([[[-175.0, -20.0], [175.0, -20.0], [175.0, 20.0], [-175.0, 20.0], [-175.0, -20.0]]])
+    )
+    assert evaluate_predicate_ext("booleanOverlap", {"geom1": wide, "geom2": fiji}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_binary_predicate("booleanContains", {"geom1": wide, "geom2": fiji}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+    assert evaluate_binary_predicate("booleanContains", {"geom1": wide, "geom2": fiji}, TurfResult(ok=True, result=True)).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Seam interior points (+-180, 0) stay strictly interior (ignoreBoundary=True & False), including split & holed AM polygons
+    fiji_split = feature({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [[[170.0, -10.0], [180.0, -10.0], [180.0, 10.0], [170.0, 10.0], [170.0, -10.0]]],
+            [[[-180.0, -10.0], [-170.0, -10.0], [-170.0, 10.0], [-180.0, 10.0], [-180.0, -10.0]]],
+        ],
+    })
+    fiji_split["bbox"] = [170.0, -10.0, -170.0, 10.0]
+    fiji_holed = feature(polygon_geom([
+        [[170.0, -10.0], [-170.0, -10.0], [-170.0, 10.0], [170.0, 10.0], [170.0, -10.0]],
+        [[175.0, -5.0], [175.0, 5.0], [-175.0, 5.0], [-175.0, -5.0], [175.0, -5.0]],
+    ]))
+    fiji_holed["bbox"] = [170.0, -10.0, -170.0, 10.0]
+
+    for poly in (fiji, fiji_split):
+        for pt in (pt_seam, pt_seam_neg):
+            assert evaluate_pip({"point": pt, "polygon": poly, "ignoreBoundary": True}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+            assert evaluate_pip({"point": pt, "polygon": poly, "ignoreBoundary": False}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+        assert evaluate_pip({"point": point_geom(170.0, 0.0), "polygon": poly, "ignoreBoundary": True}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+        assert evaluate_pip({"point": point_geom(-170.0, 0.0), "polygon": poly, "ignoreBoundary": False}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_pip({"point": pt_seam, "polygon": fiji_holed, "ignoreBoundary": False}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+    assert evaluate_pip({"point": point_geom(-172.0, 0.0), "polygon": fiji_holed, "ignoreBoundary": True}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_binary_predicate("booleanContains", {"geom1": band, "geom2": fiji_split}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+
+    # Tier 3 (both cover full 360 deg): outer band contains FC([fiji, inner band])
+    band_inner = feature(
+        polygon_geom([[[-180.0, -10.0], [180.0, -10.0], [180.0, 10.0], [-180.0, 10.0], [-180.0, -10.0]]])
+    )
+    fc_full = feature_collection([fiji, band_inner])
+    assert evaluate_binary_predicate("booleanContains", {"geom1": band, "geom2": fc_full}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_predicate_ext("booleanOverlap", {"geom1": band, "geom2": fc_full}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+
+    # Invalid AM bowtie inside mixed FC stays INVALID_INPUT_DIFF (not healed by unary_union)
+    fiji_bowtie = feature(polygon_geom([[[170.0, -10.0], [-170.0, 10.0], [-170.0, -10.0], [170.0, 10.0], [170.0, -10.0]]]))
+    fiji_bowtie["bbox"] = [170.0, -10.0, -170.0, 10.0]
+    assert evaluate_binary_predicate(
+        "booleanIntersects",
+        {"geom1": feature_collection([fiji_bowtie, europe]), "geom2": pt_fiji_w},
+        TurfResult(ok=True, result=True),
+    ).verdict == Verdict.INVALID_INPUT_DIFF
+
+    # Without any AM bbox, +-180 points remain strictly planar (disjoint)
+    assert evaluate_binary_predicate("booleanIntersects", {"geom1": pt_seam, "geom2": pt_seam_neg}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+    assert evaluate_predicate_ext("booleanDisjoint", {"geom1": pt_seam, "geom2": pt_seam_neg}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+
+
+def test_audit_57_2_line_intersect_kinks_ulp_floor() -> None:
+    """57-2: Float64 ULP floor in evaluate_line_intersect & evaluate_kinks fixes Tokyo/SF 1m & 11cm false positives."""
+    # Tokyo 1m lineIntersect (1-ULP difference: 2.842e-14 at lon=139.69, span=1.1e-5)
+    l1_tk1 = linestring_geom([[139.691701, 35.6895], [139.691711, 35.689511]])
+    l2_tk1 = linestring_geom([[139.691701, 35.689511], [139.691711, 35.689502]])
+    assert evaluate_line_intersect(
+        {"line1": l1_tk1, "line2": l2_tk1},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(139.69170649999998, 35.68950605))])),
+    ).verdict == Verdict.PASS
+
+    # Tokyo 1m lineIntersect & kinks where Turf returns exact (139.6917055, 35.6895065) and GEOS is 1 ULP off
+    l1_tk2 = linestring_geom([[139.691701, 35.689502], [139.691711, 35.689512]])
+    l2_tk2 = linestring_geom([[139.691702, 35.689511], [139.691709, 35.689502]])
+    exact_tk2 = feature_collection([feature(point_geom(139.6917055, 35.6895065))])
+    assert evaluate_line_intersect({"line1": l1_tk2, "line2": l2_tk2}, TurfResult(ok=True, result=exact_tk2)).verdict == Verdict.PASS
+
+    bow_tk2 = feature(
+        polygon_geom([[[139.691701, 35.689502], [139.691711, 35.689512], [139.691709, 35.689502], [139.691702, 35.689511], [139.691701, 35.689502]]])
+    )
+    assert evaluate_kinks({"geom": bow_tk2}, TurfResult(ok=True, result=exact_tk2)).verdict == Verdict.PASS
+
+    # SF 1m & 11cm lineIntersect & kinks (1-ULP difference: 1.421e-14 at lon=-122.42)
+    l1_sf1 = linestring_geom([[-122.4194, 37.774901], [-122.41939, 37.77491]])
+    l2_sf1 = linestring_geom([[-122.419399, 37.77491], [-122.419391, 37.774901]])
+    assert evaluate_line_intersect(
+        {"line1": l1_sf1, "line2": l2_sf1},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(-122.41939500000001, 37.7749055))])),
+    ).verdict == Verdict.PASS
+
+    l1_sf11 = linestring_geom([[-122.4193999, 37.7749001], [-122.4193987, 37.7749009]])
+    l2_sf11 = linestring_geom([[-122.4193999, 37.7749011], [-122.4193993, 37.7749001]])
+    from oracles_ext import _extract_point_coords, _to_linework
+
+    sf11_geos_pts, _ = _extract_point_coords(_to_linework(l1_sf11).intersection(_to_linework(l2_sf11)))
+    assert len(sf11_geos_pts) == 1
+    gx, gy = sf11_geos_pts[0]
+    gx_1ulp = math.nextafter(gx, math.inf)
+    assert evaluate_line_intersect(
+        {"line1": l1_sf11, "line2": l2_sf11},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(gx_1ulp, gy))])),
+    ).verdict == Verdict.PASS
+    bow_sf11 = feature(
+        polygon_geom([[[-122.4193999, 37.7749001], [-122.4193987, 37.7749009], [-122.4193993, 37.7749001], [-122.4193999, 37.7749011], [-122.4193999, 37.7749001]]])
+    )
+    assert evaluate_kinks(
+        {"geom": bow_sf11},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(gx_1ulp, gy))])),
+    ).verdict == Verdict.PASS
+
+    # dedup_tol ULP floor: two raw Turf points separated by 1 ULP in Tokyo are caught as duplicates when removeDuplicates=True
+    assert evaluate_line_intersect(
+        {"line1": l1_tk2, "line2": l2_tk2, "removeDuplicates": True},
+        TurfResult(
+            ok=True,
+            result=feature_collection([
+                feature(point_geom(139.6917055, 35.6895065)),
+                feature(point_geom(math.nextafter(139.6917055, math.inf), 35.6895065)),
+            ]),
+        ),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Real bugs still strictly rejected:
+    # 1) Origin-centered 1e-13 micro-geometry keeps coord_mag=1e-13 -> zero relaxation
+    assert evaluate_line_intersect(
+        {
+            "line1": linestring_geom([[-1e-13, -1e-13], [1e-13, 1e-13]]),
+            "line2": linestring_geom([[-1e-13, 1e-13], [1e-13, -1e-13]]),
+        },
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(9e-13, 0.0))])),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+    tiny_bow = feature(
+        polygon_geom([[[-1e-13, -1e-13], [1e-13, 1e-13], [1e-13, -1e-13], [-1e-13, 1e-13], [-1e-13, -1e-13]]])
+    )
+    assert evaluate_kinks(
+        {"geom": tiny_bow},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(9e-13, 0.0))])),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # 2) Shifted by 1e-11 deg in Tokyo/SF or spurious [999, 999] -> strictly SUSPECTED_TURF_BUG
+    assert evaluate_line_intersect(
+        {"line1": l1_tk2, "line2": l2_tk2},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(139.6917055 + 1e-11, 35.6895065))])),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_kinks(
+        {"geom": bow_tk2},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(139.6917055 + 1e-11, 35.6895065))])),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_line_intersect(
+        {"line1": l1_sf11, "line2": l2_sf11},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(gx + 1e-11, gy))])),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_kinks(
+        {"geom": bow_sf11},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(gx + 1e-11, gy))])),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_line_intersect(
+        {"line1": l1_tk2, "line2": l2_tk2},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(999.0, 999.0))])),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG

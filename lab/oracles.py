@@ -287,10 +287,10 @@ def _stitch_am_seam_multipolygon(shp: BaseGeometry) -> BaseGeometry:
     return unary_union(members)
 
 
-def _to_shapely_am_with_bbox(
+def _to_shapely_am_with_flag(
     geojson: Any,
     inherited_bbox: tuple[float, float, float, float] | None = None,
-) -> tuple[BaseGeometry, tuple[float, float, float, float] | None]:
+) -> tuple[BaseGeometry, bool]:
     """Convert GeoJSON to Shapely honoring innermost valid RFC 7946 §5.2 AM bbox."""
     if not isinstance(geojson, dict):
         raise ValueError(f"Expected dict GeoJSON, got {type(geojson).__name__}")
@@ -299,41 +299,29 @@ def _to_shapely_am_with_bbox(
     gtype = geojson.get("type")
     if gtype == "FeatureCollection":
         geoms: list[BaseGeometry] = []
-        am_bboxes: list[tuple[float, float, float, float]] = []
+        has_am = False
         for f in geojson.get("features", []):
-            g, ab = _to_shapely_am_with_bbox(f, inherited_bbox=eff_bbox)
+            g, child_am = _to_shapely_am_with_flag(f, inherited_bbox=eff_bbox)
             geoms.append(g)
-            if ab is not None:
-                am_bboxes.append(ab)
+            has_am = has_am or child_am
         if not geoms:
-            return GeometryCollection(), None
-        am = (
-            eff_bbox
-            if (eff_bbox is not None and eff_bbox[0] > eff_bbox[2])
-            else (am_bboxes[0] if len(am_bboxes) == len(geoms) and am_bboxes else None)
-        )
-        return GeometryCollection(geoms), am
+            return GeometryCollection(), False
+        return GeometryCollection(geoms), has_am
     if gtype == "Feature":
         geom = geojson.get("geometry")
         if geom is None:
-            return GeometryCollection(), None
-        return _to_shapely_am_with_bbox(geom, inherited_bbox=eff_bbox)
+            return GeometryCollection(), False
+        return _to_shapely_am_with_flag(geom, inherited_bbox=eff_bbox)
     if gtype == "GeometryCollection":
         geoms = []
-        am_bboxes = []
+        has_am = False
         for sub in geojson.get("geometries", []):
-            g, ab = _to_shapely_am_with_bbox(sub, inherited_bbox=eff_bbox)
+            g, child_am = _to_shapely_am_with_flag(sub, inherited_bbox=eff_bbox)
             geoms.append(g)
-            if ab is not None:
-                am_bboxes.append(ab)
+            has_am = has_am or child_am
         if not geoms:
-            return GeometryCollection(), None
-        am = (
-            eff_bbox
-            if (eff_bbox is not None and eff_bbox[0] > eff_bbox[2])
-            else (am_bboxes[0] if len(am_bboxes) == len(geoms) and am_bboxes else None)
-        )
-        return GeometryCollection(geoms), am
+            return GeometryCollection(), False
+        return GeometryCollection(geoms), has_am
 
     if eff_bbox is not None and eff_bbox[0] > eff_bbox[2]:
         minx, _, maxx, _ = eff_bbox
@@ -341,65 +329,256 @@ def _to_shapely_am_with_bbox(
         if _coords_fit_am_strip(coords, minx, maxx):
             shifted = {**geojson, "coordinates": _shift_am_coords(coords, maxx)}
             shp = _stitch_am_seam_multipolygon(shape(shifted))
-            return shp, eff_bbox
-    return shape(geojson), None
+            return shp, True
+    return shape(geojson), False
 
 
 def to_shapely_am(geojson: Any) -> BaseGeometry:
     """Convert GeoJSON to Shapely, unwrapping RFC 7946 §5.2 antimeridian bbox if active."""
-    shp, _ = _to_shapely_am_with_bbox(geojson)
+    shp, _ = _to_shapely_am_with_flag(geojson)
     return shp
 
 
-def _align_non_am_to_am(
-    am_geom: BaseGeometry,
-    am_bbox: tuple[float, float, float, float],
-    other_geom: BaseGeometry,
-) -> tuple[BaseGeometry, BaseGeometry]:
-    """Align a non-AM geometry against an unwrapped AM geometry in [minX, maxX + 360]."""
-    if am_geom.is_empty or other_geom.is_empty:
-        return am_geom, other_geom
-    minx, _, maxx, _ = am_bbox
-    ox_min, _, ox_max, _ = other_geom.bounds
-    if ox_max <= maxx:
-        return am_geom, shapely_translate(other_geom, xoff=360.0)
-    if ox_min >= minx:
-        return am_geom, other_geom
-    if ox_min > maxx and ox_max < minx:
-        return am_geom, other_geom
-    if ox_max > 180.0:
-        return am_geom, other_geom
-    if ox_min < -180.0:
-        return shapely_translate(am_geom, xoff=-360.0), other_geom
-    if isinstance(other_geom, MultiPoint):
-        pts = list(other_geom.geoms)
-        if all(_fits_am_lon(float(p.x), minx, maxx) for p in pts):
-            shifted_pts = [
-                Point(
-                    float(p.x) + 360.0 if float(p.x) <= maxx else float(p.x),
-                    float(p.y),
+def _mod360(x: float) -> float:
+    r = x % 360.0
+    return 0.0 if r >= 360.0 or r == 0.0 else r
+
+
+def _iter_atomic_geoms(geom: BaseGeometry) -> list[BaseGeometry]:
+    """Flatten multi-geometries and collections into non-empty atomic parts."""
+    if geom.is_empty:
+        return []
+    if isinstance(geom, (MultiPoint, MultiLineString, MultiPolygon, GeometryCollection)):
+        out: list[BaseGeometry] = []
+        for sub in geom.geoms:
+            out.extend(_iter_atomic_geoms(sub))
+        return out
+    return [geom]
+
+
+def _collect_vertex_xs_mod360(geom: BaseGeometry, out: list[float]) -> None:
+    if geom.is_empty:
+        return
+    if isinstance(geom, Point):
+        out.append(_mod360(float(geom.x)))
+    elif isinstance(geom, (LineString, LinearRing)):
+        for coord in geom.coords:
+            out.append(_mod360(float(coord[0])))
+    elif isinstance(geom, Polygon):
+        for coord in geom.exterior.coords:
+            out.append(_mod360(float(coord[0])))
+        for ring in geom.interiors:
+            for coord in ring.coords:
+                out.append(_mod360(float(coord[0])))
+    elif isinstance(geom, (MultiPoint, MultiLineString, MultiPolygon, GeometryCollection)):
+        for sub in geom.geoms:
+            _collect_vertex_xs_mod360(sub, out)
+
+
+def _lon_intervals_mod360(atoms: list[BaseGeometry]) -> list[tuple[float, float]]:
+    intervals: list[tuple[float, float]] = []
+    for atom in atoms:
+        minx, _, maxx, _ = atom.bounds
+        span = maxx - minx
+        if span >= 360.0:
+            return [(0.0, 360.0)]
+        a = _mod360(minx)
+        if a + span <= 360.0:
+            intervals.append((a, a + span))
+        else:
+            intervals.append((a, 360.0))
+            intervals.append((0.0, a + span - 360.0))
+    return intervals
+
+
+def _merge_circle_intervals(
+    intervals: list[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
+    merged: list[list[float]] = [[ordered[0][0], ordered[0][1]]]
+    for lo, hi in ordered[1:]:
+        if lo <= merged[-1][1]:
+            if hi > merged[-1][1]:
+                merged[-1][1] = hi
+        else:
+            merged.append([lo, hi])
+    return [(lo, hi) for lo, hi in merged]
+
+
+def _circle_gaps(merged: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Return open gaps (lo, hi) with lo < hi <= lo + 360 on S^1 = [0, 360)."""
+    if not merged:
+        return [(0.0, 360.0)]
+    gaps: list[tuple[float, float]] = []
+    for idx in range(len(merged) - 1):
+        lo, hi = merged[idx][1], merged[idx + 1][0]
+        if hi > lo:
+            gaps.append((lo, hi))
+    wrap_lo, wrap_hi = merged[-1][1], merged[0][0] + 360.0
+    if wrap_hi > wrap_lo:
+        gaps.append((wrap_lo, wrap_hi))
+    return gaps
+
+
+def _pick_cut_in_gaps(
+    gaps: list[tuple[float, float]],
+    avoid_xs: list[float],
+) -> tuple[float, float] | None:
+    """Pick (width, cut_x_mod360) maximizing sub-gap width strictly avoiding avoid_xs."""
+    best_width = 0.0
+    best_mid: float | None = None
+    for lo, hi in gaps:
+        pts = [lo]
+        for vx in avoid_xs:
+            if lo < vx < hi:
+                pts.append(vx)
+            vx_hi = vx + 360.0
+            if lo < vx_hi < hi:
+                pts.append(vx_hi)
+        pts.append(hi)
+        pts.sort()
+        for idx in range(len(pts) - 1):
+            a, b = pts[idx], pts[idx + 1]
+            w = b - a
+            if w > best_width:
+                mid = 0.5 * (a + b)
+                if a < mid < b:
+                    best_width = w
+                    best_mid = _mod360(mid)
+    if best_mid is None:
+        return None
+    return best_width, best_mid
+
+
+def _choose_cylinder_cut_lon(g1: BaseGeometry, g2: BaseGeometry) -> float:
+    """Pick a seam longitude x0 in [-180, 180) preserving exact cylinder topology on [x0, x0+360]."""
+    atoms1 = _iter_atomic_geoms(g1)
+    atoms2 = _iter_atomic_geoms(g2)
+    iv1 = _lon_intervals_mod360(atoms1)
+    iv2 = _lon_intervals_mod360(atoms2)
+
+    # Tier 1: cut strictly outside BOTH geometries (zero seam cuts on either geometry).
+    both_merged = _merge_circle_intervals(iv1 + iv2)
+    cand = _pick_cut_in_gaps(_circle_gaps(both_merged), [])
+
+    if cand is None:
+        # Tier 2: cut strictly outside ONE geometry while avoiding all vertices of the other.
+        vertex_xs_raw: list[float] = []
+        _collect_vertex_xs_mod360(g1, vertex_xs_raw)
+        _collect_vertex_xs_mod360(g2, vertex_xs_raw)
+        avoid_xs = sorted(set(vertex_xs_raw))
+
+        m1 = _merge_circle_intervals(iv1)
+        m2 = _merge_circle_intervals(iv2)
+        cand1 = _pick_cut_in_gaps(_circle_gaps(m1), avoid_xs)
+        cand2 = _pick_cut_in_gaps(_circle_gaps(m2), avoid_xs)
+        if cand1 is not None and (cand2 is None or cand1[0] >= cand2[0]):
+            cand = cand1
+        elif cand2 is not None:
+            cand = cand2
+        else:
+            # Tier 3: both cover all 360 deg; cut strictly away from all vertices.
+            vertex_intervals = [(vx, vx) for vx in avoid_xs]
+            cand = _pick_cut_in_gaps(_circle_gaps(vertex_intervals), [])
+
+    x0_mod = cand[1] if cand is not None else 0.0
+    return x0_mod - 360.0 if x0_mod >= 180.0 else x0_mod
+
+
+def _project_geom_to_cylinder_strip(
+    geom: BaseGeometry,
+    x0: float,
+    strip_box: Polygon,
+) -> BaseGeometry:
+    """Project a valid geometry onto the cylinder fundamental strip [x0, x0 + 360]."""
+    atoms = _iter_atomic_geoms(geom)
+    if not atoms:
+        return geom
+
+    # Fast path: every atom sits strictly inside (x0, x0 + 360) under a single shift k.
+    shifts: list[int] = []
+    all_strict = True
+    for atom in atoms:
+        ax_min, _, ax_max, _ = atom.bounds
+        if ax_max - ax_min >= 360.0:
+            all_strict = False
+            break
+        k = -math.floor((ax_min - x0) / 360.0)
+        if ax_min + 360.0 * k > x0 and ax_max + 360.0 * k < x0 + 360.0:
+            shifts.append(k)
+        else:
+            all_strict = False
+            break
+    if all_strict and len(set(shifts)) == 1:
+        k0 = shifts[0]
+        return geom if k0 == 0 else shapely_translate(geom, xoff=360.0 * k0)
+
+    projected_parts: list[BaseGeometry] = []
+    x1 = x0 + 360.0
+    for atom in atoms:
+        ax_min, _, ax_max, _ = atom.bounds
+        span = ax_max - ax_min
+        if span < 360.0:
+            k = -math.floor((ax_min - x0) / 360.0)
+            if ax_min + 360.0 * k > x0 and ax_max + 360.0 * k < x1:
+                projected_parts.append(
+                    atom if k == 0 else shapely_translate(atom, xoff=360.0 * k)
                 )
-                for p in pts
-            ]
-            return am_geom, MultiPoint(shifted_pts)
-    if ox_max < minx:
-        return shapely_translate(am_geom, xoff=-360.0), other_geom
-    if ox_min > maxx:
-        return am_geom, other_geom
-    am_west = shapely_translate(am_geom, xoff=-360.0)
-    return unary_union([am_west, am_geom]), other_geom
+                continue
+        if span > 3600.0:
+            k_mid = -math.floor((0.5 * (ax_min + ax_max) - x0) / 360.0)
+            k_lo = max(math.floor((x0 - ax_max) / 360.0), k_mid - 6)
+            k_hi = min(math.ceil((x1 - ax_min) / 360.0), k_mid + 6)
+        else:
+            k_lo = math.floor((x0 - ax_max) / 360.0)
+            k_hi = math.ceil((x1 - ax_min) / 360.0)
+        copies: list[BaseGeometry] = []
+        for k in range(k_lo, k_hi + 1):
+            dx = 360.0 * k
+            if span == 0.0:
+                in_strip = x0 <= ax_min + dx < x1
+            else:
+                in_strip = ax_max + dx > x0 and ax_min + dx < x1
+            if in_strip:
+                copies.append(atom if k == 0 else shapely_translate(atom, xoff=dx))
+        if copies:
+            tiled = copies[0] if len(copies) == 1 else unary_union(copies)
+            clipped = tiled.intersection(strip_box)
+            if not clipped.is_empty:
+                projected_parts.append(clipped)
+
+    if not projected_parts:
+        return GeometryCollection()
+    if len(projected_parts) == 1:
+        return projected_parts[0]
+    return unary_union(projected_parts)
 
 
 def align_am_shapely_pair(geojson1: Any, geojson2: Any) -> tuple[BaseGeometry, BaseGeometry]:
     """Convert two GeoJSON objects to Shapely, honoring RFC 7946 §5.2 antimeridian bboxes."""
-    g1, am1 = _to_shapely_am_with_bbox(geojson1)
-    g2, am2 = _to_shapely_am_with_bbox(geojson2)
-    if am1 is not None and am2 is None:
-        return _align_non_am_to_am(g1, am1, g2)
-    if am2 is not None and am1 is None:
-        g2_aligned, g1_aligned = _align_non_am_to_am(g2, am2, g1)
-        return g1_aligned, g2_aligned
-    return g1, g2
+    g1, has_am1 = _to_shapely_am_with_flag(geojson1)
+    g2, has_am2 = _to_shapely_am_with_flag(geojson2)
+    if not (has_am1 or has_am2):
+        return g1, g2
+    if g1.is_empty or g2.is_empty:
+        return g1, g2
+    if not (g1.is_valid and g2.is_valid):
+        return g1, g2
+    if not all(math.isfinite(v) for v in (*g1.bounds, *g2.bounds)):
+        return g1, g2
+    x0 = _choose_cylinder_cut_lon(g1, g2)
+    y_min = min(g1.bounds[1], g2.bounds[1])
+    y_max = max(g1.bounds[3], g2.bounds[3])
+    y_pad = max(1.0, (y_max - y_min) * 0.1 + 1.0)
+    y_lo = y_min - y_pad
+    y_hi = y_max + y_pad
+    strip_box = Polygon([(x0, y_lo), (x0 + 360.0, y_lo), (x0 + 360.0, y_hi), (x0, y_hi), (x0, y_lo)])
+    return (
+        _project_geom_to_cylinder_strip(g1, x0, strip_box),
+        _project_geom_to_cylinder_strip(g2, x0, strip_box),
+    )
 
 
 def extract_polygonal(geom: BaseGeometry) -> BaseGeometry:
