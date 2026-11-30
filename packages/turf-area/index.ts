@@ -483,9 +483,10 @@ function chamberlainDuquetteRingArea(ring: RingMeta): number {
   const { coords, n } = ring;
   let total = 0;
 
-  // Normalize pure +-180 seam aliases (without crossing +-180) so e.g.
-  // [180, 0] -> [-180, 1] stays continuous with [180, 0] -> [180, 1].
-  if (ring.allInGeoRange && ring.hasAntimeridianJump) {
+  // Normalize non-polar +-180 jumps/seam aliases so e.g. [180, 0] -> [-180, 1]
+  // stays continuous, without unwrapping polar rings whose open longitudes
+  // corrupt cyclic wraparound terms.
+  if (ring.allInGeoRange && !ring.isPolar && ring.hasAntimeridianJump) {
     const lons = new Array<number>(n);
     let lon = coords[0][0];
     lons[0] = lon;

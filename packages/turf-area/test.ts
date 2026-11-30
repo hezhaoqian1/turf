@@ -1746,3 +1746,239 @@ test("turf-area -- non-geo outer with wide hole (44-1) and narrow equatorial pol
 
   t.end();
 });
+
+test("turf-area -- CD fallback does not unwrap polar rings mixed with non-geo rings (61-1)", (t) => {
+  const rawCdRing = (ring: [number, number][]): number => {
+    const isClosed =
+      ring[0][0] === ring[ring.length - 1][0] &&
+      ring[0][1] === ring[ring.length - 1][1];
+    const n = isClosed ? ring.length - 1 : ring.length;
+    const d2r = Math.PI / 180;
+    const factor = (earthRadius * earthRadius) / 2;
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+      const lo = ring[i][0] * d2r;
+      const mid = ring[(i + 1) % n][1] * d2r;
+      const hi = ring[(i + 2) % n][0] * d2r;
+      total += (hi - lo) * Math.sin(mid);
+    }
+    return Math.abs(total * factor);
+  };
+
+  const polarNorthCcw: [number, number][] = [
+    [0, 80],
+    [120, 85],
+    [-120, 75],
+    [0, 80],
+  ];
+  const polarNorthCw: [number, number][] = [...polarNorthCcw].reverse();
+  const polarSouthCcw: [number, number][] = [
+    [0, -80],
+    [120, -85],
+    [-120, -75],
+    [0, -80],
+  ];
+  const polarSouthCw: [number, number][] = [...polarSouthCcw].reverse();
+
+  const nonGeoLonHoleNorth: [number, number][] = [
+    [500, 82],
+    [501, 82],
+    [501, 83],
+    [500, 83],
+    [500, 82],
+  ];
+  const nonGeoLatHoleNorth: [number, number][] = [
+    [0, 95],
+    [1, 95],
+    [1, 96],
+    [0, 96],
+    [0, 95],
+  ];
+  const nonGeoLonHoleSouth: [number, number][] = [
+    [500, -82],
+    [501, -82],
+    [501, -83],
+    [500, -83],
+    [500, -82],
+  ];
+  const nonGeoLatHoleSouth: [number, number][] = [
+    [0, -95],
+    [1, -95],
+    [1, -96],
+    [0, -96],
+    [0, -95],
+  ];
+
+  // 1. [-180, 180] polar outer (North/South, CCW/CW) + non-geo hole (|lon| > 360 and |lat| > 90)
+  const polarOuterCases: Array<{
+    label: string;
+    ccw: [number, number][];
+    cw: [number, number][];
+    hole: [number, number][];
+  }> = [
+    {
+      label: "North polar outer + |lon|>360 hole",
+      ccw: polarNorthCcw,
+      cw: polarNorthCw,
+      hole: nonGeoLonHoleNorth,
+    },
+    {
+      label: "North polar outer + |lat|>90 hole",
+      ccw: polarNorthCcw,
+      cw: polarNorthCw,
+      hole: nonGeoLatHoleNorth,
+    },
+    {
+      label: "South polar outer + |lon|>360 hole",
+      ccw: polarSouthCcw,
+      cw: polarSouthCw,
+      hole: nonGeoLonHoleSouth,
+    },
+    {
+      label: "South polar outer + |lat|>90 hole",
+      ccw: polarSouthCcw,
+      cw: polarSouthCw,
+      hole: nonGeoLatHoleSouth,
+    },
+  ];
+  for (const { label, ccw, cw, hole } of polarOuterCases) {
+    const gotCcw = area(polygon([ccw, hole]));
+    const gotCw = area(polygon([cw, hole]));
+    const expected = rawCdRing(ccw) - rawCdRing(hole);
+    t.true(
+      Math.abs(gotCcw - expected) / expected < 1e-14,
+      `61-1 ${label} CCW matches raw CD within 1e-14 (got ${gotCcw}, expected ${expected})`
+    );
+    t.true(
+      Math.abs(gotCw - expected) / expected < 1e-14,
+      `61-1 ${label} CW matches raw CD within 1e-14 (got ${gotCw}, expected ${expected})`
+    );
+    t.true(
+      Math.abs(gotCcw - gotCw) / expected < 1e-14,
+      `61-1 ${label} preserves CW/CCW symmetry (${gotCcw} vs ${gotCw})`
+    );
+  }
+
+  // 2. Non-geo outer (|lon| > 360 and |lat| > 90) + [-180, 180] polar hole (North/South, CCW/CW)
+  const nonGeoLonOuterNorth: [number, number][] = [
+    [0, 0],
+    [500, 0],
+    [500, 85],
+    [0, 85],
+    [0, 0],
+  ];
+  const nonGeoLatOuterNorth: [number, number][] = [
+    [0, 0],
+    [100, 0],
+    [100, 95],
+    [0, 95],
+    [0, 0],
+  ];
+  const nonGeoLonOuterSouth: [number, number][] = [
+    [-500, -85],
+    [0, -85],
+    [0, 0],
+    [-500, 0],
+    [-500, -85],
+  ];
+  const polarHoleCases: Array<{
+    label: string;
+    outer: [number, number][];
+    ccwHole: [number, number][];
+    cwHole: [number, number][];
+  }> = [
+    {
+      label: "|lon|>360 outer + North polar hole",
+      outer: nonGeoLonOuterNorth,
+      ccwHole: polarNorthCcw,
+      cwHole: polarNorthCw,
+    },
+    {
+      label: "|lat|>90 outer + North polar hole",
+      outer: nonGeoLatOuterNorth,
+      ccwHole: polarNorthCcw,
+      cwHole: polarNorthCw,
+    },
+    {
+      label: "|lon|>360 outer + South polar hole",
+      outer: nonGeoLonOuterSouth,
+      ccwHole: polarSouthCcw,
+      cwHole: polarSouthCw,
+    },
+  ];
+  for (const { label, outer, ccwHole, cwHole } of polarHoleCases) {
+    const gotCcw = area(polygon([outer, ccwHole]));
+    const gotCw = area(polygon([outer, cwHole]));
+    const expected = rawCdRing(outer) - rawCdRing(ccwHole);
+    t.true(
+      Math.abs(gotCcw - expected) / expected < 1e-14,
+      `61-1 ${label} CCW matches raw CD within 1e-14 (got ${gotCcw}, expected ${expected})`
+    );
+    t.true(
+      Math.abs(gotCw - expected) / expected < 1e-14,
+      `61-1 ${label} CW matches raw CD within 1e-14 (got ${gotCw}, expected ${expected})`
+    );
+  }
+
+  // 3. Non-polar antimeridian & +-180 seam-alias rings paired with non-geo rings still unwrap cleanly
+  const amRectWrapped: [number, number][] = [
+    [179, 0],
+    [-179, 0],
+    [-179, 1],
+    [179, 1],
+    [179, 0],
+  ];
+  const amRectUnwrapped: [number, number][] = [
+    [179, 0],
+    [181, 0],
+    [181, 1],
+    [179, 1],
+    [179, 0],
+  ];
+  const tinyNonGeoHole: [number, number][] = [
+    [500, 0],
+    [500.1, 0],
+    [500.1, 0.1],
+    [500, 0.1],
+    [500, 0],
+  ];
+  const gotAmOuter = area(polygon([amRectWrapped, tinyNonGeoHole]));
+  const expectedAmOuter =
+    rawCdRing(amRectUnwrapped) - rawCdRing(tinyNonGeoHole);
+  t.true(
+    Math.abs(gotAmOuter - expectedAmOuter) / expectedAmOuter < 1e-14,
+    `61-1 non-polar antimeridian outer + non-geo hole still unwraps cleanly (got ${gotAmOuter}, expected ${expectedAmOuter})`
+  );
+
+  const gotAmHole = area(polygon([nonGeoLonOuterNorth, amRectWrapped]));
+  const expectedAmHole =
+    rawCdRing(nonGeoLonOuterNorth) - rawCdRing(amRectUnwrapped);
+  t.true(
+    Math.abs(gotAmHole - expectedAmHole) / expectedAmHole < 1e-14,
+    `61-1 non-geo outer + non-polar antimeridian hole still unwraps cleanly (got ${gotAmHole}, expected ${expectedAmHole})`
+  );
+
+  const seamAliasHole: [number, number][] = [
+    [179, 0],
+    [180, 0],
+    [-180, 1],
+    [179, 1],
+    [179, 0],
+  ];
+  const seamRefHole: [number, number][] = [
+    [179, 0],
+    [180, 0],
+    [180, 1],
+    [179, 1],
+    [179, 0],
+  ];
+  const gotSeamHole = area(polygon([nonGeoLatOuterNorth, seamAliasHole]));
+  const expectedSeamHole =
+    rawCdRing(nonGeoLatOuterNorth) - rawCdRing(seamRefHole);
+  t.true(
+    Math.abs(gotSeamHole - expectedSeamHole) / expectedSeamHole < 1e-14,
+    `61-1 non-geo outer + non-polar +-180 seam-alias hole still unwraps cleanly (got ${gotSeamHole}, expected ${expectedSeamHole})`
+  );
+
+  t.end();
+});
