@@ -2174,11 +2174,43 @@ def _geodesic_ring_area(geod: Geodesic, ring: list[list[float]]) -> float:
             acc.Add(res["S12"])
         area0 = float(geod.Polygon(False).area0)
         return min(abs(float(acc.Sum())), area0)
+    if geod is GEO_SPHERE:
+        net = sum(
+            _wrap_dlon_deg(float(pts[i][0]), float(pts[(i + 1) % n][0]))
+            for i in range(n)
+        )
+        area_north = abs(_sphere_polar_cap_area(pts, net, south=False))
+        area_south = abs(_sphere_polar_cap_area(pts, net, south=True))
+        return min(area_north, area_south)
     poly = geod.Polygon(False)
     for pos in pts:
         poly.AddPoint(float(pos[1]), float(pos[0]))
     _, _, area_signed = poly.Compute(False, True)
     return abs(float(area_signed))
+
+
+def _sphere_polar_cap_area(
+    pts: list[list[float]], net: float, south: bool = False
+) -> float:
+    """Pole-anchored exact spherical excess on S^2 without area0/2 cancellation."""
+    m = len(pts)
+    if m < 3:
+        return 0.0
+    terms: list[float] = []
+    for i in range(m):
+        lon1, lat1 = float(pts[i][0]), float(pts[i][1])
+        lon2, lat2 = float(pts[(i + 1) % m][0]), float(pts[(i + 1) % m][1])
+        dlon = math.radians(_wrap_dlon_deg(lon1, lon2))
+        c1 = math.radians(90.0 + lat1 if south else 90.0 - lat1) * 0.5
+        c2 = math.radians(90.0 + lat2 if south else 90.0 - lat2) * 0.5
+        s1, k1 = math.sin(c1), math.cos(c1)
+        s2, k2 = math.sin(c2), math.cos(c2)
+        s12 = s1 * s2
+        terms.append(2.0 * math.atan2(s12 * math.sin(dlon), k1 * k2 + s12 * math.cos(dlon)))
+    excess = math.fsum(terms)
+    if net < 0.0:
+        excess = -excess
+    return (TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M) * excess
 
 
 def _geodesic_ring_north_info(geod: Geodesic, ring: list[list[float]]) -> tuple[float, float, float]:
@@ -2194,6 +2226,9 @@ def _geodesic_ring_north_info(geod: Geodesic, ring: list[list[float]]) -> tuple[
         if m >= 2
         else 0.0
     )
+    if geod is GEO_SPHERE:
+        area0 = 4.0 * math.pi * TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M
+        return _sphere_polar_cap_area(pts, net, south=False), net, area0
     poly = geod.Polygon(False)
     for pos in pts:
         poly.AddPoint(float(pos[1]), float(pos[0]))
@@ -2225,6 +2260,8 @@ def _geodesic_ring_south_area(geod: Geodesic, ring: list[list[float]]) -> float:
         if m >= 2
         else 0.0
     )
+    if geod is GEO_SPHERE:
+        return _sphere_polar_cap_area(pts, net, south=True)
     poly = geod.Polygon(False)
     for pos in pts:
         poly.AddPoint(float(pos[1]), float(pos[0]))
@@ -2367,6 +2404,21 @@ def _unwrap_geom_continuous(geom: dict[str, Any]) -> dict[str, Any]:
     return geom
 
 
+def _geom_has_extended_lon(geom: dict[str, Any]) -> bool:
+    t = geom.get("type")
+    polys = (
+        [geom.get("coordinates", [])]
+        if t == "Polygon"
+        else (geom.get("coordinates", []) if t == "MultiPolygon" else [])
+    )
+    for poly in polys:
+        for ring in poly:
+            for pos in ring:
+                if len(pos) >= 2 and abs(float(pos[0])) > 180.0:
+                    return True
+    return False
+
+
 def _validate_area_input(geom: dict[str, Any], max_lon_jump: float) -> tuple[bool, str]:
     """Validate polygon input for spherical area without misclassifying polar caps or antimeridian shapes."""
     struct_errs = validate_geojson_structure(geom)
@@ -2383,7 +2435,7 @@ def _validate_area_input(geom: dict[str, Any], max_lon_jump: float) -> tuple[boo
                 return False
         return True
 
-    if max_lon_jump > 180.0:
+    if max_lon_jump > 180.0 or _geom_has_extended_lon(geom):
         if _geom_has_polar_ring(geom):
             polys = (
                 [geom["coordinates"]]

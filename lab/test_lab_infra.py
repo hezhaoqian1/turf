@@ -2135,3 +2135,74 @@ def test_audit_c_area_equator_continuity_and_unclosed_polar_polygon() -> None:
     a_closed_neg = _geodesic_polygon_area(GEO_SPHERE, [[*u30n_ccw, u30n_ccw[0]], [*u30s_cw, u30s_cw[0]]])
     assert abs(a_unclosed_neg - a_closed_neg) < 1e-6
     assert a_unclosed_neg < -3.4e14
+
+
+def test_quality_q4_q5_micro_polar_and_mixed_antimeridian_area() -> None:
+    """Quality audit Q-4 (zero-cancellation sphere polar cap/annulus) & Q-5 (mixed [170..190] + [-175..-172])."""
+    from oracles import _geodesic_polygon_area, _ring_max_lon_jump, _validate_area_input
+
+    def make_tri(lat: float, cw: bool = False) -> list[list[float]]:
+        ring = [[0.0, lat], [120.0, lat], [-120.0, lat], [0.0, lat]]
+        if cw:
+            ring.reverse()
+        return ring
+
+    def analytic_tri_cap(lat_deg: float) -> float:
+        theta = math.radians(90.0 - abs(lat_deg))
+        a = 2.0 * math.asin(math.sqrt(0.75) * math.sin(theta))
+        tan_e4 = math.sqrt(math.tan(0.75 * a) * (math.tan(0.25 * a) ** 3))
+        return (TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M) * (4.0 * math.atan(tan_e4))
+
+    # Q-4: Micro polar annulus & nano polar caps match analytic spherical excess (< 1e-12) and N==S symmetry
+    exact_annulus = analytic_tri_cap(89.9999) - analytic_tri_cap(89.99999)
+    south_micro = _geodesic_polygon_area(GEO_SPHERE, [make_tri(-89.9999, True), make_tri(-89.99999, False)])
+    north_micro = _geodesic_polygon_area(GEO_SPHERE, [make_tri(89.9999, False), make_tri(89.99999, True)])
+    assert abs(south_micro - north_micro) / exact_annulus < 1e-12
+    assert abs(south_micro - exact_annulus) / exact_annulus < 1e-12
+    assert abs(north_micro - exact_annulus) / exact_annulus < 1e-12
+
+    for lat in (89.999999, 89.9999999):
+        exact_cap = analytic_tri_cap(lat)
+        n_cap = _geodesic_polygon_area(GEO_SPHERE, [make_tri(lat, False)])
+        s_cap = _geodesic_polygon_area(GEO_SPHERE, [make_tri(-lat, True)])
+        assert abs(n_cap - exact_cap) / exact_cap < 1e-12
+        assert abs(s_cap - exact_cap) / exact_cap < 1e-12
+        ev = evaluate_area(
+            {"geojson": polygon_geom([make_tri(lat, False)])},
+            TurfResult(ok=True, result=exact_cap),
+        )
+        assert ev.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), ev.summary
+        assert ev.metrics["rel_err_sphere"] < 1e-12
+
+    # Q-5: Mixed extended-lon outer [170..190] + wrapped hole [-175..-172] validates and passes evaluate_area
+    g_q5 = polygon_geom(
+        [
+            [[170.0, -10.0], [190.0, -10.0], [190.0, 10.0], [170.0, 10.0], [170.0, -10.0]],
+            [[-175.0, -5.0], [-172.0, -5.0], [-172.0, 5.0], [-175.0, 5.0], [-175.0, -5.0]],
+        ]
+    )
+    ok_q5, reason_q5 = _validate_area_input(g_q5, _ring_max_lon_jump(g_q5))
+    assert ok_q5, f"Q-5 mixed extended-lon polygon falsely rejected: {reason_q5}"
+    sphere_q5 = _geodesic_polygon_area(GEO_SPHERE, g_q5["coordinates"])
+    ev_q5 = evaluate_area({"geojson": g_q5}, TurfResult(ok=True, result=sphere_q5))
+    assert ev_q5.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), ev_q5.summary
+
+    # Negative extended-lon mirror [-190..-170] + [172..175] also validates cleanly
+    g_q5_neg = polygon_geom(
+        [
+            [[-190.0, -10.0], [-170.0, -10.0], [-170.0, 10.0], [-190.0, 10.0], [-190.0, -10.0]],
+            [[172.0, -5.0], [175.0, -5.0], [175.0, 5.0], [172.0, 5.0], [172.0, -5.0]],
+        ]
+    )
+    ok_neg, reason_neg = _validate_area_input(g_q5_neg, _ring_max_lon_jump(g_q5_neg))
+    assert ok_neg, f"Q-5 negative extended-lon polygon falsely rejected: {reason_neg}"
+
+    # Truly disjoint hole [0..10] outside [170..190] remains rejected as invalid
+    g_q5_bad = polygon_geom(
+        [
+            [[170.0, -10.0], [190.0, -10.0], [190.0, 10.0], [170.0, 10.0], [170.0, -10.0]],
+            [[0.0, -5.0], [10.0, -5.0], [10.0, 5.0], [0.0, 5.0], [0.0, -5.0]],
+        ]
+    )
+    ok_bad, _ = _validate_area_input(g_q5_bad, _ring_max_lon_jump(g_q5_bad))
+    assert not ok_bad
