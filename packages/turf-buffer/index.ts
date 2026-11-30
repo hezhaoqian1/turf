@@ -41,6 +41,7 @@ const POLE_BOUNDARY_EPS = 1e-12;
 const DENSIFY_STEPS_DEG: readonly number[] = [1.0, 0.25, 0.0625];
 const MAX_DENSIFIED_VERTICES = 20000;
 const MAX_ADAPTIVE_ROUNDS = 24;
+const MAX_WIDE_SPLIT_DEPTH = 8;
 
 // 5-point Gauss-Legendre quadrature nodes and weights on [0, 1] for exact AEQD spherical area
 const GL5_NODES: readonly number[] = [
@@ -2772,9 +2773,149 @@ function repairProjectedPolygonalInput(
   return modified ? curProj : projCoords;
 }
 
-// Repairs <= 180 deg interior holes of a Polygon whose outer ring (or another ring) jumps > 180 deg,
-// leaving all > 180 deg rings untouched while ensuring <= 180 deg holes stay simple, non-overlapping,
-// and orientation-preserving (CW in lon/lat).
+// Splits a single AEQD edge whose unprojected endpoints exceed 180 deg longitude jump by inserting
+// exact collinear AEQD midpoints whenever each midpoint stays strictly between the endpoint
+// longitudes (non-antimeridian) and away from the poles. Returns false if any sub-edge genuinely
+// crosses +/-180 deg, hits a pole, or exceeds maxVerts.
+function appendNonAntimeridianWideEdge(
+  aSrc: Position,
+  aDst: Position,
+  bSrc: Position,
+  bDst: Position,
+  mapInverse: (pt: Position) => Position | null,
+  depth: number,
+  outSrc: Position[],
+  outDst: Position[],
+  maxVerts: number
+): boolean {
+  if (Math.abs(bDst[0] - aDst[0]) <= 180) {
+    if (outSrc.length + 1 > maxVerts) return false;
+    outSrc.push(bSrc);
+    outDst.push(bDst);
+    return true;
+  }
+  if (depth >= MAX_WIDE_SPLIT_DEPTH) return false;
+  const mx = 0.5 * (aSrc[0] + bSrc[0]);
+  const my = 0.5 * (aSrc[1] + bSrc[1]);
+  if (
+    (mx === aSrc[0] && my === aSrc[1]) ||
+    (mx === bSrc[0] && my === bSrc[1])
+  ) {
+    return false;
+  }
+  const mSrc: Position = [mx, my];
+  const mDst = mapInverse(mSrc);
+  if (
+    !mDst ||
+    !Number.isFinite(mDst[0]) ||
+    !Number.isFinite(mDst[1]) ||
+    Math.abs(mDst[1]) >= 90 - 1e-9
+  ) {
+    return false;
+  }
+  const minLon = Math.min(aDst[0], bDst[0]);
+  const maxLon = Math.max(aDst[0], bDst[0]);
+  if (!(mDst[0] > minLon && mDst[0] < maxLon)) {
+    return false;
+  }
+  if (
+    !appendNonAntimeridianWideEdge(
+      aSrc,
+      aDst,
+      mSrc,
+      mDst,
+      mapInverse,
+      depth + 1,
+      outSrc,
+      outDst,
+      maxVerts
+    )
+  ) {
+    return false;
+  }
+  return appendNonAntimeridianWideEdge(
+    mSrc,
+    mDst,
+    bSrc,
+    bDst,
+    mapInverse,
+    depth + 1,
+    outSrc,
+    outDst,
+    maxVerts
+  );
+}
+
+// Pre-splits > 180 deg non-antimeridian AEQD edges of a single ring to <= 180 deg via exact
+// collinear AEQD midpoints; returns null if any wide edge genuinely crosses +/-180 deg or a pole.
+function splitNonAntimeridianWideRing(
+  aeqdRing: Position[],
+  unprojRing: Position[],
+  mapInverse: (pt: Position) => Position | null,
+  maxVerts: number
+): { aeqd: Position[]; unproj: Position[] } | null {
+  if (maxRingLonJump(unprojRing) <= 180) {
+    return { aeqd: aeqdRing, unproj: unprojRing };
+  }
+  if (aeqdRing.length < 4 || aeqdRing.length > maxVerts) return null;
+  const outSrc: Position[] = [aeqdRing[0]];
+  const outDst: Position[] = [unprojRing[0]];
+  for (let i = 0; i < aeqdRing.length - 1; i++) {
+    if (
+      !appendNonAntimeridianWideEdge(
+        aeqdRing[i],
+        unprojRing[i],
+        aeqdRing[i + 1],
+        unprojRing[i + 1],
+        mapInverse,
+        0,
+        outSrc,
+        outDst,
+        maxVerts
+      )
+    ) {
+      return null;
+    }
+  }
+  return { aeqd: outSrc, unproj: outDst };
+}
+
+// Pre-splits > 180 deg non-antimeridian AEQD edges across all rings of a Polygon; returns null
+// if any ring genuinely crosses +/-180 deg or encloses a pole across the antimeridian.
+function splitNonAntimeridianWidePolygon(
+  aeqdRings: Position[][],
+  unprojRings: Position[][],
+  mapInverse: (pt: Position) => Position | null,
+  maxVerts: number
+): { aeqd: Position[][]; unproj: Position[][]; verts: number } | null {
+  let curVerts = countPolygonVertices(unprojRings);
+  if (curVerts > maxVerts) return null;
+  const outAeqd: Position[][] = new Array(aeqdRings.length);
+  const outUnproj: Position[][] = new Array(unprojRings.length);
+  for (let r = 0; r < unprojRings.length; r++) {
+    if (maxRingLonJump(unprojRings[r]) <= 180) {
+      outAeqd[r] = aeqdRings[r];
+      outUnproj[r] = unprojRings[r];
+      continue;
+    }
+    const ringBudget = maxVerts - (curVerts - unprojRings[r].length);
+    const splitRing = splitNonAntimeridianWideRing(
+      aeqdRings[r],
+      unprojRings[r],
+      mapInverse,
+      ringBudget
+    );
+    if (splitRing === null) return null;
+    curVerts = curVerts - unprojRings[r].length + splitRing.unproj.length;
+    outAeqd[r] = splitRing.aeqd;
+    outUnproj[r] = splitRing.unproj;
+  }
+  return { aeqd: outAeqd, unproj: outUnproj, verts: curVerts };
+}
+
+// Repairs non-antimeridian interior holes of a Polygon whose outer ring (or another ring) jumps
+// > 180 deg, leaving genuine antimeridian/polar rings untouched while ensuring non-antimeridian
+// holes stay simple, non-overlapping, and orientation-preserving (CW in lon/lat).
 function repairEligibleUnprojectedHoles(
   aeqdRings: Position[][],
   unprojRings: Position[][],
@@ -2791,18 +2932,38 @@ function repairEligibleUnprojectedHoles(
   let modified = false;
 
   for (let r = 1; r < curUnproj.length; r++) {
-    if (maxRingLonJump(curUnproj[r]) > 180) continue;
+    let holeAeqd = curAeqd[r];
+    let holeUnproj = curUnproj[r];
+    let holeSplit = false;
+    const ringBudget = maxVerts - (curVerts - curUnproj[r].length);
+    if (maxRingLonJump(holeUnproj) > 180) {
+      const splitHole = splitNonAntimeridianWideRing(
+        holeAeqd,
+        holeUnproj,
+        mapInverse,
+        ringBudget
+      );
+      if (splitHole === null) continue;
+      holeAeqd = splitHole.aeqd;
+      holeUnproj = splitHole.unproj;
+      holeSplit = true;
+    }
     if (
-      !hasRingOrientationFlipped(curUnproj[r], curAeqd[r]) &&
-      isProjectedPolygonValid([curUnproj[r]])
+      !hasRingOrientationFlipped(holeUnproj, holeAeqd) &&
+      isProjectedPolygonValid([holeUnproj])
     ) {
+      if (holeSplit) {
+        curVerts = curVerts - curUnproj[r].length + holeUnproj.length;
+        curAeqd[r] = holeAeqd;
+        curUnproj[r] = holeUnproj;
+        modified = true;
+      }
       eligibleHoleIdx.push(r);
       continue;
     }
-    const ringBudget = maxVerts - (curVerts - curUnproj[r].length);
     const repaired = bisectPolygonAdaptive(
-      [curAeqd[r]],
-      [curUnproj[r]],
+      [holeAeqd],
+      [holeUnproj],
       mapInverse,
       true,
       ringBudget
@@ -2851,8 +3012,9 @@ function repairEligibleUnprojectedHoles(
 }
 
 // Inserts exact collinear points in AEQD via targeted adaptive bisection for non-antimeridian
-// (<= 180 deg) output Polygon members (and <= 180 deg interior holes of > 180 deg polar/antimeridian
-// outer rings) whose unprojected lon/lat rings self-intersect or flip orientation.
+// output Polygon members (including wide > 180 deg chords that do not cross +/-180 deg, and
+// non-antimeridian interior holes of polar/antimeridian outer rings) whose unprojected lon/lat
+// rings self-intersect or flip orientation.
 function repairUnprojectedPolygonalOutput(
   type: string,
   aeqdCoords: unknown,
@@ -2865,16 +3027,34 @@ function repairUnprojectedPolygonalOutput(
   if (type === "Polygon") {
     const aeqdRings = aeqdCoords as Position[][];
     const unprojRings = unprojCoords as Position[][];
-    if (maxPolygonLonJump(unprojRings) <= 180) {
-      if (
-        !hasPolygonOrientationFlipped(unprojRings, aeqdRings) &&
-        isProjectedPolygonValid(unprojRings)
-      ) {
-        return unprojCoords;
-      }
-      const repaired = bisectPolygonAdaptive(
+    let workAeqd = aeqdRings;
+    let workUnproj = unprojRings;
+    let splitWide = false;
+    let polyEligible = maxPolygonLonJump(unprojRings) <= 180;
+    if (!polyEligible) {
+      const splitPoly = splitNonAntimeridianWidePolygon(
         aeqdRings,
         unprojRings,
+        mapInverse,
+        MAX_DENSIFIED_VERTICES
+      );
+      if (splitPoly !== null) {
+        workAeqd = splitPoly.aeqd;
+        workUnproj = splitPoly.unproj;
+        splitWide = true;
+        polyEligible = true;
+      }
+    }
+    if (polyEligible) {
+      if (
+        !hasPolygonOrientationFlipped(workUnproj, workAeqd) &&
+        isProjectedPolygonValid(workUnproj)
+      ) {
+        return splitWide ? workUnproj : unprojCoords;
+      }
+      const repaired = bisectPolygonAdaptive(
+        workAeqd,
+        workUnproj,
         mapInverse,
         true,
         MAX_DENSIFIED_VERTICES
@@ -2910,20 +3090,46 @@ function repairUnprojectedPolygonalOutput(
   const curUnproj: Position[][][] = unprojPolys.slice();
   let modified = false;
 
-  // Step A: repair each eligible (<= 180 deg) output Polygon member individually,
-  // and repair <= 180 deg interior holes of > 180 deg polar/antimeridian members
+  // Step A: repair each non-antimeridian output Polygon member individually (pre-splitting wide
+  // non-antimeridian chords > 180 deg), and repair eligible interior holes of polar/AM members
   for (let p = 0; p < nPolys; p++) {
     const memberBudget = MAX_DENSIFIED_VERTICES - (totalVerts - memberVerts[p]);
+    let workAeqd = curAeqd[p];
+    let workUnproj = curUnproj[p];
+    let splitWide = false;
+    if (!eligible[p]) {
+      const splitPoly = splitNonAntimeridianWidePolygon(
+        workAeqd,
+        workUnproj,
+        mapInverse,
+        memberBudget
+      );
+      if (splitPoly !== null) {
+        workAeqd = splitPoly.aeqd;
+        workUnproj = splitPoly.unproj;
+        splitWide = true;
+        eligible[p] = true;
+        eligibleCount++;
+      }
+    }
     if (eligible[p]) {
       if (
-        !hasPolygonOrientationFlipped(curUnproj[p], curAeqd[p]) &&
-        isProjectedPolygonValid(curUnproj[p])
+        !hasPolygonOrientationFlipped(workUnproj, workAeqd) &&
+        isProjectedPolygonValid(workUnproj)
       ) {
+        if (splitWide) {
+          const splitVerts = countPolygonVertices(workUnproj);
+          totalVerts = totalVerts - memberVerts[p] + splitVerts;
+          memberVerts[p] = splitVerts;
+          curAeqd[p] = workAeqd;
+          curUnproj[p] = workUnproj;
+          modified = true;
+        }
         continue;
       }
       const repaired = bisectPolygonAdaptive(
-        curAeqd[p],
-        curUnproj[p],
+        workAeqd,
+        workUnproj,
         mapInverse,
         true,
         memberBudget

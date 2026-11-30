@@ -4368,3 +4368,231 @@ def test_audit_57_2_line_intersect_kinks_ulp_floor() -> None:
         {"line1": l1_tk2, "line2": l2_tk2},
         TurfResult(ok=True, result=feature_collection([feature(point_geom(999.0, 999.0))])),
     ).verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_audit_65_2_chamfered_antimeridian_octagon_winding() -> None:
+    """65-2: _is_pure_planar_chord_ring must not false-positive chamfered Pacific antimeridian octagons."""
+    from oracles import _check_rfc7946_winding, _is_pure_planar_chord_ring
+
+    am_ccw_ring = [
+        [110.0, -15.0],
+        [100.0, -30.0],
+        [-100.0, -30.0],
+        [-110.0, -15.0],
+        [-110.0, 15.0],
+        [-100.0, 30.0],
+        [100.0, 30.0],
+        [110.0, 15.0],
+        [110.0, -15.0],
+    ]
+    am_cw_ring = list(reversed(am_ccw_ring))
+    assert not _is_pure_planar_chord_ring(am_ccw_ring)
+    assert _check_rfc7946_winding(polygon_geom([am_ccw_ring])) is None
+    assert _check_rfc7946_winding(polygon_geom([am_cw_ring])) is not None
+
+    # Sweep rotated and scaled chamfered Pacific antimeridian octagons (0 FPs)
+    pac_base = [((lon + 360.0) % 360.0 - 180.0, lat) for lon, lat in am_ccw_ring[:-1]]
+    checked = 0
+    for scale in (0.25, 0.5, 0.75, 1.0):
+        for ang_deg in range(0, 180, 15):
+            ang = math.radians(ang_deg)
+            ca, sa = math.cos(ang), math.sin(ang)
+            pts: list[list[float]] = []
+            ok = True
+            for dx, dy in pac_base:
+                rx = (dx * ca - dy * sa) * scale
+                ry = (dx * sa + dy * ca) * scale
+                if abs(ry) >= 85.0 or abs(rx) >= 175.0:
+                    ok = False
+                    break
+                lon_u = 180.0 + rx
+                lon = lon_u - 360.0 if lon_u > 180.0 else lon_u
+                pts.append([lon, ry])
+            if not ok:
+                continue
+            pts.append(pts[0])
+            assert not _is_pure_planar_chord_ring(pts), f"FP at scale={scale}, ang={ang_deg}"
+            assert _check_rfc7946_winding(polygon_geom([pts])) is None
+            assert _check_rfc7946_winding(polygon_geom([list(reversed(pts))])) is not None
+            checked += 1
+    assert checked >= 40
+
+
+def test_audit_65_3_critical_transition_per_component_bracket() -> None:
+    """65-3: Per-component geometric bracket catches dropped/swapped/split non-critical islands alongside a critical sliver."""
+    from oracles import _aeqd_inverse, _iter_polygon_components, _prepare_buffer_member_expected
+    from shapely.geometry import Polygon as ShpPolygon
+    from shapely.geometry.polygon import orient as shapely_orient
+
+    m_per_deg = math.pi / 180.0 * TURF_EARTH_RADIUS_M
+
+    def deg_box_m(lon0: float, lat0: float, w_m: float, h_m: float) -> list[list[list[float]]]:
+        dlat = (h_m / m_per_deg) / 2.0
+        dlon = (w_m / (m_per_deg * math.cos(math.radians(lat0)))) / 2.0
+        return [
+            [
+                [lon0 - dlon, lat0 - dlat],
+                [lon0 + dlon, lat0 - dlat],
+                [lon0 + dlon, lat0 + dlat],
+                [lon0 - dlon, lat0 + dlat],
+                [lon0 - dlon, lat0 - dlat],
+            ]
+        ]
+
+    # 3-part MultiPolygon eroded by -10 km:
+    # C1 (lon=0): dominant 1000 km; C2 (lon=12): critical sliver (~20,003 m); C3 (lon=15): non-critical (~20,500 m, ~29.8 ha)
+    mp_crit = {
+        "type": "MultiPolygon",
+        "coordinates": [
+            deg_box_m(0.0, 0.0, 1_000_000.0, 1_000_000.0),
+            deg_box_m(12.0, 0.0, 20_003.0, 20_003.0),
+            deg_box_m(15.0, 0.0, 20_500.0, 20_500.0),
+        ],
+    }
+    payload = {"geom": mp_crit, "radius": -10.0, "units": "kilometers", "steps": 8}
+    _, l0, p0, _, dr, orig_p, exp_p = _prepare_buffer_member_expected(mp_crit, -10_000.0, 8)
+    assert dr == "" and orig_p is not None and exp_p is not None
+    comps = sorted(_iter_polygon_components(exp_p), key=lambda g: g.centroid.x)
+    assert len(comps) == 3
+    c1, c2, c3 = comps
+
+    def to_mp_feat(polys: list[ShpPolygon]) -> dict:
+        coords = []
+        for poly in polys:
+            ccw = shapely_orient(poly, sign=1.0)
+            coords.append([[list(_aeqd_inverse(float(x), float(y), l0, p0)) for x, y in ccw.exterior.coords]])
+        return feature({"type": "MultiPolygon", "coordinates": coords})
+
+    # Exact 3-part output -> PASS
+    assert evaluate_buffer(payload, TurfResult(ok=True, result=to_mp_feat([c1, c2, c3]))).verdict == Verdict.PASS
+    # Legitimate critical transition (critical C2 vanishes, C1 & C3 kept) -> PASS
+    assert evaluate_buffer(payload, TurfResult(ok=True, result=to_mp_feat([c1, c3]))).verdict == Verdict.PASS
+    # Buggy output dropping non-critical C3 while keeping C1 & critical C2 -> MUST be SUSPECTED_TURF_BUG
+    assert evaluate_buffer(payload, TurfResult(ok=True, result=to_mp_feat([c1, c2]))).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Buggy 1-for-1 component swap when turf_parts == exp_parts (expected drops C2 -> {C1, C3}; buggy drops C3 & keeps C2 -> {C1, C2})
+    mp_crit_geos_drop = {
+        "type": "MultiPolygon",
+        "coordinates": [
+            deg_box_m(0.0, 0.0, 1_000_000.0, 1_000_000.0),
+            deg_box_m(12.0, 0.0, 20_000.5, 20_000.5),
+            deg_box_m(15.0, 0.0, 20_500.0, 20_500.0),
+        ],
+    }
+    pl_swap = {"geom": mp_crit_geos_drop, "radius": -10.0, "units": "kilometers", "steps": 8}
+    _, ls0, ps0, _, drs, orig_s, exp_s = _prepare_buffer_member_expected(mp_crit_geos_drop, -10_000.0, 8)
+    assert drs == "" and orig_s is not None and exp_s is not None
+    plus_s = sorted(_iter_polygon_components(orig_s.buffer(-9_998.0, quad_segs=8)), key=lambda g: g.centroid.x)
+    assert len(plus_s) == 3
+    exp_s_comps = sorted(_iter_polygon_components(exp_s), key=lambda g: g.centroid.x)
+    c1_s = exp_s_comps[0]
+    c3_s = exp_s_comps[-1]
+    c2_cx, c2_cy = plus_s[1].centroid.x, plus_s[1].centroid.y
+    c2_sliv = ShpPolygon(
+        [(c2_cx - 0.1, c2_cy - 0.1), (c2_cx + 0.1, c2_cy - 0.1), (c2_cx + 0.1, c2_cy + 0.1), (c2_cx - 0.1, c2_cy + 0.1), (c2_cx - 0.1, c2_cy - 0.1)]
+    )
+
+    def to_mp_feat_s(polys: list[ShpPolygon]) -> dict:
+        coords = []
+        for poly in polys:
+            ccw = shapely_orient(poly, sign=1.0)
+            coords.append([[list(_aeqd_inverse(float(x), float(y), ls0, ps0)) for x, y in ccw.exterior.coords]])
+        return feature({"type": "MultiPolygon", "coordinates": coords})
+
+    assert evaluate_buffer(pl_swap, TurfResult(ok=True, result=to_mp_feat_s([c1_s, c2_sliv]))).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_buffer(pl_swap, TurfResult(ok=True, result=to_mp_feat_s([c1_s, c2_sliv, c3_s]))).verdict == Verdict.PASS
+
+    # Fabricated spurious island outside buf_plus while dropping critical C2 -> SUSPECTED_TURF_BUG
+    spurious = ShpPolygon([(-700_000.0, 0.0), (-699_900.0, 0.0), (-699_900.0, 100.0), (-700_000.0, 100.0), (-700_000.0, 0.0)])
+    assert evaluate_buffer(payload, TurfResult(ok=True, result=to_mp_feat([c1, c3, spurious]))).verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_audit_63_1_tier3_cylinder_cut_avoids_edge_crossings() -> None:
+    """63-1: Tier 3 cylinder cut avoids edge-edge intersection x-coords between g1 and g2."""
+    from oracles import _choose_cylinder_cut_lon, align_am_shapely_pair, to_shapely_am
+    from oracles_ext import evaluate_predicate_ext
+
+    gc_d1 = {
+        "type": "GeometryCollection",
+        "geometries": [
+            {
+                "type": "Polygon",
+                "bbox": [170.0, 25.0, -170.0, 35.0],
+                "coordinates": [[[170.0, 25.0], [-170.0, 25.0], [-170.0, 35.0], [170.0, 35.0], [170.0, 25.0]]],
+            },
+            linestring_geom([[-180.0, -10.0], [180.0, 10.0]]),
+        ],
+    }
+    ls_d2 = linestring_geom([[-180.0, 10.0], [180.0, -10.0]])
+    x0 = _choose_cylinder_cut_lon(to_shapely_am(gc_d1), to_shapely_am(ls_d2))
+    assert abs(x0) > 1.0, f"Tier 3 cut landed on crossing x=0: {x0}"
+    a1, a2 = align_am_shapely_pair(gc_d1, ls_d2)
+    assert a1.relate(a2) == "0F2F01102"
+    assert evaluate_predicate_ext("booleanCrosses", {"geom1": gc_d1, "geom2": ls_d2}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_predicate_ext("booleanCrosses", {"geom1": gc_d1, "geom2": ls_d2}, TurfResult(ok=True, result=False)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_predicate_ext("booleanTouches", {"geom1": gc_d1, "geom2": ls_d2}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+    assert evaluate_predicate_ext("booleanTouches", {"geom1": gc_d1, "geom2": ls_d2}, TurfResult(ok=True, result=True)).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Symmetry check: swapping geom1 and geom2 gives identical predicate truth values
+    b2, b1 = align_am_shapely_pair(ls_d2, gc_d1)
+    assert b2.crosses(b1) is True and b2.touches(b1) is False
+
+    # Diagonal line crossing a full-longitude polygon boundary at (0, 0)
+    gc_band = {
+        "type": "GeometryCollection",
+        "geometries": [
+            {
+                "type": "Polygon",
+                "bbox": [170.0, 25.0, -170.0, 35.0],
+                "coordinates": [[[170.0, 25.0], [-170.0, 25.0], [-170.0, 35.0], [170.0, 35.0], [170.0, 25.0]]],
+            },
+            polygon_geom([[[-180.0, -20.0], [180.0, -20.0], [180.0, 0.0], [-180.0, 0.0], [-180.0, -20.0]]]),
+        ],
+    }
+    ls_cross_poly = linestring_geom([[-180.0, -10.0], [180.0, 10.0]])
+    x0_band = _choose_cylinder_cut_lon(to_shapely_am(gc_band), to_shapely_am(ls_cross_poly))
+    assert abs(x0_band) > 1.0
+    assert evaluate_predicate_ext("booleanCrosses", {"geom1": gc_band, "geom2": ls_cross_poly}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_predicate_ext("booleanTouches", {"geom1": gc_band, "geom2": ls_cross_poly}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+
+
+def test_audit_65_1_buffer_wide_non_antimeridian_oracle_eval() -> None:
+    """65-1: evaluate_buffer rejects un-repaired >180 deg CW/self-intersecting mid-lat outputs and passes repaired outputs."""
+    from oracles import _aeqd_inverse, _prepare_buffer_member_expected
+    from shapely.geometry.polygon import orient as shapely_orient
+
+    def densify_aeqd_ring(coords: list[tuple[float, float]], segs: int = 16) -> list[tuple[float, float]]:
+        out: list[tuple[float, float]] = [coords[0]]
+        for i in range(len(coords) - 1):
+            x1, y1 = coords[i]
+            x2, y2 = coords[i + 1]
+            for k in range(1, segs):
+                t = k / segs
+                out.append((x1 + (x2 - x1) * t, y1 + (y2 - y1) * t))
+            out.append((x2, y2))
+        return out
+
+    for coords, rad_km in (
+        ([[-89.0, 45.0], [89.0, 45.0], [0.0, 70.0], [-89.0, 45.0]], 100.0),
+        ([[-49.0, 60.0], [129.0, 60.0], [40.0, 75.0], [-49.0, 60.0]], 150.0),
+        ([[-89.0, 60.0], [89.0, 60.0], [0.0, 72.0]], 150.0),
+        ([[-95.0, 45.0], [95.0, 45.0], [0.0, 65.0], [-95.0, 45.0]], 50.0),
+    ):
+        g = linestring_geom(coords)
+        pl = {"geom": g, "radius": rad_km, "units": "kilometers", "steps": 8}
+        _, l0, p0, _, dr, _, exp_p = _prepare_buffer_member_expected(g, rad_km * 1000.0, 8)
+        assert dr == "" and exp_p is not None
+        ccw = shapely_orient(exp_p, sign=1.0)
+        raw_rings = [
+            [list(_aeqd_inverse(float(x), float(y), l0, p0)) for x, y in ccw.exterior.coords],
+            *[[list(_aeqd_inverse(float(x), float(y), l0, p0)) for x, y in h.coords] for h in ccw.interiors],
+        ]
+        repaired_rings = [
+            [list(_aeqd_inverse(float(x), float(y), l0, p0)) for x, y in densify_aeqd_ring(list(ccw.exterior.coords))],
+            *[
+                [list(_aeqd_inverse(float(x), float(y), l0, p0)) for x, y in densify_aeqd_ring(list(h.coords))]
+                for h in ccw.interiors
+            ],
+        ]
+        assert evaluate_buffer(pl, TurfResult(ok=True, result=feature(polygon_geom(raw_rings)))).verdict == Verdict.SUSPECTED_TURF_BUG
+        assert evaluate_buffer(pl, TurfResult(ok=True, result=feature(polygon_geom(repaired_rings)))).verdict == Verdict.PASS

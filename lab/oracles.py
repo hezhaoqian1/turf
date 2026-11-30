@@ -452,6 +452,34 @@ def _pick_cut_in_gaps(
     return best_width, best_mid
 
 
+def _collect_cylinder_intersection_xs_mod360(
+    atoms1: list[BaseGeometry],
+    atoms2: list[BaseGeometry],
+    out: list[float],
+) -> None:
+    """Collect x-coordinates (mod 360) of all intersections between atoms1 and 360-shifted atoms2."""
+    for a1 in atoms1:
+        a1_xmin, a1_ymin, a1_xmax, a1_ymax = a1.bounds
+        for a2 in atoms2:
+            a2_xmin, a2_ymin, a2_xmax, a2_ymax = a2.bounds
+            if a1_ymax < a2_ymin or a2_ymax < a1_ymin:
+                continue
+            k_lo = math.floor((a1_xmin - a2_xmax) / 360.0)
+            k_hi = math.ceil((a1_xmax - a2_xmin) / 360.0)
+            if k_hi - k_lo > 24:
+                k_mid = round((0.5 * (a1_xmin + a1_xmax) - 0.5 * (a2_xmin + a2_xmax)) / 360.0)
+                k_lo = max(k_lo, k_mid - 12)
+                k_hi = min(k_hi, k_mid + 12)
+            for k in range(k_lo, k_hi + 1):
+                dx = 360.0 * k
+                if a2_xmax + dx < a1_xmin or a2_xmin + dx > a1_xmax:
+                    continue
+                a2_k = a2 if k == 0 else shapely_translate(a2, xoff=dx)
+                inter = a1.intersection(a2_k)
+                if not inter.is_empty:
+                    _collect_vertex_xs_mod360(inter, out)
+
+
 def _choose_cylinder_cut_lon(g1: BaseGeometry, g2: BaseGeometry) -> float:
     """Pick a seam longitude x0 in [-180, 180) preserving exact cylinder topology on [x0, x0+360]."""
     atoms1 = _iter_atomic_geoms(g1)
@@ -479,7 +507,10 @@ def _choose_cylinder_cut_lon(g1: BaseGeometry, g2: BaseGeometry) -> float:
         elif cand2 is not None:
             cand = cand2
         else:
-            # Tier 3: both cover all 360 deg; cut strictly away from all vertices.
+            # Tier 3: both cover all 360 deg; cut strictly away from all vertices and
+            # cylinder-domain intersections between g1 and g2.
+            _collect_cylinder_intersection_xs_mod360(atoms1, atoms2, vertex_xs_raw)
+            avoid_xs = sorted(set(vertex_xs_raw))
             vertex_intervals = [(vx, vx) for vx in avoid_xs]
             cand = _pick_cut_in_gaps(_circle_gaps(vertex_intervals), [])
 
@@ -656,17 +687,25 @@ def count_interior_rings(geom: BaseGeometry) -> int:
     return 0
 
 
+def _iter_polygon_components(geom: BaseGeometry) -> list[Polygon]:
+    """Return all non-degenerate (positive-area) polygonal components."""
+    if geom.is_empty:
+        return []
+    if isinstance(geom, Polygon):
+        return [geom] if float(geom.area) > 0.0 else []
+    if isinstance(geom, MultiPolygon):
+        return [p for p in geom.geoms if not p.is_empty and float(p.area) > 0.0]
+    if isinstance(geom, GeometryCollection):
+        out: list[Polygon] = []
+        for sub in geom.geoms:
+            out.extend(_iter_polygon_components(sub))
+        return out
+    return []
+
+
 def count_polygon_components(geom: BaseGeometry) -> int:
     """Count non-degenerate (positive-area) polygonal components."""
-    if geom.is_empty:
-        return 0
-    if isinstance(geom, Polygon):
-        return 1 if float(geom.area) > 0.0 else 0
-    if isinstance(geom, MultiPolygon):
-        return sum(1 for p in geom.geoms if not p.is_empty and float(p.area) > 0.0)
-    if isinstance(geom, GeometryCollection):
-        return sum(count_polygon_components(sub) for sub in geom.geoms)
-    return 0
+    return len(_iter_polygon_components(geom))
 
 
 def _signed_ring_area_2d(ring: list[list[float]]) -> float:
@@ -1907,11 +1946,13 @@ def _is_pure_planar_chord_ring(ring: list[list[float]]) -> bool:
             and abs(t2 - 2.0 * t1) <= 0.15 * t2 + 1e-4
         ):
             return True
-        # steps=1 single-chord bevel corner on a buffered Polygon: bevel chord meets both
-        # adjacent polygon sides at equal half-turn angles t1 ~= t2 (corner turn <= ~135 deg).
+        # steps=1 single-chord bevel corner on a buffered Polygon: short bevel chord meets both
+        # adjacent long polygon sides at tightly matched half-turn angles t1 ~= t2 (turn <= ~135 deg).
         return (
-            t1 <= 3.0 * math.pi / 8.0 + 0.05
-            and abs(t1 - t2) <= min(0.02, 0.08 * (t1 + t2)) + 1e-4
+            l1 < 0.08 * l_ch
+            and l1 < 0.38 * l2
+            and t1 <= 3.0 * math.pi / 8.0 + 0.05
+            and abs(t1 - t2) <= min(0.0025, 0.02 * (t1 + t2)) + 1e-4
         )
 
     for i in jumps:
@@ -3659,26 +3700,63 @@ def evaluate_buffer(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult
             rationale="Buffer output dropped or fabricated interior hole(s) compared to AEQD+GEOS.",
         )
 
-    exp_parts = count_polygon_components(expected_proj)
-    turf_parts = count_polygon_components(turf_proj)
-    if turf_parts != exp_parts:
+    exp_comps = _iter_polygon_components(expected_proj)
+    turf_comps = _iter_polygon_components(turf_proj)
+    exp_parts = len(exp_comps)
+    turf_parts = len(turf_comps)
+    parts_mismatch = turf_parts != exp_parts
+    if not parts_mismatch and exp_parts > 1:
+        parts_mismatch = not (
+            all(c_exp.intersects(turf_proj) for c_exp in exp_comps)
+            and all(c_turf.intersects(expected_proj) for c_turf in turf_comps)
+        )
+    if parts_mismatch:
         is_critical_transition = False
         if dist_m != 0.0:
-            eps = max(2e-4 * abs(dist_m), 1e-7)
-            r_minus = max(0.0, dist_m - eps) if dist_m > 0.0 else dist_m - eps
-            r_plus = min(0.0, dist_m + eps) if dist_m < 0.0 else dist_m + eps
-            n_minus = count_polygon_components(orig_proj.buffer(r_minus, quad_segs=steps))
-            n_plus = count_polygon_components(orig_proj.buffer(r_plus, quad_segs=steps))
+            eps = min(max(2e-4 * abs(dist_m), 1e-7), 0.5 * abs(dist_m))
+            r_minus = dist_m - eps
+            r_plus = dist_m + eps
+            buf_minus = orig_proj.buffer(r_minus, quad_segs=steps)
+            buf_plus = orig_proj.buffer(r_plus, quad_segs=steps)
+            minus_comps = _iter_polygon_components(buf_minus)
+            plus_comps = _iter_polygon_components(buf_plus)
+            n_minus = len(minus_comps)
+            n_plus = len(plus_comps)
             lo = min(exp_parts, n_minus, n_plus)
             hi = max(exp_parts, n_minus, n_plus)
-            is_critical_transition = lo <= turf_parts <= hi and (
-                n_minus != n_plus or n_minus != exp_parts or n_plus != exp_parts
-            )
+            if (
+                lo <= turf_parts <= hi
+                and (n_minus != n_plus or n_minus != exp_parts or n_plus != exp_parts)
+                and all(c_in.intersects(turf_proj) for c_in in minus_comps)
+                and all(
+                    sum(1 for c_out in plus_comps if c_turf.intersects(c_out)) == 1
+                    for c_turf in turf_comps
+                )
+            ):
+                clusters_ok = True
+                for c_out in plus_comps:
+                    c_n_minus = sum(1 for c_in in minus_comps if c_in.intersects(c_out))
+                    c_n_exp = sum(1 for c_exp in exp_comps if c_exp.intersects(c_out))
+                    c_n_turf = sum(1 for c_turf in turf_comps if c_turf.intersects(c_out))
+                    c_lo = min(c_n_exp, c_n_minus, 1)
+                    c_hi = max(c_n_exp, c_n_minus, 1)
+                    if not (c_lo <= c_n_turf <= c_hi):
+                        clusters_ok = False
+                        break
+                    if c_n_turf != c_n_exp and c_n_minus == 1 and c_n_exp == 1:
+                        clusters_ok = False
+                        break
+                is_critical_transition = clusters_ok
         if not is_critical_transition:
+            mismatch_kind = (
+                "polygon component count mismatch"
+                if turf_parts != exp_parts
+                else "polygon component correspondence mismatch"
+            )
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=(
-                    f"Turf buffer polygon component count mismatch: "
+                    f"Turf buffer {mismatch_kind}: "
                     f"turf={turf_parts}, expected={exp_parts} (rel_sym_diff={rel_err:.3e})"
                 ),
                 turf_summary={"components": turf_parts, "aeqd_area_m2": turf_area},
