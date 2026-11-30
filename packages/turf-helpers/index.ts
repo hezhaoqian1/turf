@@ -676,6 +676,16 @@ export function round(num: number, precision = 0): number {
   return Math.round(num * multiplier) / multiplier;
 }
 
+// Format invalid unit values safely for error messages (including Symbol / null-prototype objects).
+function formatUnitLabel(units: unknown): string {
+  if (typeof units === "string") return units;
+  try {
+    return String(units);
+  } catch {
+    return Object.prototype.toString.call(units);
+  }
+}
+
 /**
  * Convert a distance measurement (assuming a spherical Earth) from radians to a more friendly unit.
  * Valid units: miles, nauticalmiles, inches, yards, meters, metres, kilometers, centimeters, feet
@@ -690,9 +700,13 @@ export function radiansToLength(
   radians: number,
   units: Units = "kilometers"
 ): number {
-  const factor = factors[units];
+  const factor =
+    typeof units === "string" &&
+    Object.prototype.hasOwnProperty.call(factors, units)
+      ? factors[units]
+      : undefined;
   if (!factor) {
-    throw new Error(units + " units is invalid");
+    throw new Error(formatUnitLabel(units) + " units is invalid");
   }
   return radians * factor;
 }
@@ -711,9 +725,13 @@ export function lengthToRadians(
   distance: number,
   units: Units = "kilometers"
 ): number {
-  const factor = factors[units];
+  const factor =
+    typeof units === "string" &&
+    Object.prototype.hasOwnProperty.call(factors, units)
+      ? factors[units]
+      : undefined;
   if (!factor) {
-    throw new Error(units + " units is invalid");
+    throw new Error(formatUnitLabel(units) + " units is invalid");
   }
   return distance / factor;
 }
@@ -833,12 +851,20 @@ export function convertArea(
     throw new Error("area must be a positive number");
   }
 
-  const startFactor = areaFactors[originalUnit];
+  const startFactor =
+    typeof originalUnit === "string" &&
+    Object.prototype.hasOwnProperty.call(areaFactors, originalUnit)
+      ? areaFactors[originalUnit]
+      : undefined;
   if (!startFactor) {
     throw new Error("invalid original units");
   }
 
-  const finalFactor = areaFactors[finalUnit];
+  const finalFactor =
+    typeof finalUnit === "string" &&
+    Object.prototype.hasOwnProperty.call(areaFactors, finalUnit)
+      ? areaFactors[finalUnit]
+      : undefined;
   if (!finalFactor) {
     throw new Error("invalid final units");
   }

@@ -846,3 +846,126 @@ test("turf-helpers -- Issue #1284 - Prevent mutating Properties", (t) => {
   t.deepEqual(feature(coord).properties, {});
   t.end();
 });
+
+test("turf-helpers -- reject prototype-key and non-string unit lookups cleanly", (t) => {
+  type LengthUnitArg = Parameters<typeof radiansToLength>[1];
+  type AreaUnitArg = Parameters<typeof convertArea>[1];
+
+  const protoKeys = [
+    "toString",
+    "constructor",
+    "valueOf",
+    "hasOwnProperty",
+    "__proto__",
+  ];
+
+  for (const key of protoKeys) {
+    t.throws(
+      () => radiansToLength(1, key as unknown as LengthUnitArg),
+      new RegExp(`^Error: ${key} units is invalid$`),
+      `radiansToLength rejects prototype key ${key}`
+    );
+    t.throws(
+      () => lengthToRadians(1, key as unknown as LengthUnitArg),
+      new RegExp(`^Error: ${key} units is invalid$`),
+      `lengthToRadians rejects prototype key ${key}`
+    );
+    t.throws(
+      () => lengthToDegrees(1, key as unknown as LengthUnitArg),
+      new RegExp(`^Error: ${key} units is invalid$`),
+      `lengthToDegrees rejects prototype key ${key}`
+    );
+    t.throws(
+      () => convertLength(1, key as unknown as LengthUnitArg, "meters"),
+      new RegExp(`^Error: ${key} units is invalid$`),
+      `convertLength rejects prototype originalUnit ${key}`
+    );
+    t.throws(
+      () => convertLength(1, "meters", key as unknown as LengthUnitArg),
+      new RegExp(`^Error: ${key} units is invalid$`),
+      `convertLength rejects prototype finalUnit ${key}`
+    );
+    t.throws(
+      () => convertArea(1, key as unknown as AreaUnitArg, "meters"),
+      /^Error: invalid original units$/,
+      `convertArea rejects prototype originalUnit ${key}`
+    );
+    t.throws(
+      () => convertArea(1, "meters", key as unknown as AreaUnitArg),
+      /^Error: invalid final units$/,
+      `convertArea rejects prototype finalUnit ${key}`
+    );
+  }
+
+  // Standard string/number/null error formatting is preserved
+  t.throws(
+    () => radiansToLength(1, "foo" as unknown as LengthUnitArg),
+    /^Error: foo units is invalid$/,
+    "radiansToLength preserves invalid string message"
+  );
+  t.throws(
+    () => lengthToRadians(1, null as unknown as LengthUnitArg),
+    /^Error: null units is invalid$/,
+    "lengthToRadians preserves null message"
+  );
+  t.throws(
+    () => radiansToLength(1, 123 as unknown as LengthUnitArg),
+    /^Error: 123 units is invalid$/,
+    "radiansToLength preserves numeric message"
+  );
+
+  // Symbol and null-prototype objects throw clean Error (not TypeError)
+  const badValues: Array<[string, unknown]> = [
+    ["Symbol", Symbol("km")],
+    ["Object.create(null)", Object.create(null)],
+  ];
+  for (const [label, value] of badValues) {
+    for (const [fnName, fn] of [
+      [
+        "radiansToLength",
+        () => radiansToLength(1, value as unknown as LengthUnitArg),
+      ],
+      [
+        "lengthToRadians",
+        () => lengthToRadians(1, value as unknown as LengthUnitArg),
+      ],
+      [
+        "convertArea originalUnit",
+        () => convertArea(1, value as unknown as AreaUnitArg, "meters"),
+      ],
+      [
+        "convertArea finalUnit",
+        () => convertArea(1, "meters", value as unknown as AreaUnitArg),
+      ],
+    ] as const) {
+      let caught: unknown;
+      try {
+        fn();
+      } catch (err) {
+        caught = err;
+      }
+      t.ok(
+        caught instanceof Error && !(caught instanceof TypeError),
+        `${fnName} throws domain Error (not TypeError) for ${label}`
+      );
+      t.ok(
+        caught instanceof Error && /units/.test(caught.message),
+        `${fnName} error mentions units for ${label}`
+      );
+    }
+  }
+
+  // Exported lookup maps remain standard plain objects
+  t.equal(
+    Object.getPrototypeOf(turf.factors),
+    Object.prototype,
+    "factors retains Object.prototype"
+  );
+  t.equal(
+    Object.getPrototypeOf(turf.areaFactors),
+    Object.prototype,
+    "areaFactors retains Object.prototype"
+  );
+
+  t.end();
+});
