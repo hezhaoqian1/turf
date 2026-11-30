@@ -22,7 +22,23 @@ function booleanWithin(
   feature1: Feature<any> | Geometry,
   feature2: Feature<any> | Geometry
 ): boolean {
-  return booleanContains(feature2, feature1);
+  try {
+    return booleanContains(feature2, feature1);
+  } catch (err) {
+    if (err instanceof Error) {
+      if (err.message.startsWith("feature1 ")) {
+        throw new Error("feature2 " + err.message.slice("feature1 ".length), {
+          cause: err,
+        });
+      }
+      if (err.message.startsWith("feature2 ")) {
+        throw new Error("feature1 " + err.message.slice("feature2 ".length), {
+          cause: err,
+        });
+      }
+    }
+    throw err;
+  }
 }
 
 export { booleanWithin };
