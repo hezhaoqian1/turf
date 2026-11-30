@@ -78,6 +78,7 @@ function calculateArea(geom: Geometry | null): number {
 interface RingMeta {
   coords: Position[];
   n: number;
+  allGeo360: boolean;
   allInGeoRange: boolean;
   hasAntimeridianJump: boolean;
   isPolar: boolean;
@@ -109,6 +110,7 @@ function analyzeRing(coords: Position[]): RingMeta {
     return {
       coords,
       n: 0,
+      allGeo360: false,
       allInGeoRange: false,
       hasAntimeridianJump: false,
       isPolar: false,
@@ -123,6 +125,7 @@ function analyzeRing(coords: Position[]): RingMeta {
     return {
       coords,
       n: 0,
+      allGeo360: false,
       allInGeoRange: false,
       hasAntimeridianJump: false,
       isPolar: false,
@@ -199,6 +202,7 @@ function analyzeRing(coords: Position[]): RingMeta {
     return {
       coords,
       n: 0,
+      allGeo360: false,
       allInGeoRange: false,
       hasAntimeridianJump: false,
       isPolar: false,
@@ -218,6 +222,7 @@ function analyzeRing(coords: Position[]): RingMeta {
   return {
     coords,
     n,
+    allGeo360,
     allInGeoRange,
     hasAntimeridianJump,
     isPolar,
@@ -232,10 +237,14 @@ function polygonArea(coords: Position[][]): number {
   }
   const outer = analyzeRing(coords[0]);
   const rings: RingMeta[] = [outer];
+  let allRingsGeo360 = outer.allGeo360;
   let needsExactSphere = outer.needsExactSphere;
   for (let i = 1; i < coords.length; i++) {
     const hole = analyzeRing(coords[i]);
     rings.push(hole);
+    if (hole.n > 0 && !hole.allGeo360) {
+      allRingsGeo360 = false;
+    }
     if (hole.needsExactSphere) {
       needsExactSphere = true;
     }
@@ -244,7 +253,7 @@ function polygonArea(coords: Position[][]): number {
     return 0;
   }
 
-  if (!needsExactSphere) {
+  if (!allRingsGeo360 || !needsExactSphere) {
     let total = Math.abs(chamberlainDuquetteRingArea(outer));
     for (let i = 1; i < rings.length; i++) {
       if (rings[i].n > 0) {
@@ -291,10 +300,34 @@ function polygonArea(coords: Position[][]): number {
   if (polarHoleCount === 1 && singlePolarHole !== null) {
     // Continuous RFC 7946 spherical-cap subtraction across all latitudes (no equator cliff):
     // netWrappedLon > 0 (CCW around N pole) encloses North side; < 0 (CW) encloses South side.
-    const diffNorth =
-      outerCap.nearPole === -1 && singlePolarHole.nearPole === -1
-        ? singlePolarHole.south - outerCap.south
-        : outerCap.north - singlePolarHole.north;
+    // Use pole-anchored excess near +-90 deg and equatorial excess near 0 deg so neither
+    // polar micro-annuli nor narrow equatorial bands suffer 2*pi/4*pi cancellation.
+    const bothSingleWinding =
+      Math.abs(Math.abs(outerCap.netWrappedLon) - 360) < 1 &&
+      Math.abs(Math.abs(singlePolarHole.netWrappedLon) - 360) < 1;
+    let diffNorth: number;
+    if (
+      outerCap.nearPole === 1 &&
+      singlePolarHole.nearPole === 1 &&
+      outerCap.north < Math.PI &&
+      singlePolarHole.north < Math.PI
+    ) {
+      diffNorth = outerCap.north - singlePolarHole.north;
+    } else if (
+      outerCap.nearPole === -1 &&
+      singlePolarHole.nearPole === -1 &&
+      outerCap.south < Math.PI &&
+      singlePolarHole.south < Math.PI
+    ) {
+      diffNorth = singlePolarHole.south - outerCap.south;
+    } else if (bothSingleWinding) {
+      diffNorth = singlePolarHole.eqExcess - outerCap.eqExcess;
+    } else {
+      diffNorth =
+        outerCap.nearPole === -1 && singlePolarHole.nearPole === -1
+          ? singlePolarHole.south - outerCap.south
+          : outerCap.north - singlePolarHole.north;
+    }
     bandSolid = outerCap.netWrappedLon > 0 ? diffNorth : -diffNorth;
   } else {
     bandSolid = outerCap.cap - polarHolesSolid;
@@ -329,6 +362,7 @@ const SPHERE_RADIUS_SQ = earthRadius * earthRadius;
 interface PolarCapInfo {
   north: number;
   south: number;
+  eqExcess: number;
   cap: number;
   nearPole: 1 | -1;
   netWrappedLon: number;
@@ -382,7 +416,33 @@ function erikssonTotal(coords: Position[], n: number, flip: 1 | -1): number {
   return total;
 }
 
-// Exact North/South solid angles in [0, 4*pi] and smaller cap in [0, 2*pi], anchored at the nearer pole.
+// Exact signed spherical excess between each great-circle edge and the equator:
+//   dLon - E_N(edge) = 2 * atan2(sin(dLon/2) * sin((lat1+lat2)/2), cos(dLon/2) * cos((lat1-lat2)/2))
+// Summing around a single-winding polar ring gives 2*pi - north directly without 2*pi cancellation.
+function eqExcessTotal(coords: Position[], n: number): number {
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const p1 = coords[i];
+    const p2 = coords[i + 1 === n ? 0 : i + 1];
+    const dLonDeg = wrapLonDeltaDeg(p2[0] - p1[0]);
+    const halfDLon = (dLonDeg * PI_OVER_180) / 2;
+    const sinHalfDLon =
+      dLonDeg === 180 ? 1 : dLonDeg === -180 ? -1 : Math.sin(halfDLon);
+    const cosHalfDLon =
+      dLonDeg === 180 || dLonDeg === -180 ? 0 : Math.cos(halfDLon);
+    const halfLatSum = ((p1[1] + p2[1]) * PI_OVER_180) / 2;
+    const halfLatDiff = ((p1[1] - p2[1]) * PI_OVER_180) / 2;
+    total +=
+      2 *
+      Math.atan2(
+        sinHalfDLon * Math.sin(halfLatSum),
+        cosHalfDLon * Math.cos(halfLatDiff)
+      );
+  }
+  return total;
+}
+
+// Exact North/South solid angles in [0, 4*pi], equatorial excess 2*pi - north, and smaller cap in [0, 2*pi].
 function polarCapInfo(
   coords: Position[],
   n: number,
@@ -393,9 +453,10 @@ function polarCapInfo(
   raw = raw < 0 ? ((raw % FOUR_PI) + FOUR_PI) % FOUR_PI : raw % FOUR_PI;
   const north = flip === 1 ? raw : FOUR_PI - raw;
   const south = flip === -1 ? raw : FOUR_PI - raw;
+  const eqExcess = (netWrappedLon > 0 ? 1 : -1) * eqExcessTotal(coords, n);
   const nearPole: 1 | -1 = north <= TWO_PI ? 1 : -1;
   const cap = nearPole === 1 ? north : south;
-  return { north, south, cap, nearPole, netWrappedLon };
+  return { north, south, eqExcess, cap, nearPole, netWrappedLon };
 }
 
 // Non-polar rings have winding number 0 around both poles, so Stokes' theorem on S^2 \ {N, S}

@@ -3162,10 +3162,25 @@ def _geodesic_ring_area(geod: Geodesic, ring: list[list[float]]) -> float:
     return abs(float(area_signed))
 
 
-def _sphere_polar_cap_area(
+def _polar_ring_pts_net(ring: list[list[float]]) -> tuple[list[list[float]], float]:
+    pts = (
+        ring[:-1]
+        if len(ring) > 1 and ring[0][0] == ring[-1][0] and ring[0][1] == ring[-1][1]
+        else ring
+    )
+    m = len(pts)
+    net = (
+        sum(_wrap_dlon_deg(float(pts[i][0]), float(pts[(i + 1) % m][0])) for i in range(m))
+        if m >= 2
+        else 0.0
+    )
+    return pts, net
+
+
+def _sphere_polar_cap_solid(
     pts: list[list[float]], net: float, south: bool = False
 ) -> float:
-    """Pole-anchored exact spherical excess on S^2 without area0/2 cancellation."""
+    """Pole-anchored exact spherical excess solid angle (sr) on S^2 without area0/2 cancellation."""
     m = len(pts)
     if m < 3:
         return 0.0
@@ -3183,22 +3198,45 @@ def _sphere_polar_cap_area(
     excess = math.fsum(terms)
     if net < 0.0:
         excess = -excess
-    return (TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M) * excess
+    return excess
+
+
+def _sphere_polar_cap_area(
+    pts: list[list[float]], net: float, south: bool = False
+) -> float:
+    """Pole-anchored exact spherical excess on S^2 without area0/2 cancellation."""
+    return (TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M) * _sphere_polar_cap_solid(
+        pts, net, south=south
+    )
+
+
+def _sphere_polar_eq_excess(pts: list[list[float]], net: float) -> float:
+    """Exact equatorial excess (2*pi - north_solid) in steradians without 2*pi cancellation."""
+    m = len(pts)
+    if m < 3:
+        return 0.0
+    terms: list[float] = []
+    for i in range(m):
+        lon1, lat1 = float(pts[i][0]), float(pts[i][1])
+        lon2, lat2 = float(pts[(i + 1) % m][0]), float(pts[(i + 1) % m][1])
+        dlon_deg = _wrap_dlon_deg(lon1, lon2)
+        half_dlon = math.radians(dlon_deg) * 0.5
+        sin_hd = 1.0 if dlon_deg == 180.0 else (-1.0 if dlon_deg == -180.0 else math.sin(half_dlon))
+        cos_hd = 0.0 if dlon_deg in (180.0, -180.0) else math.cos(half_dlon)
+        half_lat_sum = math.radians(lat1 + lat2) * 0.5
+        half_lat_diff = math.radians(lat1 - lat2) * 0.5
+        terms.append(
+            2.0 * math.atan2(sin_hd * math.sin(half_lat_sum), cos_hd * math.cos(half_lat_diff))
+        )
+    excess = math.fsum(terms)
+    if net < 0.0:
+        excess = -excess
+    return excess
 
 
 def _geodesic_ring_north_info(geod: Geodesic, ring: list[list[float]]) -> tuple[float, float, float]:
     """Return (area_north, net_lon_deg, area_ellipsoid) for a pole-enclosing ring."""
-    pts = (
-        ring[:-1]
-        if len(ring) > 1 and ring[0][0] == ring[-1][0] and ring[0][1] == ring[-1][1]
-        else ring
-    )
-    m = len(pts)
-    net = (
-        sum(_wrap_dlon_deg(float(pts[i][0]), float(pts[(i + 1) % m][0])) for i in range(m))
-        if m >= 2
-        else 0.0
-    )
+    pts, net = _polar_ring_pts_net(ring)
     if geod is GEO_SPHERE:
         area0 = 4.0 * math.pi * TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M
         return _sphere_polar_cap_area(pts, net, south=False), net, area0
@@ -3222,17 +3260,7 @@ def _close_ring_if_open(ring: list[list[float]]) -> list[list[float]]:
 
 def _geodesic_ring_south_area(geod: Geodesic, ring: list[list[float]]) -> float:
     """Return exact South-side area in [0, area0) without area0 cancellation near the South Pole."""
-    pts = (
-        ring[:-1]
-        if len(ring) > 1 and ring[0][0] == ring[-1][0] and ring[0][1] == ring[-1][1]
-        else ring
-    )
-    m = len(pts)
-    net = (
-        sum(_wrap_dlon_deg(float(pts[i][0]), float(pts[(i + 1) % m][0])) for i in range(m))
-        if m >= 2
-        else 0.0
-    )
+    pts, net = _polar_ring_pts_net(ring)
     if geod is GEO_SPHERE:
         return _sphere_polar_cap_area(pts, net, south=True)
     poly = geod.Polygon(False)
@@ -3240,6 +3268,26 @@ def _geodesic_ring_south_area(geod: Geodesic, ring: list[list[float]]) -> float:
         poly.AddPoint(float(pos[1]), float(pos[0]))
     _, _, area_south = poly.Compute(net > 0.0, False)
     return float(area_south)
+
+
+def _geodesic_ring_eq_excess_area(geod: Geodesic, ring: list[list[float]]) -> float:
+    """Return signed equatorial excess (0.5*area0 - area_north) directly without area0/2 cancellation."""
+    pts, net = _polar_ring_pts_net(ring)
+    m = len(pts)
+    if m < 3:
+        return 0.0
+    if geod is GEO_SPHERE:
+        return (TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M) * _sphere_polar_eq_excess(pts, net)
+    acc = Accumulator()
+    for i in range(m):
+        p1 = pts[i]
+        p2 = pts[(i + 1) % m]
+        res = geod.Inverse(
+            float(p1[1]), float(p1[0]), float(p2[1]), float(p2[0]), Geodesic.AREA
+        )
+        acc.Add(res["S12"])
+    excess = float(acc.Sum())
+    return -excess if net < 0.0 else excess
 
 
 def _geodesic_polygon_area(geod: Geodesic, rings: list[list[list[float]]]) -> float:
@@ -3251,14 +3299,35 @@ def _geodesic_polygon_area(geod: Geodesic, rings: list[list[list[float]]]) -> fl
         polar_holes = [h for h in holes if _ring_is_polar_enclosing(_close_ring_if_open(h))]
         non_polar_holes = [h for h in holes if not _ring_is_polar_enclosing(_close_ring_if_open(h))]
         if len(polar_holes) == 1:
-            outer_north, outer_net, area0 = _geodesic_ring_north_info(geod, outer)
-            hole_north, _, _ = _geodesic_ring_north_info(geod, polar_holes[0])
-            if outer_north > 0.5 * area0 and hole_north > 0.5 * area0:
-                outer_south = _geodesic_ring_south_area(geod, outer)
-                hole_south = _geodesic_ring_south_area(geod, polar_holes[0])
-                diff_north = hole_south - outer_south
+            if geod is GEO_SPHERE:
+                outer_pts, outer_net = _polar_ring_pts_net(outer)
+                hole_pts, hole_net = _polar_ring_pts_net(polar_holes[0])
+                outer_north_sr = _sphere_polar_cap_solid(outer_pts, outer_net, south=False)
+                hole_north_sr = _sphere_polar_cap_solid(hole_pts, hole_net, south=False)
+                if outer_north_sr < math.pi and hole_north_sr < math.pi:
+                    diff_sr = outer_north_sr - hole_north_sr
+                elif outer_north_sr > 3.0 * math.pi and hole_north_sr > 3.0 * math.pi:
+                    outer_south_sr = _sphere_polar_cap_solid(outer_pts, outer_net, south=True)
+                    hole_south_sr = _sphere_polar_cap_solid(hole_pts, hole_net, south=True)
+                    diff_sr = hole_south_sr - outer_south_sr
+                else:
+                    diff_sr = _sphere_polar_eq_excess(hole_pts, hole_net) - _sphere_polar_eq_excess(
+                        outer_pts, outer_net
+                    )
+                diff_north = (TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M) * diff_sr
             else:
-                diff_north = outer_north - hole_north
+                outer_north, outer_net, area0 = _geodesic_ring_north_info(geod, outer)
+                hole_north, _, _ = _geodesic_ring_north_info(geod, polar_holes[0])
+                if outer_north < 0.25 * area0 and hole_north < 0.25 * area0:
+                    diff_north = outer_north - hole_north
+                elif outer_north > 0.75 * area0 and hole_north > 0.75 * area0:
+                    outer_south = _geodesic_ring_south_area(geod, outer)
+                    hole_south = _geodesic_ring_south_area(geod, polar_holes[0])
+                    diff_north = hole_south - outer_south
+                else:
+                    diff_north = _geodesic_ring_eq_excess_area(
+                        geod, polar_holes[0]
+                    ) - _geodesic_ring_eq_excess_area(geod, outer)
             base = diff_north if outer_net > 0.0 else -diff_north
             return base - sum(_geodesic_ring_area(geod, h) for h in non_polar_holes)
     total = _geodesic_ring_area(geod, outer)
@@ -3522,9 +3591,16 @@ def _chamberlain_duquette_ring_area(ring: list[list[float]]) -> float:
     factor = (TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M) / 2.0
     d2r = math.pi / 180.0
     lons = [float(ring[i][0]) for i in range(n)]
+    all_in_geo_range = all(
+        abs(lons[i]) <= 180.0 and abs(float(ring[i][1])) <= 90.0 for i in range(n)
+    )
     net_lon = sum(_wrap_dlon_deg(lons[i], lons[(i + 1) % n]) for i in range(n))
     is_polar = abs(abs(net_lon) - 360.0) <= 1.0
-    if not is_polar and any(abs(lons[(i + 1) % n] - lons[i]) > 180.0 for i in range(n)):
+    if (
+        all_in_geo_range
+        and not is_polar
+        and any(abs(lons[(i + 1) % n] - lons[i]) > 180.0 for i in range(n))
+    ):
         unwrapped = [lons[0]]
         for i in range(1, n):
             unwrapped.append(unwrapped[-1] + _wrap_dlon_deg(lons[i - 1], lons[i]))
@@ -3626,6 +3702,27 @@ def _turf_ring_needs_exact_sphere(ring: list[list[float]]) -> bool:
     return is_polar or crosses_antimeridian
 
 
+def _turf_ring_valid_and_geo360(ring: list[list[float]]) -> tuple[bool, bool]:
+    """Mirror @turf/area analyzeRing() validity (n > 0) and allGeo360 flag."""
+    if len(ring) < 4 or len(ring[0]) < 2 or len(ring[-1]) < 2:
+        return False, False
+    is_closed = ring[0][0] == ring[-1][0] and ring[0][1] == ring[-1][1]
+    n = len(ring) - 1 if is_closed else len(ring)
+    if n < 3:
+        return False, False
+    all_geo360 = True
+    for i in range(n):
+        pos = ring[i]
+        if len(pos) < 2:
+            return False, False
+        lon, lat = float(pos[0]), float(pos[1])
+        if not (math.isfinite(lon) and math.isfinite(lat)):
+            return False, False
+        if abs(lon) > 360.0 or abs(lat) > 90.0:
+            all_geo360 = False
+    return True, all_geo360
+
+
 def _turf_hybrid_geom_area(geom: dict[str, Any] | None) -> float:
     """Per-polygon hybrid reference matching @turf/area (exact sphere on AM/polar/wide, CD on regular)."""
     if not isinstance(geom, dict):
@@ -3646,7 +3743,14 @@ def _turf_hybrid_geom_area(geom: dict[str, Any] | None) -> float:
         rings = geom.get("coordinates", [])
         if not rings:
             return 0.0
-        if any(_turf_ring_needs_exact_sphere(ring) for ring in rings):
+        outer_valid, all_rings_geo360 = _turf_ring_valid_and_geo360(rings[0])
+        if not outer_valid:
+            return 0.0
+        for hole in rings[1:]:
+            hole_valid, hole_geo360 = _turf_ring_valid_and_geo360(hole)
+            if hole_valid and not hole_geo360:
+                all_rings_geo360 = False
+        if all_rings_geo360 and any(_turf_ring_needs_exact_sphere(ring) for ring in rings):
             return _geodesic_polygon_area(GEO_SPHERE, rings)
         return _chamberlain_duquette_geom_area(geom)
     return 0.0

@@ -1588,3 +1588,161 @@ test("turf-area -- equatorial continuity, hemisphere winding consistency, >180 l
 
   t.end();
 });
+
+test("turf-area -- non-geo outer with wide hole (44-1) and narrow equatorial polar bands (44-2)", (t) => {
+  // Raw Chamberlain-Duquette reference (no longitude unwrapping) for non-geographic rings
+  const rawCdRing = (ring: [number, number][]): number => {
+    const isClosed =
+      ring[0][0] === ring[ring.length - 1][0] &&
+      ring[0][1] === ring[ring.length - 1][1];
+    const n = isClosed ? ring.length - 1 : ring.length;
+    const d2r = Math.PI / 180;
+    const factor = (earthRadius * earthRadius) / 2;
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+      const lo = ring[i][0] * d2r;
+      const mid = ring[(i + 1) % n][1] * d2r;
+      const hi = ring[(i + 2) % n][0] * d2r;
+      total += (hi - lo) * Math.sin(mid);
+    }
+    return Math.abs(total * factor);
+  };
+
+  // Finding 44-1: Non-geographic outer ring (|lon| > 360 or |lat| > 90) paired with
+  // a geographic hole whose span > 180 deg must stay on CD instead of collapsing to 0.
+  const nonGeoCases: Array<{
+    label: string;
+    outer: [number, number][];
+    hole: [number, number][];
+  }> = [
+    {
+      label: "[-400..400,0..80] + hole [-95..95,10..70]",
+      outer: [
+        [-400, 0],
+        [400, 0],
+        [400, 80],
+        [-400, 80],
+        [-400, 0],
+      ],
+      hole: [
+        [-95, 10],
+        [0, 10],
+        [95, 10],
+        [95, 70],
+        [0, 70],
+        [-95, 70],
+        [-95, 10],
+      ],
+    },
+    {
+      label: "[0..400,0..80] + hole [10..200,10..70]",
+      outer: [
+        [0, 0],
+        [400, 0],
+        [400, 80],
+        [0, 80],
+        [0, 0],
+      ],
+      hole: [
+        [10, 10],
+        [105, 10],
+        [200, 10],
+        [200, 70],
+        [105, 70],
+        [10, 70],
+        [10, 10],
+      ],
+    },
+    {
+      label: "[0..250,0..100] + hole [10..200,10..80]",
+      outer: [
+        [0, 0],
+        [250, 0],
+        [250, 100],
+        [0, 100],
+        [0, 0],
+      ],
+      hole: [
+        [10, 10],
+        [105, 10],
+        [200, 10],
+        [200, 80],
+        [105, 80],
+        [10, 80],
+        [10, 10],
+      ],
+    },
+  ];
+  for (const { label, outer, hole } of nonGeoCases) {
+    const got = area(polygon([outer, hole]));
+    const expected = rawCdRing(outer) - rawCdRing(hole);
+    const rel = Math.abs(got - expected) / expected;
+    t.true(
+      got > 0 && rel < 1e-12,
+      `44-1 ${label} preserves positive CD area within 1e-12 (got ${got}, expected ${expected})`
+    );
+  }
+
+  // Empty hole (n === 0) on geographic antimeridian outer must NOT disable exact sphere path
+  const amRing: [number, number][] = [
+    [179, 0],
+    [-179, 0],
+    [-179, 1],
+    [179, 1],
+    [179, 0],
+  ];
+  t.equal(
+    area({ type: "Polygon", coordinates: [amRing, []] }),
+    area({ type: "Polygon", coordinates: [amRing] }),
+    "44-1 empty hole does not disable exact sphere on geographic antimeridian outer"
+  );
+
+  // Finding 44-2: Narrow cross-equator and same-side near-equator polar bands must avoid
+  // 2*pi - 2*pi catastrophic cancellation across eps = 1e-6 .. 1e-14 deg.
+  const make6 = (lat: number, cw = false): [number, number][] => {
+    const ring: [number, number][] = [0, 60, 120, 180, -120, -60].map(
+      (lon): [number, number] => [lon, lat]
+    );
+    if (cw) ring.reverse();
+    ring.push(ring[0]);
+    return ring;
+  };
+  const r2 = earthRadius * earthRadius;
+  for (const eps of [1e-6, 1e-7, 1e-8, 1e-10, 1e-12, 1e-14]) {
+    const s = Math.sin((eps * Math.PI) / 180);
+    const exactCross = 24 * Math.atan(s / Math.sqrt(3)) * r2;
+    const gotCross = area(polygon([make6(-eps, false), make6(eps, true)]));
+    const gotRev = area(polygon([make6(eps, true), make6(-eps, false)]));
+    const gotOversized = area(polygon([make6(eps, false), make6(-eps, true)]));
+    t.true(
+      Math.abs(gotCross - exactCross) / exactCross < 1e-14,
+      `44-2 cross-equator [-${eps}, +${eps}] matches analytic within 1e-14 (got ${gotCross}, exact ${exactCross})`
+    );
+    t.true(
+      Math.abs(gotRev - exactCross) / exactCross < 1e-14,
+      `44-2 reversed cross-equator [+${eps} CW, -${eps} CCW] matches analytic within 1e-14`
+    );
+    t.equal(
+      gotOversized,
+      0,
+      `44-2 oversized cross-equator [+${eps} CCW, -${eps} CW] returns 0`
+    );
+
+    const s2 = Math.sin((2 * eps * Math.PI) / 180);
+    const exactSame =
+      12 * (Math.atan(s2 / Math.sqrt(3)) - Math.atan(s / Math.sqrt(3))) * r2;
+    const gotNorthSame = area(
+      polygon([make6(eps, false), make6(2 * eps, true)])
+    );
+    const gotSouthSame = area(
+      polygon([make6(-2 * eps, false), make6(-eps, true)])
+    );
+    t.true(
+      Math.abs(gotNorthSame - exactSame) / exactSame < 1e-14 &&
+        Math.abs(gotSouthSame - exactSame) / exactSame < 1e-14,
+      `44-2 same-side near-equator [${eps}, ${2 * eps}] matches analytic within 1e-14`
+    );
+  }
+
+  t.end();
+});

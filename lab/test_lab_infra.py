@@ -3484,3 +3484,80 @@ def test_audit_56_pt2poly_spherical_pip_oracle_sync() -> None:
         TurfResult(ok=True, result=0.0),
     )
     assert ev_eq_bnd.verdict == Verdict.PASS
+
+
+def test_audit_area44_narrow_equator_band_and_non_geo_hybrid_parity() -> None:
+    """Findings 44-1 & 44-2: zero-cancellation narrow equatorial polar bands & non-geo hybrid parity."""
+    from oracles import GEO_WGS84, _geodesic_polygon_area, _turf_hybrid_geom_area
+
+    def make6(lat: float, cw: bool = False) -> list[list[float]]:
+        ring = [[lon, lat] for lon in (0.0, 60.0, 120.0, 180.0, -120.0, -60.0)]
+        if cw:
+            ring.reverse()
+        ring.append(ring[0])
+        return ring
+
+    r2 = TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M
+
+    # 44-2: Cross-equator & same-side near-equator narrow polar bands down to eps = 1e-14 deg
+    for eps in (1e-6, 1e-7, 1e-8, 1e-10, 1e-12, 1e-14):
+        s = math.sin(math.radians(eps))
+        exact_cross = 24.0 * math.atan(s / math.sqrt(3.0)) * r2
+        g_cross = polygon_geom([make6(-eps, False), make6(eps, True)])
+        ora_sphere = _geodesic_polygon_area(GEO_SPHERE, g_cross["coordinates"])
+        ora_wgs84 = _geodesic_polygon_area(GEO_WGS84, g_cross["coordinates"])
+        assert abs(ora_sphere - exact_cross) / exact_cross < 1e-14, (
+            f"eps={eps}: sphere={ora_sphere} vs exact={exact_cross}"
+        )
+        assert 0.995 < ora_wgs84 / exact_cross < 0.998, f"eps={eps}: wgs84={ora_wgs84}"
+        ev = evaluate_area({"geojson": g_cross}, TurfResult(ok=True, result=exact_cross))
+        assert ev.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), ev.summary
+        assert ev.metrics["rel_err_sphere"] < 1e-14
+
+        # Reversed winding [+eps CW, -eps CCW] gives identical positive band; oversized [+eps CCW, -eps CW] is negative
+        ora_rev = _geodesic_polygon_area(GEO_SPHERE, [make6(eps, True), make6(-eps, False)])
+        ora_over = _geodesic_polygon_area(GEO_SPHERE, [make6(eps, False), make6(-eps, True)])
+        assert abs(ora_rev - exact_cross) / exact_cross < 1e-14
+        assert abs(ora_over + exact_cross) / exact_cross < 1e-14
+
+        # Same-side near-equator bands [+eps, +2*eps] and [-2*eps, -eps]
+        s2 = math.sin(math.radians(2.0 * eps))
+        exact_same = 12.0 * (math.atan(s2 / math.sqrt(3.0)) - math.atan(s / math.sqrt(3.0))) * r2
+        ora_n = _geodesic_polygon_area(GEO_SPHERE, [make6(eps, False), make6(2.0 * eps, True)])
+        ora_s = _geodesic_polygon_area(GEO_SPHERE, [make6(-2.0 * eps, False), make6(-eps, True)])
+        assert abs(ora_n - exact_same) / exact_same < 1e-14
+        assert abs(ora_s - exact_same) / exact_same < 1e-14
+
+    # Wide cross-equator band [-55, +55] where WGS84 diff < 0.2% returns strict Verdict.PASS
+    g_wide = polygon_geom([make6(-55.0, False), make6(55.0, True)])
+    wide_sphere = _geodesic_polygon_area(GEO_SPHERE, g_wide["coordinates"])
+    ev_wide = evaluate_area({"geojson": g_wide}, TurfResult(ok=True, result=wide_sphere))
+    assert ev_wide.verdict == Verdict.PASS, ev_wide.summary
+    assert ev_wide.metrics["rel_err_sphere"] < 1e-14
+
+    # 44-1: Non-geographic outer + span>180 hole must stay on CD in _turf_hybrid_geom_area
+    non_geo_polys = [
+        polygon_geom(
+            [
+                [[-400.0, 0.0], [400.0, 0.0], [400.0, 80.0], [-400.0, 80.0], [-400.0, 0.0]],
+                [[-95.0, 10.0], [0.0, 10.0], [95.0, 10.0], [95.0, 70.0], [0.0, 70.0], [-95.0, 70.0], [-95.0, 10.0]],
+            ]
+        ),
+        polygon_geom(
+            [
+                [[0.0, 0.0], [400.0, 0.0], [400.0, 80.0], [0.0, 80.0], [0.0, 0.0]],
+                [[10.0, 10.0], [105.0, 10.0], [200.0, 10.0], [200.0, 70.0], [105.0, 70.0], [10.0, 70.0], [10.0, 10.0]],
+            ]
+        ),
+        polygon_geom(
+            [
+                [[0.0, 0.0], [250.0, 0.0], [250.0, 100.0], [0.0, 100.0], [0.0, 0.0]],
+                [[10.0, 10.0], [105.0, 10.0], [200.0, 10.0], [200.0, 80.0], [105.0, 80.0], [10.0, 80.0], [10.0, 10.0]],
+            ]
+        ),
+    ]
+    for g_ng in non_geo_polys:
+        cd_val = _chamberlain_duquette_geom_area(g_ng)
+        hyb_val = _turf_hybrid_geom_area(g_ng)
+        assert math.isfinite(hyb_val) and hyb_val > 1e13
+        assert abs(hyb_val - cd_val) / cd_val < 1e-12
