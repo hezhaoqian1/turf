@@ -27,12 +27,19 @@ from oracles import (
     TURF_EARTH_RADIUS_M,
     EvalResult,
     Verdict,
+    _geom_has_extended_lon,
+    _geom_has_polar_ring,
+    _ring_max_lon_jump,
     _ring_winding_sign,
+    _signed_ring_area_2d,
+    _unwrap_geom_continuous,
+    align_am_shapely_pair,
     check_rfc7946_winding,
     check_winding_preserved,
     count_interior_rings,
     has_non_finite,
     to_shapely,
+    to_shapely_am,
     units_to_meters,
     unwrap_geometry,
     validate_geojson_structure,
@@ -194,8 +201,8 @@ def evaluate_line_intersect(payload: dict[str, Any], turf_res: TurfResult) -> Ev
         return EvalResult(Verdict.ORACLE_LIMITATION, f"GEOS linework intersection failed: {exc}")
 
     span = _geometry_span(unary_union([lw1, lw2]))
-    dedup_tol = max(1e-12 * span, 1e-15)
-    match_tol = max(1e-9 * span, 1e-12)
+    dedup_tol = 1e-12 * span if span > 0.0 else 0.0
+    match_tol = 1e-9 * span if span > 0.0 else 0.0
 
     turf_pts = _dedup_points(turf_pts_raw, tol=dedup_tol)
 
@@ -215,12 +222,45 @@ def evaluate_line_intersect(payload: dict[str, Any], turf_res: TurfResult) -> Ev
     expected_pts = _dedup_points(expected_pts_raw, tol=dedup_tol)
 
     if has_1d_overlap:
+        # Even when inputs share 1D collinear overlap(s), every Turf-reported point must lie
+        # on BOTH input geometries (inter), and every isolated discrete 0D crossing must be present.
+        for pt in turf_pts:
+            err_on_inter = float(Point(pt).distance(inter))
+            if err_on_inter > match_tol:
+                return EvalResult(
+                    verdict=Verdict.SUSPECTED_TURF_BUG,
+                    summary=(
+                        f"lineIntersect reported spurious point {pt} off intersection "
+                        f"(dist={err_on_inter:.3e} > tol={match_tol:.3e}) on collinear-overlap input"
+                    ),
+                    turf_summary={"count": len(turf_pts), "points": turf_pts[:8]},
+                    oracle_summary={"geos_isolated_pts": expected_pts[:8]},
+                    metrics={"spurious_dist": err_on_inter, "match_tol": match_tol},
+                    rationale="Every reported intersection point must lie on both input geometries.",
+                )
+        missing_0d = [
+            ep
+            for ep in expected_pts
+            if not any(math.hypot(tx - ep[0], ty - ep[1]) <= match_tol for tx, ty in turf_pts)
+        ]
+        if missing_0d:
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=(
+                    f"lineIntersect missed {len(missing_0d)} discrete 0D crossing(s) "
+                    f"on collinear-overlap input (e.g. {missing_0d[0]})"
+                ),
+                turf_summary={"count": len(turf_pts), "points": turf_pts[:8]},
+                oracle_summary={"missing_0d": missing_0d[:8]},
+                metrics={"missing_0d_count": len(missing_0d), "geos_isolated_pts": len(expected_pts)},
+                rationale="Collinear overlap elsewhere must not cause discrete 0D crossings to be dropped.",
+            )
         # Sweepline intersection reports discrete crossing points rather than infinite collinear overlaps.
         return EvalResult(
             verdict=Verdict.EXPECTED_MODEL_DIFF,
             summary=(
                 f"Inputs share 1D collinear overlapping segment(s); "
-                f"turf reported {len(turf_pts_raw)} point(s)"
+                f"turf reported {len(turf_pts_raw)} valid point(s)"
             ),
             metrics={"turf_count": len(turf_pts_raw), "geos_isolated_pts": len(expected_pts)},
             rationale="Turf lineIntersect reports discrete 0D crossing points and omits infinite collinear overlaps.",
@@ -264,8 +304,7 @@ def evaluate_predicate_ext(
     op: str, payload: dict[str, Any], turf_res: TurfResult
 ) -> EvalResult:
     try:
-        g1 = to_shapely(payload["geom1"])
-        g2 = to_shapely(payload["geom2"])
+        g1, g2 = align_am_shapely_pair(payload["geom1"], payload["geom2"])
     except Exception as exc:
         return EvalResult(Verdict.ORACLE_LIMITATION, f"Shapely parse error: {exc}")
 
@@ -369,7 +408,7 @@ def evaluate_boolean_valid(
         reason = f"structural GeoJSON error: {struct_errs[0]}"
     else:
         try:
-            shp = to_shapely(geom)
+            shp = to_shapely_am(geom)
             expected = bool(shp.is_valid)
             reason = "Valid Geometry" if expected else explain_validity(shp)
         except Exception as exc:
@@ -418,13 +457,13 @@ def _lines_span(lines: list[list[list[float]]]) -> float:
     return max(max(xs) - min(xs), max(ys) - min(ys))
 
 
-def _reference_kinks(
+def _reference_kinks_detailed(
     geojson: dict[str, Any],
-) -> tuple[list[tuple[float, float]], bool]:
+) -> tuple[list[tuple[float, float]], list[BaseGeometry]]:
     """Exact pairwise non-adjacent segment intersection reference for turf.kinks."""
     lines = _extract_kink_lines(geojson)
     span = _lines_span(lines)
-    dedup_tol = max(1e-12 * span, 1e-15)
+    dedup_tol = 1e-12 * span if span > 0.0 else 0.0
     segs: list[tuple[int, int, tuple[float, float], tuple[float, float], bool, int]] = []
     for r_idx, ring in enumerate(lines):
         # Collapse consecutive duplicate vertices so zero-length segments do not break
@@ -444,7 +483,7 @@ def _reference_kinks(
             segs.append((r_idx, s_idx, p0, p1, is_closed, n_segs))
 
     pts: list[tuple[float, float]] = []
-    has_collinear = False
+    collinear_geoms: list[BaseGeometry] = []
     for a in range(len(segs)):
         ra, sa, pa0, pa1, closed_a, n_a = segs[a]
         la = LineString([pa0, pa1])
@@ -461,8 +500,16 @@ def _reference_kinks(
             if isinstance(inter, Point):
                 pts.append((float(inter.x), float(inter.y)))
             else:
-                has_collinear = True
-    return _dedup_points(pts, tol=dedup_tol), has_collinear
+                collinear_geoms.append(inter)
+    return _dedup_points(pts, tol=dedup_tol), collinear_geoms
+
+
+def _reference_kinks(
+    geojson: dict[str, Any],
+) -> tuple[list[tuple[float, float]], bool]:
+    """Exact pairwise non-adjacent segment intersection reference for turf.kinks."""
+    pts, collinear_geoms = _reference_kinks_detailed(geojson)
+    return pts, bool(collinear_geoms)
 
 
 def evaluate_kinks(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
@@ -479,22 +526,58 @@ def evaluate_kinks(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
             summary=f"Turf kinks returned malformed GeoJSON: {struct_errs[0]}",
         )
 
-    expected_pts, has_collinear = _reference_kinks(payload["geom"])
-    if has_collinear:
-        return EvalResult(
-            verdict=Verdict.EXPECTED_MODEL_DIFF,
-            summary="Geometry has collinear overlapping segments (outside discrete 0D kinks definition)",
-        )
-
+    expected_pts, collinear_geoms = _reference_kinks_detailed(payload["geom"])
     span = _lines_span(_extract_kink_lines(payload["geom"]))
-    dedup_tol = max(1e-12 * span, 1e-15)
-    match_tol = max(1e-9 * span, 1e-12)
+    dedup_tol = 1e-12 * span if span > 0.0 else 0.0
+    match_tol = 1e-9 * span if span > 0.0 else 0.0
 
     turf_raw = [
         (float(f["geometry"]["coordinates"][0]), float(f["geometry"]["coordinates"][1]))
         for f in turf_res.result.get("features", [])
     ]
     turf_unique = _dedup_points(turf_raw, tol=dedup_tol)
+
+    if collinear_geoms:
+        collinear_union = unary_union(collinear_geoms)
+        all_inter = unary_union([collinear_union, *(Point(p) for p in expected_pts)])
+        for pt in turf_unique:
+            err_on_inter = float(Point(pt).distance(all_inter))
+            if err_on_inter > match_tol:
+                return EvalResult(
+                    verdict=Verdict.SUSPECTED_TURF_BUG,
+                    summary=(
+                        f"kinks reported spurious point {pt} off self-intersections "
+                        f"(dist={err_on_inter:.3e} > tol={match_tol:.3e}) on collinear-overlap input"
+                    ),
+                    turf_summary={"raw_count": len(turf_raw), "points": turf_unique[:8]},
+                    metrics={"spurious_dist": err_on_inter, "match_tol": match_tol},
+                    rationale="Every reported kink point must lie on a non-adjacent segment self-intersection.",
+                )
+        isolated_0d = [
+            ep for ep in expected_pts if float(Point(ep).distance(collinear_union)) > match_tol
+        ]
+        missing_0d = [
+            ep
+            for ep in isolated_0d
+            if not any(math.hypot(tx - ep[0], ty - ep[1]) <= match_tol for tx, ty in turf_unique)
+        ]
+        if missing_0d:
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=(
+                    f"kinks missed {len(missing_0d)} discrete 0D self-intersection(s) "
+                    f"on collinear-overlap input (e.g. {missing_0d[0]})"
+                ),
+                turf_summary={"raw_count": len(turf_raw), "points": turf_unique[:8]},
+                oracle_summary={"missing_0d": missing_0d[:8]},
+                metrics={"missing_0d_count": len(missing_0d)},
+                rationale="Collinear overlapping segments elsewhere must not hide discrete 0D kinks.",
+            )
+        return EvalResult(
+            verdict=Verdict.EXPECTED_MODEL_DIFF,
+            summary="Geometry has collinear overlapping segments (outside discrete 0D kinks definition)",
+            metrics={"turf_count": len(turf_raw), "isolated_0d_count": len(isolated_0d)},
+        )
 
     matched, max_err = _match_point_sets(turf_unique, expected_pts, tol=match_tol)
     if not matched:
@@ -561,6 +644,52 @@ def _extract_polygon_rings_list(geojson: dict[str, Any]) -> list[list[list[list[
     return []
 
 
+def _check_valid_unkink_winding(
+    orig_rings: list[list[list[float]]], out_feat: dict[str, Any]
+) -> str | None:
+    """Verify already-valid unkinkPolygon output did not make an unsolicited winding reversal.
+
+    Allows preserving the input's original ring winding (e.g. CCW hole stays CCW, CW outer stays CW)
+    OR normalizing a non-RFC-7946 ring to RFC 7946 §3.1.6 (CW outer -> CCW, CCW hole -> CW),
+    while flagging any reversal away from RFC 7946 (CCW outer -> CW, CW hole -> CCW).
+    """
+    g_out = unwrap_geometry(out_feat)
+    if g_out is None or g_out.get("type") != "Polygon":
+        return None
+    out_rings = g_out.get("coordinates", [])
+    if not orig_rings or not out_rings:
+        return None
+    s_o = _ring_winding_sign(orig_rings[0])
+    s_n = _ring_winding_sign(out_rings[0])
+    if s_o > 0 and s_n < 0:
+        return "Polygon outer ring winding flipped (CCW->CW)"
+    if len(orig_rings) != len(out_rings):
+        return f"Polygon ring count changed ({len(orig_rings)} -> {len(out_rings)})"
+    n_holes = len(orig_rings) - 1
+    if n_holes == 0:
+        return None
+    if n_holes == 1:
+        hs_o = _ring_winding_sign(orig_rings[1])
+        hs_n = _ring_winding_sign(out_rings[1])
+        if hs_o < 0 and hs_n > 0:
+            return "Polygon hole[0] winding flipped (CW->CCW)"
+        return None
+    in_hole_shps = [Polygon(h) for h in orig_rings[1:]]
+    used_holes: set[int] = set()
+    for h_idx, out_hole in enumerate(out_rings[1:]):
+        out_h_shp = Polygon(out_hole)
+        best_j = max(
+            (j for j in range(n_holes) if j not in used_holes),
+            key=lambda j: float(in_hole_shps[j].intersection(out_h_shp).area),
+        )
+        used_holes.add(best_j)
+        hs_o = _ring_winding_sign(orig_rings[1 + best_j])
+        hs_n = _ring_winding_sign(out_hole)
+        if hs_o < 0 and hs_n > 0:
+            return f"Polygon hole[{h_idx}] winding flipped (CW->CCW)"
+    return None
+
+
 def evaluate_unkink_polygon(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
     if not turf_res.ok:
         return EvalResult(
@@ -591,18 +720,6 @@ def evaluate_unkink_polygon(payload: dict[str, Any], turf_res: TurfResult) -> Ev
                 summary=f"unkinkPolygon output[{idx}] is OGC-invalid: {explain_validity(p)}",
                 rationale="Every output polygon from unkinkPolygon must be simple and OGC-valid.",
             )
-        g_feat = unwrap_geometry(feat)
-        if g_feat is not None and g_feat.get("type") == "Polygon":
-            for h_idx, hole in enumerate(g_feat.get("coordinates", [])[1:]):
-                if _ring_winding_sign(hole) > 0:
-                    return EvalResult(
-                        verdict=Verdict.SUSPECTED_TURF_BUG,
-                        summary=(
-                            f"unkinkPolygon output[{idx}] hole[{h_idx}] is CCW "
-                            f"(violates RFC 7946 §3.1.6 CW hole)"
-                        ),
-                        rationale="Interior hole rings must be CW per RFC 7946 §3.1.6.",
-                    )
         out_polys.append(p)
 
     orig = to_shapely(payload["geom"])
@@ -611,7 +728,7 @@ def evaluate_unkink_polygon(payload: dict[str, Any], turf_res: TurfResult) -> Ev
     union_area = float(out_union.area)
 
     # Check output polygons do not overlap each other
-    if sum_area > 0 and abs(sum_area - union_area) / sum_area > 1e-4:
+    if sum_area > 0 and abs(sum_area - union_area) / sum_area > 1e-8:
         return EvalResult(
             verdict=Verdict.SUSPECTED_TURF_BUG,
             summary=(
@@ -641,16 +758,14 @@ def evaluate_unkink_polygon(payload: dict[str, Any], turf_res: TurfResult) -> Ev
                 summary=f"unkinkPolygon altered hole count on valid polygon: out={out_holes}, orig={exp_holes}",
                 metrics={"orig_holes": exp_holes, "out_holes": out_holes},
             )
-        # Verify ring winding preservation on already-valid polygon(s)
+        # Verify no unsolicited winding reversals on already-valid polygon(s)
         if len(in_poly_rings) == 1 and len(feats) == 1:
-            winding_err = check_winding_preserved(
-                {"type": "Polygon", "coordinates": in_poly_rings[0]}, feats[0]
-            )
+            winding_err = _check_valid_unkink_winding(in_poly_rings[0], feats[0])
             if winding_err:
                 return EvalResult(
                     verdict=Verdict.SUSPECTED_TURF_BUG,
                     summary=f"unkinkPolygon silently reversed winding on valid polygon: {winding_err}",
-                    rationale="unkinkPolygon must preserve ring winding on already-valid polygons.",
+                    rationale="unkinkPolygon must not perform unsolicited winding reversals on already-valid polygons.",
                 )
         elif len(in_poly_rings) == len(feats) and len(feats) > 1:
             in_shps = [to_shapely({"type": "Polygon", "coordinates": r}) for r in in_poly_rings]
@@ -661,14 +776,12 @@ def evaluate_unkink_polygon(payload: dict[str, Any], turf_res: TurfResult) -> Ev
                     key=lambda j: float(in_shps[j].intersection(out_p).area),
                 )
                 used.add(best_j)
-                winding_err = check_winding_preserved(
-                    {"type": "Polygon", "coordinates": in_poly_rings[best_j]}, feat
-                )
+                winding_err = _check_valid_unkink_winding(in_poly_rings[best_j], feat)
                 if winding_err:
                     return EvalResult(
                         verdict=Verdict.SUSPECTED_TURF_BUG,
                         summary=f"unkinkPolygon output[{f_idx}] reversed winding on valid polygon: {winding_err}",
-                        rationale="unkinkPolygon must preserve ring winding on already-valid polygons.",
+                        rationale="unkinkPolygon must not perform unsolicited winding reversals on already-valid polygons.",
                     )
         else:
             winding_err = check_rfc7946_winding(turf_res.result)
@@ -757,7 +870,8 @@ def evaluate_unkink_polygon(payload: dict[str, Any], turf_res: TurfResult) -> Ev
             rationale="unkinkPolygon must preserve holes inside decomposed simple lobes.",
         )
 
-    # Check outer ring winding on decomposed lobes:
+    # Check hole and outer ring winding on decomposed kinked lobes:
+    # - Any CCW hole violates RFC 7946 §3.1.6 -> BUG.
     # - CW outer ring on a face whose input winding was CCW (+1) violates both RFC 7946 and traversal -> BUG.
     # - CW outer ring on a face whose input winding was CW (-1) matches simplepolygon snapshots -> EXPECTED_MODEL_DIFF.
     cw_lobe_indices: list[int] = []
@@ -768,6 +882,16 @@ def evaluate_unkink_polygon(payload: dict[str, Any], turf_res: TurfResult) -> Ev
         rings = g_feat.get("coordinates", [])
         if not rings:
             continue
+        for h_idx, hole in enumerate(rings[1:]):
+            if _ring_winding_sign(hole) > 0:
+                return EvalResult(
+                    verdict=Verdict.SUSPECTED_TURF_BUG,
+                    summary=(
+                        f"unkinkPolygon output[{idx}] hole[{h_idx}] is CCW "
+                        f"(violates RFC 7946 §3.1.6 CW hole)"
+                    ),
+                    rationale="Interior hole rings on decomposed kinked polygons must be CW per RFC 7946 §3.1.6.",
+                )
         if _ring_winding_sign(rings[0]) < 0:
             pt = out_p.representative_point()
             w_in = sum(
@@ -839,6 +963,164 @@ def _has_consecutive_duplicates(geojson: Any) -> bool:
         return any(check_seq(r) for r in coords)
     if t == "MultiPolygon":
         return any(check_seq(r) for poly in coords for r in poly)
+    return False
+
+
+def _shift_poly_rings_x(rings: list[list[list[float]]], dx: float) -> list[list[list[float]]]:
+    if dx == 0.0:
+        return rings
+    return [[[float(p[0]) + dx, float(p[1]), *p[2:]] for p in r] for r in rings]
+
+
+def _unwrap_clean_coords_polygons(
+    orig_g: dict[str, Any], out_g: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Continuously unwrap non-polar antimeridian/extended-lon polygons only when raw planar is invalid and unwrapped is valid."""
+    orig_needs = (
+        (_ring_max_lon_jump(orig_g) > 180.0 or _geom_has_extended_lon(orig_g))
+        and not _geom_has_polar_ring(orig_g)
+    )
+    if not orig_needs:
+        return orig_g, out_g
+    try:
+        raw_valid = bool(to_shapely(orig_g).is_valid)
+    except Exception:
+        raw_valid = False
+    if raw_valid:
+        return orig_g, out_g
+    orig_u = _unwrap_geom_continuous(orig_g)
+    try:
+        unwrapped_valid = bool(to_shapely(orig_u).is_valid)
+    except Exception:
+        unwrapped_valid = False
+    if not unwrapped_valid:
+        return orig_g, out_g
+    out_needs = (
+        (_ring_max_lon_jump(out_g) > 180.0 or _geom_has_extended_lon(out_g))
+        and not _geom_has_polar_ring(out_g)
+    )
+    if not out_needs:
+        return orig_u, out_g
+    out_u = _unwrap_geom_continuous(out_g)
+    gtype = orig_u.get("type")
+    if gtype == "Polygon" and out_u.get("type") == "Polygon":
+        o_rings = orig_u.get("coordinates", [])
+        n_rings = out_u.get("coordinates", [])
+        if o_rings and o_rings[0] and n_rings and n_rings[0]:
+            o_lons = [float(p[0]) for p in o_rings[0]]
+            n_lons = [float(p[0]) for p in n_rings[0]]
+            o_mid = 0.5 * (min(o_lons) + max(o_lons))
+            n_mid = 0.5 * (min(n_lons) + max(n_lons))
+            shift = 360.0 * round((o_mid - n_mid) / 360.0)
+            if shift != 0.0:
+                out_u = {"type": "Polygon", "coordinates": _shift_poly_rings_x(n_rings, shift)}
+    elif gtype == "MultiPolygon" and out_u.get("type") == "MultiPolygon":
+        o_polys = orig_u.get("coordinates", [])
+        n_polys = out_u.get("coordinates", [])
+        if len(o_polys) == len(n_polys):
+            aligned_polys: list[list[list[list[float]]]] = []
+            for op, np_ in zip(o_polys, n_polys):
+                if op and op[0] and np_ and np_[0]:
+                    o_lons = [float(p[0]) for p in op[0]]
+                    n_lons = [float(p[0]) for p in np_[0]]
+                    o_mid = 0.5 * (min(o_lons) + max(o_lons))
+                    n_mid = 0.5 * (min(n_lons) + max(n_lons))
+                    shift = 360.0 * round((o_mid - n_mid) / 360.0)
+                    aligned_polys.append(_shift_poly_rings_x(np_, shift))
+                else:
+                    aligned_polys.append(np_)
+            out_u = {"type": "MultiPolygon", "coordinates": aligned_polys}
+    return orig_u, out_u
+
+
+def _check_clean_coords_invalid_polygon_rings(
+    orig_g: dict[str, Any], out_g: dict[str, Any]
+) -> EvalResult | None:
+    """Verify ring count, 1D boundary locus, signed area, and winding on OGC-invalid polygons."""
+    gtype = orig_g.get("type")
+    orig_polys = [orig_g.get("coordinates", [])] if gtype == "Polygon" else list(orig_g.get("coordinates", []))
+    out_polys = [out_g.get("coordinates", [])] if gtype == "Polygon" else list(out_g.get("coordinates", []))
+    if len(orig_polys) != len(out_polys):
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"cleanCoords changed MultiPolygon member count: {len(orig_polys)} -> {len(out_polys)}",
+            rationale="cleanCoords must preserve all polygon components even on OGC-invalid inputs.",
+        )
+    for p_idx, (o_rings, n_rings) in enumerate(zip(orig_polys, out_polys)):
+        prefix = f"MultiPolygon[{p_idx}]" if gtype == "MultiPolygon" else "Polygon"
+        if len(o_rings) != len(n_rings):
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=f"cleanCoords altered {prefix} ring/hole count: {len(o_rings)} -> {len(n_rings)}",
+                metrics={"orig_rings": len(o_rings), "out_rings": len(n_rings)},
+                rationale="cleanCoords only removes redundant collinear/duplicate vertices and must never drop or add rings.",
+            )
+        for r_idx, (o_ring, n_ring) in enumerate(zip(o_rings, n_rings)):
+            lr_o = LineString([(float(p[0]), float(p[1])) for p in o_ring])
+            lr_n = LineString([(float(p[0]), float(p[1])) for p in n_ring])
+            span_r = max(float(lr_o.length), _geometry_span(lr_o))
+            tol_r = 1e-9 * span_r if span_r > 0.0 else 0.0
+            hd_r = float(lr_o.hausdorff_distance(lr_n))
+            len_diff_r = abs(float(lr_o.length) - float(lr_n.length))
+            if hd_r > tol_r or len_diff_r > tol_r:
+                return EvalResult(
+                    verdict=Verdict.SUSPECTED_TURF_BUG,
+                    summary=(
+                        f"cleanCoords altered {prefix}.ring[{r_idx}] geometry: "
+                        f"hausdorff={hd_r:.3e}, len_diff={len_diff_r:.3e} (tol={tol_r:.3e})"
+                    ),
+                    metrics={"hausdorff": hd_r, "len_diff": len_diff_r, "tol": tol_r},
+                    rationale="cleanCoords must only remove redundant collinear/duplicate vertices.",
+                )
+            a_o = _signed_ring_area_2d(o_ring)
+            a_n = _signed_ring_area_2d(n_ring)
+            area_scale = max(abs(a_o), span_r * span_r)
+            area_tol = 1e-8 * area_scale if area_scale > 0.0 else 0.0
+            if abs(a_o - a_n) > area_tol:
+                return EvalResult(
+                    verdict=Verdict.SUSPECTED_TURF_BUG,
+                    summary=(
+                        f"cleanCoords altered {prefix}.ring[{r_idx}] signed area: "
+                        f"orig={a_o:.6g}, cleaned={a_n:.6g}"
+                    ),
+                    metrics={"orig_signed_area": a_o, "clean_signed_area": a_n},
+                    rationale="Removing redundant collinear vertices must preserve exact ring signed area and winding.",
+                )
+    winding_err = check_winding_preserved(orig_g, out_g)
+    if winding_err:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=f"cleanCoords silently reversed ring winding: {winding_err}",
+            rationale="cleanCoords must preserve ring winding orientation.",
+        )
+    return None
+
+
+def _clean_coords_orig_is_valid(geojson: Any) -> bool:
+    if not isinstance(geojson, dict):
+        return False
+    t = geojson.get("type")
+    if t == "FeatureCollection":
+        return all(_clean_coords_orig_is_valid(f) for f in geojson.get("features", []))
+    if t == "Feature":
+        inner = geojson.get("geometry")
+        return True if inner is None else _clean_coords_orig_is_valid(inner)
+    if t == "GeometryCollection":
+        return all(_clean_coords_orig_is_valid(g) for g in geojson.get("geometries", []))
+    try:
+        if bool(to_shapely(geojson).is_valid):
+            return True
+    except Exception:
+        pass
+    if t in ("Polygon", "MultiPolygon"):
+        if (
+            (_ring_max_lon_jump(geojson) > 180.0 or _geom_has_extended_lon(geojson))
+            and not _geom_has_polar_ring(geojson)
+        ):
+            try:
+                return bool(to_shapely(_unwrap_geom_continuous(geojson)).is_valid)
+            except Exception:
+                return False
     return False
 
 
@@ -926,15 +1208,21 @@ def _evaluate_clean_coords_pair(orig_geojson: Any, out_geojson: Any) -> EvalResu
         )
 
     if isinstance(orig, (Polygon, MultiPolygon)):
-        if orig.is_valid and not cleaned.is_valid:
+        orig_g = unwrap_geometry(orig_geojson)
+        out_g = unwrap_geometry(out_geojson)
+        assert orig_g is not None and out_g is not None
+        orig_eff_g, out_eff_g = _unwrap_clean_coords_polygons(orig_g, out_g)
+        orig_eff = to_shapely(orig_eff_g)
+        cleaned_eff = to_shapely(out_eff_g)
+        if orig_eff.is_valid and not cleaned_eff.is_valid:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
-                summary=f"cleanCoords broke polygon validity: {explain_validity(cleaned)}",
+                summary=f"cleanCoords broke polygon validity: {explain_validity(cleaned_eff)}",
             )
-        if orig.is_valid:
-            orig_area = float(orig.area)
-            clean_area = float(cleaned.area)
-            sym = float(orig.symmetric_difference(cleaned).area)
+        if orig_eff.is_valid:
+            orig_area = float(orig_eff.area)
+            clean_area = float(cleaned_eff.area)
+            sym = float(orig_eff.symmetric_difference(cleaned_eff).area)
             if orig_area > 0.0:
                 rel = sym / orig_area
             elif clean_area > 0.0:
@@ -947,26 +1235,30 @@ def _evaluate_clean_coords_pair(orig_geojson: Any, out_geojson: Any) -> EvalResu
                     summary=f"cleanCoords altered polygon shape: rel_sym_diff={rel:.3e}",
                     metrics={"orig_area": orig_area, "clean_area": clean_area, "rel_sym_diff": rel},
                 )
-            exp_holes = count_interior_rings(orig)
-            clean_holes = count_interior_rings(cleaned)
+            exp_holes = count_interior_rings(orig_eff)
+            clean_holes = count_interior_rings(cleaned_eff)
             if clean_holes != exp_holes:
                 return EvalResult(
                     verdict=Verdict.SUSPECTED_TURF_BUG,
                     summary=f"cleanCoords altered polygon hole count: cleaned={clean_holes}, orig={exp_holes}",
                     metrics={"orig_holes": exp_holes, "clean_holes": clean_holes},
                 )
-            winding_err = check_winding_preserved(orig_geojson, out_geojson)
+            winding_err = check_winding_preserved(orig_eff_g, out_eff_g)
             if winding_err:
                 return EvalResult(
                     verdict=Verdict.SUSPECTED_TURF_BUG,
                     summary=f"cleanCoords silently reversed ring winding: {winding_err}",
                     rationale="cleanCoords must preserve ring winding orientation.",
                 )
+        else:
+            invalid_ring_ev = _check_clean_coords_invalid_polygon_rings(orig_eff_g, out_eff_g)
+            if invalid_ring_ev is not None:
+                return invalid_ring_ev
     elif isinstance(orig, (LineString, MultiLineString)):
         hd = float(orig.hausdorff_distance(cleaned))
-        span = max(float(orig.length), _geometry_span(orig), 1e-15)
+        span = max(float(orig.length), _geometry_span(orig))
         len_diff = abs(float(orig.length) - float(cleaned.length))
-        tol = max(1e-9 * span, 1e-15)
+        tol = 1e-9 * span if span > 0.0 else 0.0
         if hd > tol or len_diff > tol:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
@@ -1004,10 +1296,10 @@ def _evaluate_clean_coords_pair(orig_geojson: Any, out_geojson: Any) -> EvalResu
 
 def evaluate_clean_coords(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
     orig_geojson = payload["geom"]
-    orig = to_shapely(orig_geojson)
+    orig_valid = _clean_coords_orig_is_valid(orig_geojson)
 
     if not turf_res.ok:
-        verdict = Verdict.SUSPECTED_TURF_BUG if orig.is_valid else Verdict.INVALID_INPUT_DIFF
+        verdict = Verdict.SUSPECTED_TURF_BUG if orig_valid else Verdict.INVALID_INPUT_DIFF
         return EvalResult(
             verdict=verdict,
             summary=f"Turf cleanCoords threw {turf_res.error_type}: {turf_res.error}",
@@ -1219,8 +1511,8 @@ def _planar_segment_projection_rhumb_m(
 
 def _planar_rhumb_bounds_m(
     plon: float, plat: float, rings: list[list[list[float]]]
-) -> tuple[float, float, float]:
-    """Return (min_planar_rhumb_m, planar_proj_upper_m, min_endpoint_rhumb_m) across all segments."""
+) -> tuple[float, float, float, float]:
+    """Return (min_planar_rhumb_m, planar_proj_upper_m, min_unscaled_m, min_endpoint_rhumb_m)."""
     min_ep = _min_planar_endpoint_rhumb_m(plon, plat, rings)
     min_rhumb = float("inf")
     min_unscaled = float("inf")
@@ -1245,8 +1537,8 @@ def _planar_rhumb_bounds_m(
             if d_min < min_rhumb:
                 min_rhumb = d_min
     if math.isinf(min_rhumb):
-        return min_ep, min_ep, min_ep
-    return min_rhumb, max(min_rhumb, min_unscaled, min_coslat), min_ep
+        return min_ep, min_ep, min_ep, min_ep
+    return min_rhumb, max(min_rhumb, min_coslat), min_unscaled, min_ep
 
 
 def evaluate_point_to_line_distance(
@@ -1283,11 +1575,12 @@ def evaluate_point_to_line_distance(
     }
 
     if method == "planar":
-        min_planar_rhumb_m, planar_upper_m, min_ep_rhumb_m = _planar_rhumb_bounds_m(
-            plon, plat, [coords]
+        min_planar_rhumb_m, planar_upper_m, min_unscaled_m, min_ep_rhumb_m = (
+            _planar_rhumb_bounds_m(plon, plat, [coords])
         )
         metrics["min_planar_rhumb_m"] = min_planar_rhumb_m
         metrics["planar_upper_m"] = planar_upper_m
+        metrics["planar_unscaled_m"] = min_unscaled_m
         # Fundamental metric axiom: point-to-segment distance MUST NOT exceed distance to segment endpoints!
         if turf_m > min_ep_rhumb_m * (1.0 + 1e-6) + 1e-6:
             return EvalResult(
@@ -1317,21 +1610,32 @@ def evaluate_point_to_line_distance(
                 metrics=metrics,
                 rationale="No projected point A + t*(B - A) on any segment can be closer than the minimum rhumb distance.",
             )
-        # Upper bound across planar projection models: catches missed closer segments!
-        if turf_m > planar_upper_m * (1.0 + 1e-6) + 1e-6:
+        # Tight upper bound across metric planar models OR exact Turf unscaled-projection model match
+        matches_unscaled = abs(turf_m - min_unscaled_m) <= max(1e-6, 1e-6 * min_unscaled_m)
+        if turf_m > planar_upper_m * (1.0 + 1e-6) + 1e-6 and not matches_unscaled:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=(
                     f"pointToLineDistance(planar) exceeds planar projection upper bound! "
-                    f"turf={turf_m:.2f}m > planar_upper={planar_upper_m:.2f}m"
+                    f"turf={turf_m:.2f}m > planar_upper={planar_upper_m:.2f}m "
+                    f"(unscaled_ref={min_unscaled_m:.2f}m)"
                 ),
                 turf_summary=turf_m,
-                oracle_summary={"planar_upper_m": planar_upper_m, "min_planar_rhumb_m": min_planar_rhumb_m},
+                oracle_summary={
+                    "planar_upper_m": planar_upper_m,
+                    "min_planar_rhumb_m": min_planar_rhumb_m,
+                    "planar_unscaled_m": min_unscaled_m,
+                },
                 metrics=metrics,
-                rationale="method='planar' missed a closer line segment.",
+                rationale="method='planar' missed a closer line segment or disagreed with planar/rhumb models.",
             )
-        rel_vs_sphere = abs(turf_m - sphere_m) / max(sphere_m, 1.0)
-        if rel_vs_sphere > 0.01 and abs(turf_m - sphere_m) > 50.0:
+        diff_vs_sphere = abs(turf_m - sphere_m)
+        rel_vs_sphere = (
+            diff_vs_sphere / sphere_m
+            if sphere_m > 0.0
+            else (0.0 if diff_vs_sphere == 0.0 else 1.0)
+        )
+        if rel_vs_sphere > 0.01 and diff_vs_sphere > max(1e-6, 1e-6 * sphere_m):
             return EvalResult(
                 verdict=Verdict.EXPECTED_MODEL_DIFF,
                 summary=(
@@ -1469,11 +1773,12 @@ def evaluate_point_to_polygon_distance(
         )
 
     if method == "planar":
-        min_planar_rhumb_m, planar_upper_m, min_ep_rhumb_m = _planar_rhumb_bounds_m(
-            plon, plat, rings
+        min_planar_rhumb_m, planar_upper_m, min_unscaled_m, min_ep_rhumb_m = (
+            _planar_rhumb_bounds_m(plon, plat, rings)
         )
         metrics["min_planar_rhumb_m"] = min_planar_rhumb_m
         metrics["planar_upper_m"] = planar_upper_m
+        metrics["planar_unscaled_m"] = min_unscaled_m
         metrics["min_endpoint_rhumb_m"] = min_ep_rhumb_m
         if abs(turf_m) > min_ep_rhumb_m * (1.0 + 1e-6) + 1e-6:
             return EvalResult(
@@ -1494,18 +1799,25 @@ def evaluate_point_to_polygon_distance(
                 metrics=metrics,
                 rationale="No boundary point A + t*(B - A) can be closer than the minimum planar-segment rhumb distance.",
             )
-        if abs(turf_m) > planar_upper_m * (1.0 + 1e-6) + 1e-6:
+        matches_unscaled = abs(abs(turf_m) - min_unscaled_m) <= max(1e-6, 1e-6 * min_unscaled_m)
+        if abs(turf_m) > planar_upper_m * (1.0 + 1e-6) + 1e-6 and not matches_unscaled:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=(
                     f"pointToPolygonDistance(planar) |dist|={abs(turf_m):.2f}m exceeds "
-                    f"planar projection upper bound {planar_upper_m:.2f}m (missed closer ring/hole edge)"
+                    f"planar projection upper bound {planar_upper_m:.2f}m "
+                    f"(unscaled_ref={min_unscaled_m:.2f}m; missed closer ring/hole edge)"
                 ),
                 metrics=metrics,
-                rationale="method='planar' ignored a closer outer or interior hole boundary edge.",
+                rationale="method='planar' ignored a closer outer or interior hole boundary edge or disagreed with planar/rhumb models.",
             )
-        rel_vs_sphere = abs(abs(turf_m) - sphere_abs_m) / max(sphere_abs_m, 1.0)
-        if rel_vs_sphere > 0.01 and abs(abs(turf_m) - sphere_abs_m) > 50.0:
+        diff_vs_sphere = abs(abs(turf_m) - sphere_abs_m)
+        rel_vs_sphere = (
+            diff_vs_sphere / sphere_abs_m
+            if sphere_abs_m > 0.0
+            else (0.0 if diff_vs_sphere == 0.0 else 1.0)
+        )
+        if rel_vs_sphere > 0.01 and diff_vs_sphere > max(1e-6, 1e-6 * sphere_abs_m):
             return EvalResult(
                 verdict=Verdict.EXPECTED_MODEL_DIFF,
                 summary=(

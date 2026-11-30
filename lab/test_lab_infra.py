@@ -2756,3 +2756,585 @@ def test_audit_b_r2_per_member_densify_planar_chord_and_single_pole_winding() ->
             ring = [list(_aeqd_inverse(float(x), float(y), l0, p0)) for x, y in pb.exterior.coords]
             assert _check_rfc7946_winding(polygon_geom([ring])) is None, f"sp_cap r={r_km} s={steps} CCW rejected"
             assert _check_rfc7946_winding(polygon_geom([list(reversed(ring))])) is not None, f"sp_cap r={r_km} s={steps} CW accepted"
+
+
+# ---------------------------------------------------------------------------
+# Audit E oracle regression tests (E-4, E-5, E-6, E-7a..f, E-8) — pure-append
+# ---------------------------------------------------------------------------
+
+
+def test_audit_e4_unkink_valid_ccw_hole_and_winding_semantics() -> None:
+    """E-4: Already-valid Polygon with CCW hole allows preserving or normalizing while catching unsolicited reversals."""
+    ccw_outer = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]
+    cw_outer = list(reversed(ccw_outer))
+    ccw_hole = [[3.0, 3.0], [7.0, 3.0], [7.0, 7.0], [3.0, 7.0], [3.0, 3.0]]
+    cw_hole = list(reversed(ccw_hole))
+
+    valid_ccw_hole = feature(polygon_geom([ccw_outer, ccw_hole]))
+    # Preserving CCW hole on already-valid input -> PASS (resolves E-4 contradiction)
+    ev_preserve = evaluate_unkink_polygon(
+        {"geom": valid_ccw_hole},
+        TurfResult(ok=True, result=feature_collection([valid_ccw_hole])),
+    )
+    assert ev_preserve.verdict == Verdict.PASS, ev_preserve.summary
+
+    # Rewinding CCW hole to RFC 7946 CW on already-valid input -> PASS
+    ev_rewind = evaluate_unkink_polygon(
+        {"geom": valid_ccw_hole},
+        TurfResult(ok=True, result=feature_collection([feature(polygon_geom([ccw_outer, cw_hole]))])),
+    )
+    assert ev_rewind.verdict == Verdict.PASS, ev_rewind.summary
+
+    # Unsolicited CCW outer -> CW outer reversal -> SUSPECTED_TURF_BUG
+    ev_flip_outer = evaluate_unkink_polygon(
+        {"geom": valid_ccw_hole},
+        TurfResult(ok=True, result=feature_collection([feature(polygon_geom([cw_outer, ccw_hole]))])),
+    )
+    assert ev_flip_outer.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Valid CW hole reversed CW -> CCW -> SUSPECTED_TURF_BUG
+    valid_cw_hole = feature(polygon_geom([ccw_outer, cw_hole]))
+    ev_flip_cw_hole = evaluate_unkink_polygon(
+        {"geom": valid_cw_hole},
+        TurfResult(ok=True, result=feature_collection([feature(polygon_geom([ccw_outer, ccw_hole]))])),
+    )
+    assert ev_flip_cw_hole.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Valid MultiPolygon mixing CCW-hole and CW-hole members
+    outer2 = [[20.0, 0.0], [30.0, 0.0], [30.0, 10.0], [20.0, 10.0], [20.0, 0.0]]
+    cw_hole2 = [[23.0, 3.0], [23.0, 7.0], [27.0, 7.0], [27.0, 3.0], [23.0, 3.0]]
+    ccw_hole2 = list(reversed(cw_hole2))
+    mp_valid = feature({"type": "MultiPolygon", "coordinates": [[ccw_outer, ccw_hole], [outer2, cw_hole2]]})
+    ev_mp_preserve = evaluate_unkink_polygon(
+        {"geom": mp_valid},
+        TurfResult(
+            ok=True,
+            result=feature_collection([
+                feature(polygon_geom([ccw_outer, ccw_hole])),
+                feature(polygon_geom([outer2, cw_hole2])),
+            ]),
+        ),
+    )
+    assert ev_mp_preserve.verdict == Verdict.PASS
+
+    ev_mp_flip = evaluate_unkink_polygon(
+        {"geom": mp_valid},
+        TurfResult(
+            ok=True,
+            result=feature_collection([
+                feature(polygon_geom([ccw_outer, ccw_hole])),
+                feature(polygon_geom([outer2, ccw_hole2])),
+            ]),
+        ),
+    )
+    assert ev_mp_flip.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Decomposed kinked bowtie with hole still strictly enforces RFC 7946 CW hole
+    bowtie = [[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0], [0.0, 0.0]]
+    left_ccw = [[0.0, 0.0], [5.0, 5.0], [0.0, 10.0], [0.0, 0.0]]
+    right_ccw = [[5.0, 5.0], [10.0, 0.0], [10.0, 10.0], [5.0, 5.0]]
+    hole_cw = [[1.0, 3.0], [1.0, 7.0], [3.0, 5.0], [1.0, 3.0]]
+    ev_kink_ccw_hole = evaluate_unkink_polygon(
+        {"geom": feature(polygon_geom([bowtie, hole_cw]))},
+        TurfResult(
+            ok=True,
+            result=feature_collection([
+                feature(polygon_geom([left_ccw, list(reversed(hole_cw))])),
+                feature(polygon_geom([right_ccw])),
+            ]),
+        ),
+    )
+    assert ev_kink_ccw_hole.verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_audit_e5_clean_coords_invalid_am_polygons_and_scale_relative_line_floor() -> None:
+    """E-5: cleanCoords validates AM & OGC-invalid polygons and enforces scale-relative line floor."""
+    am_outer = [[170.0, -5.0], [-170.0, -5.0], [-170.0, 5.0], [170.0, 5.0], [170.0, -5.0]]
+    am_outer_extra = [[170.0, -5.0], [-170.0, -5.0], [-170.0, 0.0], [-170.0, 5.0], [170.0, 5.0], [170.0, -5.0]]
+    am_hole_cw = [[175.0, -2.0], [175.0, 2.0], [-175.0, 2.0], [-175.0, -2.0], [175.0, -2.0]]
+    am_holed = feature(polygon_geom([am_outer_extra, am_hole_cw]))
+    am_holed["bbox"] = [170.0, -5.0, -170.0, 5.0]
+
+    bogus_cw_sq = feature(polygon_geom([[[99.0, 99.0], [99.0, 100.0], [100.0, 100.0], [100.0, 99.0], [99.0, 99.0]]]))
+    assert evaluate_clean_coords({"geom": am_holed}, TurfResult(ok=True, result=bogus_cw_sq)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_clean_coords({"geom": am_holed}, TurfResult(ok=True, result=feature(polygon_geom([am_outer])))).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_clean_coords(
+        {"geom": am_holed},
+        TurfResult(ok=True, result=feature(polygon_geom([am_outer, list(reversed(am_hole_cw))]))),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Valid cleaned AM holed polygon (including rotated start vertex across +-180) -> PASS
+    am_outer_rot = [[-170.0, -5.0], [-170.0, 5.0], [170.0, 5.0], [170.0, -5.0], [-170.0, -5.0]]
+    assert evaluate_clean_coords(
+        {"geom": am_holed},
+        TurfResult(ok=True, result=feature(polygon_geom([am_outer_rot, am_hole_cw]))),
+    ).verdict == Verdict.PASS
+
+    # Genuinely OGC-invalid bowtie with hole: bogus output or dropped hole -> SUSPECTED_TURF_BUG; clean -> PASS
+    bowtie_extra = [[0.0, 0.0], [5.0, 5.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0], [0.0, 0.0]]
+    bowtie_clean = [[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0], [0.0, 0.0]]
+    hole_cw = [[1.0, 3.0], [1.0, 7.0], [3.0, 5.0], [1.0, 3.0]]
+    bowtie_holed = feature(polygon_geom([bowtie_extra, hole_cw]))
+    assert evaluate_clean_coords({"geom": bowtie_holed}, TurfResult(ok=True, result=bogus_cw_sq)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_clean_coords({"geom": bowtie_holed}, TurfResult(ok=True, result=feature(polygon_geom([bowtie_clean])))).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_clean_coords(
+        {"geom": bowtie_holed},
+        TurfResult(ok=True, result=feature(polygon_geom([bowtie_clean, hole_cw]))),
+    ).verdict == Verdict.PASS
+
+    # Asymmetric invalid bowtie reversed -> SUSPECTED_TURF_BUG
+    asym_bow = [[0.0, 0.0], [12.0, 12.0], [12.0, 0.0], [0.0, 6.0], [0.0, 0.0]]
+    assert evaluate_clean_coords(
+        {"geom": feature(polygon_geom([asym_bow]))},
+        TurfResult(ok=True, result=feature(polygon_geom([list(reversed(asym_bow))]))),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Scale-relative line floor: deleting 90-deg corner on 1e-16 L-line -> SUSPECTED_TURF_BUG
+    tiny_l = feature(linestring_geom([[0.0, 0.0], [1e-16, 0.0], [1e-16, 1e-16]]))
+    tiny_diag = feature(linestring_geom([[0.0, 0.0], [1e-16, 1e-16]]))
+    assert evaluate_clean_coords({"geom": tiny_l}, TurfResult(ok=True, result=tiny_diag)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_clean_coords({"geom": tiny_l}, TurfResult(ok=True, result=tiny_l)).verdict == Verdict.PASS
+
+
+def test_audit_e6_simplify_per_ring_winding_and_zero_tol_scale_relative() -> None:
+    """E-6: simplify checks winding per valid feature & per valid ring even on EXPECTED_MODEL_DIFF, and removes tol=0 floor."""
+    c_shape = [
+        [0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [4.0, 10.0], [4.0, 6.0],
+        [6.0, 6.0], [6.0, 4.0], [4.0, 4.0], [4.0, 2.0], [0.0, 2.0], [0.0, 0.0],
+    ]
+    self_int_simp = [[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0], [0.0, 0.0]]
+    sq_ccw = [[20.0, 0.0], [30.0, 0.0], [30.0, 10.0], [20.0, 10.0], [20.0, 0.0]]
+    sq_cw = list(reversed(sq_ccw))
+
+    # FC: feat[0] self-intersects under RDP while valid sibling feat[1] flips CCW->CW -> SUSPECTED_TURF_BUG
+    fc_orig = feature_collection([feature(polygon_geom([c_shape])), feature(polygon_geom([sq_ccw]))])
+    fc_flip = feature_collection([feature(polygon_geom([self_int_simp])), feature(polygon_geom([sq_cw]))])
+    ev_fc = evaluate_simplify({"geom": fc_orig, "tolerance": 15.0, "highQuality": True}, TurfResult(ok=True, result=fc_flip))
+    assert ev_fc.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Single holed Polygon: outer self-intersects while valid hole flips CW->CCW -> SUSPECTED_TURF_BUG
+    outer_sq = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]
+    cw_hole = [[1.0, 1.0], [1.0, 2.0], [2.0, 2.0], [2.0, 1.0], [1.0, 1.0]]
+    ccw_hole = list(reversed(cw_hole))
+    ev_hole_flip = evaluate_simplify(
+        {"geom": polygon_geom([outer_sq, cw_hole]), "tolerance": 15.0, "highQuality": True},
+        TurfResult(ok=True, result=polygon_geom([self_int_simp, ccw_hole])),
+    )
+    assert ev_hole_flip.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Outer self-intersects while valid hole keeps CW -> EXPECTED_MODEL_DIFF
+    ev_hole_ok = evaluate_simplify(
+        {"geom": polygon_geom([outer_sq, cw_hole]), "tolerance": 15.0, "highQuality": True},
+        TurfResult(ok=True, result=polygon_geom([self_int_simp, cw_hole])),
+    )
+    assert ev_hole_ok.verdict == Verdict.EXPECTED_MODEL_DIFF
+
+    # MultiPolygon: part[0] self-intersects while valid part[1] flips CCW->CW -> SUSPECTED_TURF_BUG
+    mp_orig = {"type": "MultiPolygon", "coordinates": [[c_shape], [sq_ccw]]}
+    mp_flip = {"type": "MultiPolygon", "coordinates": [[self_int_simp], [sq_cw]]}
+    ev_mp = evaluate_simplify({"geom": mp_orig, "tolerance": 15.0, "highQuality": True}, TurfResult(ok=True, result=mp_flip))
+    assert ev_mp.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # tolerance=0.0: 1e-13 line stretched 10x to 1e-12 -> SUSPECTED_TURF_BUG; exact -> PASS
+    tiny_line = linestring_geom([[0.0, 0.0], [1e-13, 0.0]])
+    stretched = linestring_geom([[0.0, 0.0], [1e-12, 0.0]])
+    assert evaluate_simplify({"geom": tiny_line, "tolerance": 0.0, "highQuality": True}, TurfResult(ok=True, result=stretched)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_simplify({"geom": tiny_line, "tolerance": 0.0, "highQuality": True}, TurfResult(ok=True, result=tiny_line)).verdict == Verdict.PASS
+
+
+def test_audit_e7_tightened_convex_unkink_planar_collinear_overlay_destination() -> None:
+    """E-7a..f: Convexity, unkink overlap, planar bounds, collinear/micro intersections, overlay components, destination continuity."""
+    from oracles import evaluate_convex
+    from oracles_ext import _planar_rhumb_bounds_m
+
+    # E-7a: evaluate_convex explicit convexity check & tight tolerances
+    pts_sq = feature_collection([
+        feature(point_geom(0.0, 0.0)),
+        feature(point_geom(10.0, 0.0)),
+        feature(point_geom(10.0, 10.0)),
+        feature(point_geom(0.0, 10.0)),
+    ])
+    concave_dent = feature(polygon_geom([[[0.0, 0.0], [5.0, 0.00018], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]]))
+    assert evaluate_convex({"geojson": pts_sq}, TurfResult(ok=True, result=concave_dent)).verdict == Verdict.SUSPECTED_TURF_BUG
+    # Even a tiny 1e-10 concave dent (below 1e-9 rel_err!) caught by explicit convexity check
+    micro_dent = feature(polygon_geom([[[0.0, 0.0], [5.0, 2e-9], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]]))
+    assert evaluate_convex({"geojson": pts_sq}, TurfResult(ok=True, result=micro_dent)).verdict == Verdict.SUSPECTED_TURF_BUG
+    pts_drop = feature_collection([
+        feature(point_geom(0.0, 0.0)),
+        feature(point_geom(10.0, 0.0)),
+        feature(point_geom(10.0, 10.0)),
+        feature(point_geom(0.0, 10.0)),
+        feature(point_geom(5.0, -9e-7)),
+    ])
+    hull_sq = feature(polygon_geom([[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]]))
+    assert evaluate_convex({"geojson": pts_drop}, TurfResult(ok=True, result=hull_sq)).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # E-7b: evaluate_unkink_polygon overlap tightened to 1e-8
+    sq_a = polygon_geom([[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]])
+    p1_ov = polygon_geom([[[0.0, 0.0], [5.0004, 0.0], [5.0004, 10.0], [0.0, 10.0], [0.0, 0.0]]])
+    p2_ov = polygon_geom([[[4.9996, 0.0], [10.0, 0.0], [10.0, 10.0], [4.9996, 10.0], [4.9996, 0.0]]])
+    assert evaluate_unkink_polygon(
+        {"geom": feature(sq_a)},
+        TurfResult(ok=True, result=feature_collection([feature(p1_ov), feature(p2_ov)])),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # E-7c: pt2line & pt2poly planar tight upper bound & no 50m suppression floor
+    pt_80 = point_geom(0.0, 80.0)
+    seg_80_small = linestring_geom([[0.01, 80.0], [0.0, 80.002]])
+    min_r, upper_m, unsc_m, ep_m = _planar_rhumb_bounds_m(0.0, 80.0, [seg_80_small["coordinates"]])
+    assert upper_m < ep_m < unsc_m
+    # Bogus endpoint distance (ep_m) between upper_m and unsc_m -> SUSPECTED_TURF_BUG (not PASS!)
+    ev_planar_bogus = evaluate_point_to_line_distance(
+        {"point": pt_80, "line": seg_80_small, "method": "planar", "units": "meters"},
+        TurfResult(ok=True, result=ep_m),
+    )
+    assert ev_planar_bogus.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Sub-50m planar-vs-sphere divergence (~14.9% on lat 85 small segment) -> EXPECTED_MODEL_DIFF (not PASS!)
+    seg_85 = linestring_geom([[0.0, 85.0], [0.01, 85.0005]])
+    _, _, unsc_85, _ = _planar_rhumb_bounds_m(0.005, 85.0002, [seg_85["coordinates"]])
+    ev_planar_85 = evaluate_point_to_line_distance(
+        {"point": point_geom(0.005, 85.0002), "line": seg_85, "method": "planar", "units": "meters"},
+        TurfResult(ok=True, result=unsc_85),
+    )
+    assert ev_planar_85.verdict == Verdict.EXPECTED_MODEL_DIFF
+
+    # Same tight check on pointToPolygonDistance(planar):
+    # - Mid-gap bogus value (170m, between planar_upper ~145.8m and min_unscaled=ep ~193.1m) -> SUSPECTED_TURF_BUG
+    # - Exact Turf unscaled value (ep_m ~193.1m, +32.4% / 47.3m < 50m vs sphere) -> EXPECTED_MODEL_DIFF (not PASS!)
+    tri_80 = polygon_geom([[[0.01, 80.0], [0.02, 80.004], [0.0, 80.002], [0.01, 80.0]]])
+    ev_poly_bogus = evaluate_point_to_polygon_distance(
+        {"point": pt_80, "polygon": tri_80, "method": "planar", "units": "meters"},
+        TurfResult(ok=True, result=170.0),
+    )
+    assert ev_poly_bogus.verdict == Verdict.SUSPECTED_TURF_BUG
+    ev_poly_unsc = evaluate_point_to_polygon_distance(
+        {"point": pt_80, "polygon": tri_80, "method": "planar", "units": "meters"},
+        TurfResult(ok=True, result=ep_m),
+    )
+    assert ev_poly_unsc.verdict == Verdict.EXPECTED_MODEL_DIFF
+
+    # E-7d: lineIntersect & kinks collinear overlap verification + strict scale-relative match_tol
+    l1 = linestring_geom([[0.0, 0.0], [4.0, 0.0], [4.0, 4.0]])
+    l2 = linestring_geom([[1.0, 0.0], [3.0, 0.0], [3.0, 2.0], [5.0, 2.0]])
+    assert evaluate_line_intersect(
+        {"line1": l1, "line2": l2},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(999.0, 999.0))])),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+    # Missing discrete 0D crossing (4, 2) while reporting only overlap point (3, 0) -> SUSPECTED_TURF_BUG
+    assert evaluate_line_intersect(
+        {"line1": l1, "line2": l2},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(3.0, 0.0))])),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+    # Reporting valid overlap endpoint (3, 0) AND discrete crossing (4, 2) -> EXPECTED_MODEL_DIFF
+    assert evaluate_line_intersect(
+        {"line1": l1, "line2": l2},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(3.0, 0.0)), feature(point_geom(4.0, 2.0))])),
+    ).verdict == Verdict.EXPECTED_MODEL_DIFF
+
+    # Same collinear overlap checks in evaluate_kinks
+    k_line = feature(linestring_geom([[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [2.0, 4.0], [2.0, 0.0], [3.0, 0.0], [3.0, 2.0], [5.0, 2.0]]))
+    assert evaluate_kinks(
+        {"geom": k_line},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(999.0, 999.0))])),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_kinks(
+        {"geom": k_line},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(2.0, 0.0))])),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_kinks(
+        {"geom": k_line},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(2.0, 0.0)), feature(point_geom(4.0, 2.0))])),
+    ).verdict == Verdict.EXPECTED_MODEL_DIFF
+
+    # Micro 1e-13 crossing/kink returning 9x out-of-bbox [9e-13, 0] -> SUSPECTED_TURF_BUG
+    assert evaluate_line_intersect(
+        {
+            "line1": linestring_geom([[-1e-13, -1e-13], [1e-13, 1e-13]]),
+            "line2": linestring_geom([[-1e-13, 1e-13], [1e-13, -1e-13]]),
+        },
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(9e-13, 0.0))])),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+    tiny_bow = feature(polygon_geom([[[-1e-13, -1e-13], [1e-13, 1e-13], [1e-13, -1e-13], [-1e-13, 1e-13], [-1e-13, -1e-13]]]))
+    assert evaluate_kinks(
+        {"geom": tiny_bow},
+        TurfResult(ok=True, result=feature_collection([feature(point_geom(9e-13, 0.0))])),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # E-7e: evaluate_overlay catches dropped small MultiPolygon island (area=2.5e-9)
+    mp_2 = {
+        "type": "MultiPolygon",
+        "coordinates": [
+            [[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]],
+            [[[20.0, 20.0], [20.00005, 20.0], [20.00005, 20.00005], [20.0, 20.00005], [20.0, 20.0]]],
+        ],
+    }
+    only_big = polygon_geom([[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]])
+    assert evaluate_overlay("intersect", {"geom1": mp_2, "geom2": mp_2}, TurfResult(ok=True, result=feature(only_big))).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_overlay("intersect", {"geom1": mp_2, "geom2": mp_2}, TurfResult(ok=True, result=feature(mp_2))).verdict == Verdict.PASS
+
+    # E-7f: evaluate_destination catches bogus +-360 deg jump on non-antimeridian move
+    sp_e = GEO_SPHERE.Direct(0.0, -10.0, 90.0, 100_000.0)
+    assert evaluate_destination(
+        {"origin": point_geom(-10.0, 0.0), "distance": 100.0, "bearing": 90.0, "units": "kilometers"},
+        TurfResult(ok=True, result=feature(point_geom(sp_e["lon2"] + 360.0, sp_e["lat2"]))),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+    sp_w = GEO_SPHERE.Direct(0.0, 10.0, -90.0, 100_000.0)
+    assert evaluate_destination(
+        {"origin": point_geom(10.0, 0.0), "distance": 100.0, "bearing": -90.0, "units": "kilometers"},
+        TurfResult(ok=True, result=feature(point_geom(sp_w["lon2"] - 360.0, sp_w["lat2"]))),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_audit_e8_antimeridian_bbox_boolean_oracles_and_area_collections() -> None:
+    """E-8: RFC 7946 §5.2 AM bbox unwrapping in boolean oracles + GeometryCollection/FeatureCollection in evaluate_area."""
+    from oracles import _turf_hybrid_geom_area, evaluate_binary_predicate
+    from oracles_ext import evaluate_predicate_ext
+
+    fiji = feature(polygon_geom([[[170.0, -10.0], [-170.0, -10.0], [-170.0, 10.0], [170.0, 10.0], [170.0, -10.0]]]))
+    fiji["bbox"] = [170.0, -10.0, -170.0, 10.0]
+    atl_pt = point_geom(0.0, 0.0)
+    fiji_west_pt = point_geom(-175.0, 0.0)
+    fiji_east_pt = point_geom(175.0, 0.0)
+
+    # PIP: Fiji vs Atlantic [0,0] -> False passes, broken planar True -> SUSPECTED_TURF_BUG
+    assert evaluate_pip({"point": atl_pt, "polygon": fiji}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+    assert evaluate_pip({"point": atl_pt, "polygon": fiji}, TurfResult(ok=True, result=True)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_pip({"point": fiji_west_pt, "polygon": fiji}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_pip({"point": fiji_east_pt, "polygon": fiji}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+
+    # Binary predicates: booleanContains, booleanWithin, booleanIntersects
+    assert evaluate_binary_predicate("booleanContains", {"geom1": fiji, "geom2": atl_pt}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+    assert evaluate_binary_predicate("booleanContains", {"geom1": fiji, "geom2": atl_pt}, TurfResult(ok=True, result=True)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_binary_predicate("booleanContains", {"geom1": fiji, "geom2": fiji_west_pt}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_binary_predicate("booleanWithin", {"geom1": fiji_west_pt, "geom2": fiji}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_binary_predicate("booleanIntersects", {"geom1": fiji, "geom2": atl_pt}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+
+    # Extended predicates: booleanDisjoint, booleanCrosses, booleanOverlap
+    assert evaluate_predicate_ext("booleanDisjoint", {"geom1": fiji, "geom2": atl_pt}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_predicate_ext("booleanDisjoint", {"geom1": fiji, "geom2": atl_pt}, TurfResult(ok=True, result=False)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_predicate_ext("booleanDisjoint", {"geom1": fiji, "geom2": fiji_west_pt}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+
+    am_line = feature(linestring_geom([[170.0, 0.0], [-170.0, 0.0]]))
+    am_line["bbox"] = [170.0, 0.0, -170.0, 0.0]
+    atl_box = polygon_geom([[[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0], [-10.0, -10.0]]])
+    epac_box = polygon_geom([[[175.0, -10.0], [180.0, -10.0], [180.0, 10.0], [175.0, 10.0], [175.0, -10.0]]])
+    assert evaluate_predicate_ext("booleanCrosses", {"geom1": am_line, "geom2": atl_box}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+    assert evaluate_predicate_ext("booleanCrosses", {"geom1": am_line, "geom2": atl_box}, TurfResult(ok=True, result=True)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_predicate_ext("booleanCrosses", {"geom1": am_line, "geom2": epac_box}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_predicate_ext("booleanCrosses", {"geom1": am_line, "geom2": epac_box}, TurfResult(ok=True, result=False)).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Innermost valid Geometry.bbox > Feature.bbox precedence
+    fiji_non_am_geom = feature(polygon_geom([[[170.0, -10.0], [-170.0, -10.0], [-170.0, 10.0], [170.0, 10.0], [170.0, -10.0]]]))
+    fiji_non_am_geom["bbox"] = [170.0, -10.0, -170.0, 10.0]
+    fiji_non_am_geom["geometry"]["bbox"] = [-170.0, -10.0, 170.0, 10.0]
+    # Valid non-AM Geometry.bbox overrides AM Feature.bbox -> [0, 0] IS inside planar [-170..170]
+    assert evaluate_pip({"point": atl_pt, "polygon": fiji_non_am_geom}, TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+
+    fiji_bad_geom_bbox = feature(polygon_geom([[[170.0, -10.0], [-170.0, -10.0], [-170.0, 10.0], [170.0, 10.0], [170.0, -10.0]]]))
+    fiji_bad_geom_bbox["bbox"] = [170.0, -10.0, -170.0, 10.0]
+    fiji_bad_geom_bbox["geometry"]["bbox"] = [1.0, 2.0]  # invalid -> falls back to valid AM Feature.bbox
+    assert evaluate_pip({"point": atl_pt, "polygon": fiji_bad_geom_bbox}, TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+
+    # booleanValid on valid AM holed Fiji, RFC 7946 §3.1.9 split AM MultiPolygon, and invalid AM bowtie
+    fiji_holed = feature(polygon_geom([
+        [[170.0, -10.0], [-170.0, -10.0], [-170.0, 10.0], [170.0, 10.0], [170.0, -10.0]],
+        [[175.0, -5.0], [175.0, 5.0], [-175.0, 5.0], [-175.0, -5.0], [175.0, -5.0]],
+    ]))
+    fiji_holed["bbox"] = [170.0, -10.0, -170.0, 10.0]
+    assert evaluate_boolean_valid({"geom": fiji_holed}, (), TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+    assert evaluate_boolean_valid({"geom": fiji_holed}, (), TurfResult(ok=True, result=False)).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    fiji_split_mp = feature({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [[[170.0, -10.0], [180.0, -10.0], [180.0, 10.0], [170.0, 10.0], [170.0, -10.0]]],
+            [[[-180.0, -10.0], [-170.0, -10.0], [-170.0, 10.0], [-180.0, 10.0], [-180.0, -10.0]]],
+        ],
+    })
+    fiji_split_mp["bbox"] = [170.0, -10.0, -170.0, 10.0]
+    assert evaluate_boolean_valid({"geom": fiji_split_mp}, (), TurfResult(ok=True, result=True)).verdict == Verdict.PASS
+
+    fiji_bowtie = feature(polygon_geom([[[170.0, -10.0], [-170.0, 10.0], [-170.0, -10.0], [170.0, 10.0], [170.0, -10.0]]]))
+    fiji_bowtie["bbox"] = [170.0, -10.0, -170.0, 10.0]
+    assert evaluate_boolean_valid({"geom": fiji_bowtie}, (), TurfResult(ok=True, result=False)).verdict == Verdict.PASS
+    assert evaluate_boolean_valid({"geom": fiji_bowtie}, (), TurfResult(ok=True, result=True)).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # evaluate_area on GeometryCollection & FeatureCollection (including mixed AM + regular)
+    sq1 = polygon_geom([[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]])
+    am_sq = polygon_geom([[[179.0, 0.0], [-179.0, 0.0], [-179.0, 1.0], [179.0, 1.0], [179.0, 0.0]]])
+    gc_sq = {"type": "GeometryCollection", "geometries": [sq1]}
+    sq1_cd = _chamberlain_duquette_geom_area(sq1)
+    assert abs(_geodesic_geom_area(GEO_SPHERE, gc_sq) - _geodesic_geom_area(GEO_SPHERE, sq1)) < 1e-6
+    assert evaluate_area({"geojson": gc_sq}, TurfResult(ok=True, result=0.0)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_area({"geojson": gc_sq}, TurfResult(ok=True, result=sq1_cd)).verdict in (
+        Verdict.PASS,
+        Verdict.EXPECTED_MODEL_DIFF,
+    )
+
+    fc_2 = feature_collection([feature(sq1), feature(sq1)])
+    assert evaluate_area({"geojson": fc_2}, TurfResult(ok=True, result=0.0)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_area({"geojson": fc_2}, TurfResult(ok=True, result=sq1_cd)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_area({"geojson": fc_2}, TurfResult(ok=True, result=2.0 * sq1_cd)).verdict in (
+        Verdict.PASS,
+        Verdict.EXPECTED_MODEL_DIFF,
+    )
+
+    # Mixed collection combining AM polygon (exact sphere) + regular polygon (Chamberlain-Duquette)
+    mixed_fc = feature_collection([feature(gc_sq), feature(am_sq)])
+    mixed_hybrid = _turf_hybrid_geom_area(mixed_fc)
+    assert evaluate_area({"geojson": mixed_fc}, TurfResult(ok=True, result=mixed_hybrid)).verdict in (
+        Verdict.PASS,
+        Verdict.EXPECTED_MODEL_DIFF,
+    )
+    assert evaluate_area({"geojson": feature_collection([])}, TurfResult(ok=True, result=0.0)).verdict == Verdict.PASS
+    assert evaluate_area(
+        {"geojson": {"type": "Feature", "geometry": None, "properties": {}}},
+        TurfResult(ok=True, result=0.0),
+    ).verdict == Verdict.PASS
+
+
+def test_audit_e_r2_blocker1_clean_coords_wide_planar() -> None:
+    """R2 Blocker 1 (E-5): cleanCoords keeps planar-valid wide (>180 deg) and invalid wide bowtie polygons planar."""
+    wide_poly = feature(polygon_geom([[[-100.0, 0.0], [-95.0, 0.0], [90.0, 0.0], [90.0, 10.0], [-100.0, 10.0], [-100.0, 0.0]]]))
+    wide_poly_clean = feature(polygon_geom([[[-100.0, 0.0], [90.0, 0.0], [90.0, 10.0], [-100.0, 10.0], [-100.0, 0.0]]]))
+    assert evaluate_clean_coords({"geom": wide_poly}, TurfResult(ok=True, result=wide_poly_clean)).verdict == Verdict.PASS
+    assert evaluate_clean_coords(
+        {"geom": wide_poly},
+        TurfResult(ok=True, result=feature(polygon_geom([list(reversed(wide_poly_clean["geometry"]["coordinates"][0]))]))),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+    # Error thrown on valid wide_poly must stay SUSPECTED_TURF_BUG (not INVALID_INPUT_DIFF)
+    assert evaluate_clean_coords(
+        {"geom": wide_poly},
+        TurfResult(ok=False, error="unexpected error", error_type="Error"),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    wide_hole_cw = [[-50.0, 2.0], [-50.0, 8.0], [50.0, 8.0], [50.0, 2.0], [-50.0, 2.0]]
+    wide_holed = feature(polygon_geom([wide_poly["geometry"]["coordinates"][0], wide_hole_cw]))
+    wide_holed_clean = feature(polygon_geom([wide_poly_clean["geometry"]["coordinates"][0], wide_hole_cw]))
+    assert evaluate_clean_coords({"geom": wide_holed}, TurfResult(ok=True, result=wide_holed_clean)).verdict == Verdict.PASS
+    assert evaluate_clean_coords({"geom": wide_holed}, TurfResult(ok=True, result=wide_poly_clean)).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    ext_wide = feature(polygon_geom([[[0.0, 0.0], [10.0, 0.0], [200.0, 0.0], [200.0, 10.0], [0.0, 10.0], [0.0, 0.0]]]))
+    ext_wide_clean = feature(polygon_geom([[[0.0, 0.0], [200.0, 0.0], [200.0, 10.0], [0.0, 10.0], [0.0, 0.0]]]))
+    assert evaluate_clean_coords({"geom": ext_wide}, TurfResult(ok=True, result=ext_wide_clean)).verdict == Verdict.PASS
+    assert evaluate_clean_coords(
+        {"geom": ext_wide},
+        TurfResult(ok=True, result=feature(polygon_geom([list(reversed(ext_wide_clean["geometry"]["coordinates"][0]))]))),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_clean_coords(
+        {"geom": ext_wide},
+        TurfResult(ok=False, error="unexpected error", error_type="Error"),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    wide_bow = feature(polygon_geom([[[-100.0, 0.0], [-95.0, 0.25], [100.0, 10.0], [100.0, 0.0], [-100.0, 10.0], [-100.0, 0.0]]]))
+    wide_bow_clean = feature(polygon_geom([[[-100.0, 0.0], [100.0, 10.0], [100.0, 0.0], [-100.0, 10.0], [-100.0, 0.0]]]))
+    bogus_sq = feature(polygon_geom([[[99.0, 99.0], [100.0, 99.0], [100.0, 100.0], [99.0, 100.0], [99.0, 99.0]]]))
+    assert evaluate_clean_coords({"geom": wide_bow}, TurfResult(ok=True, result=wide_bow_clean)).verdict == Verdict.PASS
+    assert evaluate_clean_coords({"geom": wide_bow}, TurfResult(ok=True, result=bogus_sq)).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Raw-planar-invalid, unwrapped-valid am_holed STILL unwraps cleanly and flags errors/dropped holes
+    am_outer_extra = [[170.0, -5.0], [-170.0, -5.0], [-170.0, 0.0], [-170.0, 5.0], [170.0, 5.0], [170.0, -5.0]]
+    am_outer_clean = [[170.0, -5.0], [-170.0, -5.0], [-170.0, 5.0], [170.0, 5.0], [170.0, -5.0]]
+    am_hole_cw = [[175.0, -2.0], [175.0, 2.0], [-175.0, 2.0], [-175.0, -2.0], [175.0, -2.0]]
+    am_holed = feature(polygon_geom([am_outer_extra, am_hole_cw]))
+    assert evaluate_clean_coords(
+        {"geom": am_holed},
+        TurfResult(ok=True, result=feature(polygon_geom([am_outer_clean, am_hole_cw]))),
+    ).verdict == Verdict.PASS
+    assert evaluate_clean_coords(
+        {"geom": am_holed},
+        TurfResult(ok=True, result=feature(polygon_geom([am_outer_clean]))),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_clean_coords(
+        {"geom": am_holed},
+        TurfResult(ok=False, error="unexpected error", error_type="Error"),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_audit_e_r2_blocker2_area_hybrid_extended_lon() -> None:
+    """R2 Blocker 2 (E-8): _turf_hybrid_geom_area mirrors @turf/area needsExactSphere on non-crossing extended lon."""
+    from oracles import _turf_hybrid_geom_area, _turf_ring_needs_exact_sphere
+
+    ext_sq = polygon_geom([[[190.0, 0.0], [191.0, 0.0], [191.0, 1.0], [190.0, 1.0], [190.0, 0.0]]])
+    am_sq = polygon_geom([[[179.0, 0.0], [-179.0, 0.0], [-179.0, 1.0], [179.0, 1.0], [179.0, 0.0]]])
+    assert not _turf_ring_needs_exact_sphere(ext_sq["coordinates"][0])
+    assert not _turf_ring_needs_exact_sphere([[180.0, 0.0], [181.0, 0.0], [181.0, 1.0], [180.0, 1.0], [180.0, 0.0]])
+    assert not _turf_ring_needs_exact_sphere([[180.0, 0.0], [-180.0, 1.0], [-179.0, 1.0], [-179.0, 0.0], [180.0, 0.0]])
+    assert not _turf_ring_needs_exact_sphere([[370.0, 0.0], [371.0, 0.0], [371.0, 1.0], [370.0, 1.0], [370.0, 0.0]])
+    assert _turf_ring_needs_exact_sphere(am_sq["coordinates"][0])
+    assert _turf_ring_needs_exact_sphere([[179.0, 0.0], [181.0, 0.0], [181.0, 1.0], [179.0, 1.0], [179.0, 0.0]])
+    assert _turf_ring_needs_exact_sphere([[190.0, 0.0], [-169.0, 0.0], [-169.0, 1.0], [190.0, 1.0], [190.0, 0.0]])
+    assert _turf_ring_needs_exact_sphere([[0.0, 80.0], [120.0, 80.0], [-120.0, 80.0], [0.0, 80.0]])
+
+    expected_ext_plus_am = _chamberlain_duquette_geom_area(ext_sq) + _geodesic_geom_area(GEO_SPHERE, am_sq)
+    for g_b2 in (
+        {"type": "GeometryCollection", "geometries": [ext_sq, am_sq]},
+        feature_collection([feature(ext_sq), feature(am_sq)]),
+        {"type": "MultiPolygon", "coordinates": [ext_sq["coordinates"], am_sq["coordinates"]]},
+    ):
+        hyb = _turf_hybrid_geom_area(g_b2)
+        assert abs(hyb - expected_ext_plus_am) / expected_ext_plus_am < 1e-12
+        ev_ok = evaluate_area({"geojson": g_b2}, TurfResult(ok=True, result=expected_ext_plus_am))
+        assert ev_ok.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), ev_ok.summary
+        assert ev_ok.metrics["rel_err_hybrid"] < 1e-12
+        # Broken AM output must still fail
+        assert evaluate_area({"geojson": g_b2}, TurfResult(ok=True, result=expected_ext_plus_am * 1.0005)).verdict == Verdict.SUSPECTED_TURF_BUG
+        assert evaluate_area({"geojson": g_b2}, TurfResult(ok=True, result=_chamberlain_duquette_geom_area(ext_sq))).verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_audit_e_r2_blocker3_area_mixed_am_guard() -> None:
+    """R2 Blocker 3 (E-8): evaluate_area gates max_lon_jump > 180 guard with rel_err_hybrid > hybrid_rel_tol."""
+    tiny_am = polygon_geom([[[179.99, 0.0], [-179.99, 0.0], [-179.99, 0.01], [179.99, 0.01], [179.99, 0.0]]])
+    wide_hi = polygon_geom([[[-80.0, 70.0], [80.0, 70.0], [80.0, 85.0], [-80.0, 85.0], [-80.0, 70.0]]])
+    wide_hi_cd = _chamberlain_duquette_geom_area(wide_hi)
+    tiny_am_sphere = _geodesic_geom_area(GEO_SPHERE, tiny_am)
+    expected_mixed = tiny_am_sphere + wide_hi_cd
+    for g_b3 in (
+        {"type": "GeometryCollection", "geometries": [tiny_am, wide_hi]},
+        feature_collection([feature(tiny_am), feature(wide_hi)]),
+        {"type": "MultiPolygon", "coordinates": [tiny_am["coordinates"], wide_hi["coordinates"]]},
+    ):
+        ev_mix = evaluate_area({"geojson": g_b3}, TurfResult(ok=True, result=expected_mixed))
+        assert ev_mix.verdict == Verdict.EXPECTED_MODEL_DIFF, ev_mix.summary
+        assert ev_mix.metrics["rel_err_hybrid"] < 1e-12
+        # Dropped tiny_am or naive huge AM bug still caught as SUSPECTED_TURF_BUG
+        assert evaluate_area({"geojson": g_b3}, TurfResult(ok=True, result=wide_hi_cd)).verdict == Verdict.SUSPECTED_TURF_BUG
+        assert evaluate_area({"geojson": g_b3}, TurfResult(ok=True, result=expected_mixed + 4.0e12)).verdict == Verdict.SUSPECTED_TURF_BUG
+        assert evaluate_area({"geojson": g_b3}, TurfResult(ok=True, result=0.0)).verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_audit_e_r2_blocker4_destination_360_seam() -> None:
+    """R2 Blocker 4 (E-7f): evaluate_destination accepts +-360 seam ULP boundary and rejects spurious +-360 jumps."""
+    d_ulp3 = math.nextafter(math.nextafter(math.nextafter(90.0, 0.0), 0.0), 0.0)
+    p_pos_seam = {"origin": point_geom(270.0, 0.0), "distance": d_ulp3, "bearing": 90.0, "units": "degrees"}
+    ev_pos_seam = evaluate_destination(
+        p_pos_seam,
+        TurfResult(ok=True, result=feature(point_geom(359.99999999999994, 0.0))),
+    )
+    assert ev_pos_seam.verdict == Verdict.EXPECTED_MODEL_DIFF, ev_pos_seam.summary
+
+    p_neg_seam = {"origin": point_geom(-270.0, 0.0), "distance": d_ulp3, "bearing": -90.0, "units": "degrees"}
+    ev_neg_seam = evaluate_destination(
+        p_neg_seam,
+        TurfResult(ok=True, result=feature(point_geom(-359.99999999999994, 0.0))),
+    )
+    assert ev_neg_seam.verdict == Verdict.EXPECTED_MODEL_DIFF, ev_neg_seam.summary
+
+    # Opposite sign (-360 when +360 expected) must be rejected
+    assert evaluate_destination(
+        p_pos_seam,
+        TurfResult(ok=True, result=feature(point_geom(-359.99999999999994, 0.0))),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Spurious +-360 jump away from +-360 seam (including near 0 deg) must remain strictly rejected
+    sp_e = GEO_SPHERE.Direct(0.0, -10.0, 90.0, 100_000.0)
+    assert evaluate_destination(
+        {"origin": point_geom(-10.0, 0.0), "distance": 100.0, "bearing": 90.0, "units": "kilometers"},
+        TurfResult(ok=True, result=feature(point_geom(sp_e["lon2"] + 360.0, sp_e["lat2"]))),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG
+    sp_zero = GEO_SPHERE.Direct(0.0, 0.0, -90.0, 1.0)
+    assert evaluate_destination(
+        {"origin": point_geom(0.0, 0.0), "distance": 0.001, "bearing": -90.0, "units": "kilometers"},
+        TurfResult(ok=True, result=feature(point_geom(sp_zero["lon2"] + 360.0, sp_zero["lat2"]))),
+    ).verdict == Verdict.SUSPECTED_TURF_BUG

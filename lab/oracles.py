@@ -10,6 +10,7 @@ from typing import Any
 from geographiclib.accumulator import Accumulator
 from geographiclib.geodesic import Geodesic
 from shapely import unary_union
+from shapely.affinity import translate as shapely_translate
 from shapely.geometry import (
     GeometryCollection,
     LinearRing,
@@ -209,6 +210,198 @@ def to_shapely(geojson: Any) -> BaseGeometry:
     return shape(geojson)
 
 
+def _parse_bbox_2d(bbox: Any) -> tuple[float, float, float, float] | None:
+    """Parse a valid 4- or 6-element RFC 7946 bbox into (minX, minY, maxX, maxY)."""
+    if not isinstance(bbox, (list, tuple)):
+        return None
+    if len(bbox) == 4:
+        raw = (bbox[0], bbox[1], bbox[2], bbox[3])
+    elif len(bbox) == 6:
+        raw = (bbox[0], bbox[1], bbox[3], bbox[4])
+    else:
+        return None
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in raw):
+        return None
+    minx, miny, maxx, maxy = float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3])
+    if not (
+        math.isfinite(minx)
+        and math.isfinite(miny)
+        and math.isfinite(maxx)
+        and math.isfinite(maxy)
+    ):
+        return None
+    if miny > maxy:
+        return None
+    if minx > maxx and (abs(minx) > 180.0 or abs(maxx) > 180.0):
+        return None
+    return (minx, miny, maxx, maxy)
+
+
+def _fits_am_lon(x: float, minx: float, maxx: float) -> bool:
+    return (minx <= x <= maxx + 360.0) or (minx - 360.0 <= x <= maxx)
+
+
+def _coords_fit_am_strip(coords: Any, minx: float, maxx: float) -> bool:
+    if not isinstance(coords, list) or not coords:
+        return True
+    if isinstance(coords[0], (int, float)) and not isinstance(coords[0], bool):
+        if len(coords) < 2:
+            return False
+        x, y = float(coords[0]), float(coords[1])
+        return math.isfinite(x) and math.isfinite(y) and _fits_am_lon(x, minx, maxx)
+    return all(_coords_fit_am_strip(c, minx, maxx) for c in coords)
+
+
+def _shift_am_coords(coords: Any, maxx: float) -> Any:
+    if not isinstance(coords, list) or not coords:
+        return coords
+    if isinstance(coords[0], (int, float)) and not isinstance(coords[0], bool):
+        x = float(coords[0])
+        return [x + 360.0 if x <= maxx else x, *coords[1:]]
+    return [_shift_am_coords(c, maxx) for c in coords]
+
+
+def _is_am_seam_only(geom: BaseGeometry) -> bool:
+    if geom.is_empty or isinstance(geom, (Point, MultiPoint)):
+        return True
+    if isinstance(geom, LineString):
+        minx, _, maxx, _ = geom.bounds
+        return abs(minx - 180.0) <= 1e-12 and abs(maxx - 180.0) <= 1e-12
+    if isinstance(geom, (MultiLineString, GeometryCollection)):
+        return all(_is_am_seam_only(sub) for sub in geom.geoms)
+    return False
+
+
+def _stitch_am_seam_multipolygon(shp: BaseGeometry) -> BaseGeometry:
+    """Stitch RFC 7946 §3.1.9 antimeridian-split MultiPolygon halves sharing only x=180."""
+    if not isinstance(shp, MultiPolygon) or shp.is_valid or len(shp.geoms) < 2:
+        return shp
+    members = list(shp.geoms)
+    if not all(m.is_valid for m in members):
+        return shp
+    for i in range(len(members)):
+        for j in range(i + 1, len(members)):
+            inter = members[i].intersection(members[j])
+            if float(inter.area) > 0.0 or not _is_am_seam_only(inter):
+                return shp
+    return unary_union(members)
+
+
+def _to_shapely_am_with_bbox(
+    geojson: Any,
+    inherited_bbox: tuple[float, float, float, float] | None = None,
+) -> tuple[BaseGeometry, tuple[float, float, float, float] | None]:
+    """Convert GeoJSON to Shapely honoring innermost valid RFC 7946 §5.2 AM bbox."""
+    if not isinstance(geojson, dict):
+        raise ValueError(f"Expected dict GeoJSON, got {type(geojson).__name__}")
+    own_bbox = _parse_bbox_2d(geojson.get("bbox"))
+    eff_bbox = own_bbox if own_bbox is not None else inherited_bbox
+    gtype = geojson.get("type")
+    if gtype == "FeatureCollection":
+        geoms: list[BaseGeometry] = []
+        am_bboxes: list[tuple[float, float, float, float]] = []
+        for f in geojson.get("features", []):
+            g, ab = _to_shapely_am_with_bbox(f, inherited_bbox=eff_bbox)
+            geoms.append(g)
+            if ab is not None:
+                am_bboxes.append(ab)
+        if not geoms:
+            return GeometryCollection(), None
+        am = (
+            eff_bbox
+            if (eff_bbox is not None and eff_bbox[0] > eff_bbox[2])
+            else (am_bboxes[0] if len(am_bboxes) == len(geoms) and am_bboxes else None)
+        )
+        return GeometryCollection(geoms), am
+    if gtype == "Feature":
+        geom = geojson.get("geometry")
+        if geom is None:
+            return GeometryCollection(), None
+        return _to_shapely_am_with_bbox(geom, inherited_bbox=eff_bbox)
+    if gtype == "GeometryCollection":
+        geoms = []
+        am_bboxes = []
+        for sub in geojson.get("geometries", []):
+            g, ab = _to_shapely_am_with_bbox(sub, inherited_bbox=eff_bbox)
+            geoms.append(g)
+            if ab is not None:
+                am_bboxes.append(ab)
+        if not geoms:
+            return GeometryCollection(), None
+        am = (
+            eff_bbox
+            if (eff_bbox is not None and eff_bbox[0] > eff_bbox[2])
+            else (am_bboxes[0] if len(am_bboxes) == len(geoms) and am_bboxes else None)
+        )
+        return GeometryCollection(geoms), am
+
+    if eff_bbox is not None and eff_bbox[0] > eff_bbox[2]:
+        minx, _, maxx, _ = eff_bbox
+        coords = geojson.get("coordinates")
+        if _coords_fit_am_strip(coords, minx, maxx):
+            shifted = {**geojson, "coordinates": _shift_am_coords(coords, maxx)}
+            shp = _stitch_am_seam_multipolygon(shape(shifted))
+            return shp, eff_bbox
+    return shape(geojson), None
+
+
+def to_shapely_am(geojson: Any) -> BaseGeometry:
+    """Convert GeoJSON to Shapely, unwrapping RFC 7946 §5.2 antimeridian bbox if active."""
+    shp, _ = _to_shapely_am_with_bbox(geojson)
+    return shp
+
+
+def _align_non_am_to_am(
+    am_geom: BaseGeometry,
+    am_bbox: tuple[float, float, float, float],
+    other_geom: BaseGeometry,
+) -> tuple[BaseGeometry, BaseGeometry]:
+    """Align a non-AM geometry against an unwrapped AM geometry in [minX, maxX + 360]."""
+    if am_geom.is_empty or other_geom.is_empty:
+        return am_geom, other_geom
+    minx, _, maxx, _ = am_bbox
+    ox_min, _, ox_max, _ = other_geom.bounds
+    if ox_max <= maxx:
+        return am_geom, shapely_translate(other_geom, xoff=360.0)
+    if ox_min >= minx:
+        return am_geom, other_geom
+    if ox_min > maxx and ox_max < minx:
+        return am_geom, other_geom
+    if ox_max > 180.0:
+        return am_geom, other_geom
+    if ox_min < -180.0:
+        return shapely_translate(am_geom, xoff=-360.0), other_geom
+    if isinstance(other_geom, MultiPoint):
+        pts = list(other_geom.geoms)
+        if all(_fits_am_lon(float(p.x), minx, maxx) for p in pts):
+            shifted_pts = [
+                Point(
+                    float(p.x) + 360.0 if float(p.x) <= maxx else float(p.x),
+                    float(p.y),
+                )
+                for p in pts
+            ]
+            return am_geom, MultiPoint(shifted_pts)
+    if ox_max < minx:
+        return shapely_translate(am_geom, xoff=-360.0), other_geom
+    if ox_min > maxx:
+        return am_geom, other_geom
+    am_west = shapely_translate(am_geom, xoff=-360.0)
+    return unary_union([am_west, am_geom]), other_geom
+
+
+def align_am_shapely_pair(geojson1: Any, geojson2: Any) -> tuple[BaseGeometry, BaseGeometry]:
+    """Convert two GeoJSON objects to Shapely, honoring RFC 7946 §5.2 antimeridian bboxes."""
+    g1, am1 = _to_shapely_am_with_bbox(geojson1)
+    g2, am2 = _to_shapely_am_with_bbox(geojson2)
+    if am1 is not None and am2 is None:
+        return _align_non_am_to_am(g1, am1, g2)
+    if am2 is not None and am1 is None:
+        g2_aligned, g1_aligned = _align_non_am_to_am(g2, am2, g1)
+        return g1_aligned, g2_aligned
+    return g1, g2
+
+
 def extract_polygonal(geom: BaseGeometry) -> BaseGeometry:
     """Keep only 2D polygonal components (matching Turf intersect/union/difference semantics)."""
     if geom.is_empty:
@@ -281,6 +474,19 @@ def count_interior_rings(geom: BaseGeometry) -> int:
         return sum(len(p.interiors) for p in geom.geoms if not p.is_empty)
     if isinstance(geom, GeometryCollection):
         return sum(count_interior_rings(sub) for sub in geom.geoms)
+    return 0
+
+
+def count_polygon_components(geom: BaseGeometry) -> int:
+    """Count non-degenerate (positive-area) polygonal components."""
+    if geom.is_empty:
+        return 0
+    if isinstance(geom, Polygon):
+        return 1 if float(geom.area) > 0.0 else 0
+    if isinstance(geom, MultiPolygon):
+        return sum(1 for p in geom.geoms if not p.is_empty and float(p.area) > 0.0)
+    if isinstance(geom, GeometryCollection):
+        return sum(count_polygon_components(sub) for sub in geom.geoms)
     return 0
 
 
@@ -596,6 +802,26 @@ def evaluate_overlay(op: str, payload: dict[str, Any], turf_res: TurfResult) -> 
             rationale="Overlay output dropped or fabricated interior ring(s) compared to GEOS.",
         )
 
+    exp_parts = count_polygon_components(expected)
+    turf_parts = count_polygon_components(turf_geom)
+    if turf_parts != exp_parts:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"Turf {op} polygon component count mismatch: "
+                f"turf={turf_parts}, geos={exp_parts} (rel_sym_diff={rel_err:.3e})"
+            ),
+            turf_summary={"area": turf_area, "components": turf_parts},
+            oracle_summary={"area": exp_area, "components": exp_parts},
+            metrics={
+                "sym_diff_area": sym_diff_area,
+                "rel_err": rel_err,
+                "turf_components": turf_parts,
+                "expected_components": exp_parts,
+            },
+            rationale="Overlay output dropped or fabricated polygonal component(s) compared to GEOS.",
+        )
+
     if turf_res.result is not None and not turf_geom.is_empty:
         winding_err = check_rfc7946_winding(turf_res.result)
         if winding_err:
@@ -623,8 +849,7 @@ def evaluate_overlay(op: str, payload: dict[str, Any], turf_res: TurfResult) -> 
 
 def evaluate_pip(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
     try:
-        pt = to_shapely(payload["point"])
-        poly = to_shapely(payload["polygon"])
+        pt, poly = align_am_shapely_pair(payload["point"], payload["polygon"])
     except Exception as exc:
         return EvalResult(Verdict.ORACLE_LIMITATION, f"Shapely parse error: {exc}")
 
@@ -677,8 +902,7 @@ def evaluate_binary_predicate(
     op: str, payload: dict[str, Any], turf_res: TurfResult
 ) -> EvalResult:
     try:
-        g1 = to_shapely(payload["geom1"])
-        g2 = to_shapely(payload["geom2"])
+        g1, g2 = align_am_shapely_pair(payload["geom1"], payload["geom2"])
     except Exception as exc:
         return EvalResult(Verdict.ORACLE_LIMITATION, f"Shapely parse error: {exc}")
 
@@ -757,7 +981,15 @@ def _check_simplify_geom(
         )
 
     # Pure RDP (hq=True) guarantees Hausdorff <= tol; radial pre-pass + RDP (hq=False) <= 2*tol.
-    hd_limit = (tol if hq else 2.0 * tol) * 1.001 + 1e-12
+    if orig.is_empty:
+        span = 0.0
+    else:
+        minx, miny, maxx, maxy = orig.bounds
+        span = max(abs(maxx - minx), abs(maxy - miny))
+    if tol == 0.0:
+        hd_limit = 1e-12 * span
+    else:
+        hd_limit = (tol if hq else 2.0 * tol) * 1.001 + 1e-15 * span
 
     if isinstance(orig, (LineString, MultiLineString)):
         hd = float(orig.hausdorff_distance(simp))
@@ -877,6 +1109,88 @@ def _check_simplify_geom(
     return EvalResult(Verdict.PASS, "Match")
 
 
+def _ring_is_simple_valid(ring: list[list[float]]) -> bool:
+    if len(ring) < 4:
+        return False
+    try:
+        lr = LinearRing([(float(p[0]), float(p[1])) for p in ring])
+        return bool(lr.is_valid)
+    except Exception:
+        return False
+
+
+def _check_simplify_winding(orig_geojson: Any, out_geojson: Any) -> str | None:
+    """Check winding preservation per valid feature/component AND per valid individual ring."""
+    if (
+        isinstance(orig_geojson, dict)
+        and isinstance(out_geojson, dict)
+        and orig_geojson.get("type") == "FeatureCollection"
+        and out_geojson.get("type") == "FeatureCollection"
+    ):
+        orig_feats = orig_geojson.get("features", [])
+        out_feats = out_geojson.get("features", [])
+        if len(orig_feats) != len(out_feats):
+            return f"FeatureCollection feature count changed ({len(orig_feats)} -> {len(out_feats)})"
+        for idx, (of, nf) in enumerate(zip(orig_feats, out_feats)):
+            err = _check_simplify_winding(of, nf)
+            if err:
+                return f"FeatureCollection[{idx}]: {err}"
+        return None
+
+    g_orig = unwrap_geometry(orig_geojson)
+    g_out = unwrap_geometry(out_geojson)
+    if g_orig is None or g_out is None or g_orig.get("type") != g_out.get("type"):
+        return None
+
+    gtype = g_orig.get("type")
+    if gtype == "Polygon":
+        orig_rings = g_orig.get("coordinates", [])
+        out_rings = g_out.get("coordinates", [])
+        if not orig_rings or not out_rings:
+            return None
+        if len(orig_rings) != len(out_rings):
+            return f"Polygon ring count changed ({len(orig_rings)} -> {len(out_rings)})"
+        for idx, (r_o, r_n) in enumerate(zip(orig_rings, out_rings)):
+            if not (_ring_is_simple_valid(r_o) and _ring_is_simple_valid(r_n)):
+                continue
+            s_o = _ring_winding_sign(r_o)
+            s_n = _ring_winding_sign(r_n)
+            if s_o != 0 and s_n != 0 and s_o != s_n:
+                label = "outer ring" if idx == 0 else f"hole[{idx - 1}]"
+                return (
+                    f"Polygon {label} winding flipped "
+                    f"({'CCW->CW' if s_o > 0 else 'CW->CCW'})"
+                )
+        return None
+
+    if gtype == "MultiPolygon":
+        orig_polys = g_orig.get("coordinates", [])
+        out_polys = g_out.get("coordinates", [])
+        if len(orig_polys) != len(out_polys):
+            return f"MultiPolygon member count changed ({len(orig_polys)} -> {len(out_polys)})"
+        for p_idx, (op, np_) in enumerate(zip(orig_polys, out_polys)):
+            err = _check_simplify_winding(
+                {"type": "Polygon", "coordinates": op},
+                {"type": "Polygon", "coordinates": np_},
+            )
+            if err:
+                return f"MultiPolygon[{p_idx}]: {err}"
+        return None
+
+    if gtype == "GeometryCollection":
+        orig_geoms = g_orig.get("geometries", [])
+        out_geoms = g_out.get("geometries", [])
+        if len(orig_geoms) != len(out_geoms):
+            return f"GeometryCollection geometry count changed ({len(orig_geoms)} -> {len(out_geoms)})"
+        for idx, (og, ng) in enumerate(zip(orig_geoms, out_geoms)):
+            err = _check_simplify_winding(og, ng)
+            if err:
+                return f"GeometryCollection[{idx}]: {err}"
+        return None
+
+    return None
+
+
 def evaluate_simplify(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
     orig_geojson = payload["geom"]
     tol = float(payload.get("tolerance", 1.0))
@@ -912,13 +1226,13 @@ def evaluate_simplify(payload: dict[str, Any], turf_res: TurfResult) -> EvalResu
         )
 
     ev = _check_simplify_geom(orig, simp, tol, hq)
-    if ev.verdict == Verdict.PASS and orig.is_valid and simp.is_valid:
-        winding_err = check_winding_preserved(orig_geojson, turf_res.result)
+    if ev.verdict != Verdict.SUSPECTED_TURF_BUG:
+        winding_err = _check_simplify_winding(orig_geojson, turf_res.result)
         if winding_err:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=f"Turf simplify silently reversed ring winding: {winding_err}",
-                rationale="Simplification must preserve ring winding orientation on valid polygons.",
+                rationale="Simplification must preserve ring winding orientation on valid features and rings.",
             )
     return ev
 
@@ -1003,13 +1317,33 @@ def evaluate_convex(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult
             rationale="A convex hull is simply connected and can never contain interior holes.",
         )
 
-    sym_area = float(expected.symmetric_difference(turf_hull).area)
-    rel_err = sym_area / float(expected.area) if float(expected.area) > 0.0 else (0.0 if sym_area == 0.0 else 1.0)
-    # Also check all input points are covered within tiny fp tolerance
-    max_outside_dist = max(float(Point(p).distance(turf_hull)) for p in pts)
-    scale = max(math.sqrt(float(expected.area)), 1e-9)
+    ref_area = float(expected.area)
+    non_convex_area = float(turf_hull.symmetric_difference(turf_hull.convex_hull).area)
+    if non_convex_area > 1e-12 * ref_area:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"Turf convex returned a non-convex (concave) polygon: "
+                f"concavity_area={non_convex_area:.3e} (ratio={non_convex_area / ref_area:.3e})"
+            ),
+            metrics={
+                "concavity_area": non_convex_area,
+                "concavity_ratio": non_convex_area / ref_area,
+                "expected_area": ref_area,
+                "turf_area": float(turf_hull.area),
+            },
+            rationale="A convex hull output must itself be strictly convex.",
+        )
 
-    if rel_err > 1e-5 or max_outside_dist > 1e-7 * scale:
+    sym_area = float(expected.symmetric_difference(turf_hull).area)
+    rel_err = sym_area / ref_area if ref_area > 0.0 else (0.0 if sym_area == 0.0 else 1.0)
+    # Also check all input points are covered within tight scale-relative fp tolerance
+    max_outside_dist = max(float(Point(p).distance(turf_hull)) for p in pts)
+    minx, miny, maxx, maxy = expected.bounds
+    span = max(abs(maxx - minx), abs(maxy - miny))
+    scale = max(span, 1e-15)
+
+    if rel_err > 1e-9 or max_outside_dist > 1e-9 * scale:
         return EvalResult(
             verdict=Verdict.SUSPECTED_TURF_BUG,
             summary=(
@@ -2693,6 +3027,71 @@ def evaluate_destination(payload: dict[str, Any], turf_res: TurfResult) -> EvalR
         )
 
     if lon_out_of_range:
+        # Compute Turf's exact physically continuous unwrapped longitude from departure lon1 and angular distance r.
+        lon1_mod = math.fmod(lon1, 360.0)
+        lon1_r = math.radians(lon1_mod)
+        lat1_r = math.radians(math.fmod(lat1, 360.0))
+        brg_r = math.radians(math.fmod(bear, 360.0))
+        ang_r = dist_m / TURF_EARTH_RADIUS_M
+        sin_num = math.sin(brg_r) * math.sin(ang_r)
+        cos_den = math.cos(lat1_r) * math.cos(ang_r) - math.sin(lat1_r) * math.sin(ang_r) * math.cos(brg_r)
+        dlon_r = math.atan2(sin_num, cos_den)
+        expected_raw_lon = math.degrees(lon1_r + dlon_r)
+        expected_unwrapped_lon = math.degrees(math.fmod(lon1_r + dlon_r, 2.0 * math.pi))
+        pos_tol_m = max(1e-5, abs(dist_m) * 1e-8)
+        lon_tol_deg = min(
+            1.0,
+            max(
+                1e-4,
+                math.degrees(
+                    pos_tol_m
+                    / (TURF_EARTH_RADIUS_M * max(math.cos(math.radians(slat)), 1e-6))
+                ),
+            ),
+        )
+
+        def _lon_matches_continuous(raw_deg: float, mod_deg: float) -> bool:
+            if abs(tlon - mod_deg) <= lon_tol_deg:
+                return True
+            if abs(abs(raw_deg) - 360.0) <= lon_tol_deg and abs(tlon - raw_deg) <= lon_tol_deg:
+                return True
+            return False
+
+        at_pole_arrival = abs(slat) >= 90.0 - 1e-6
+        at_branch_cut = abs(sin_num) < 1e-12 and cos_den < 0.0
+        if at_pole_arrival:
+            continuous_ok = abs(tlon - lon1_mod) <= 180.0 + 1e-6
+        elif at_branch_cut:
+            alt_pos_raw = math.degrees(lon1_r + math.pi)
+            alt_neg_raw = math.degrees(lon1_r - math.pi)
+            alt_pos = math.degrees(math.fmod(lon1_r + math.pi, 2.0 * math.pi))
+            alt_neg = math.degrees(math.fmod(lon1_r - math.pi, 2.0 * math.pi))
+            continuous_ok = (
+                _lon_matches_continuous(expected_raw_lon, expected_unwrapped_lon)
+                or _lon_matches_continuous(alt_pos_raw, alt_pos)
+                or _lon_matches_continuous(alt_neg_raw, alt_neg)
+            )
+        else:
+            continuous_ok = _lon_matches_continuous(expected_raw_lon, expected_unwrapped_lon)
+        metrics["expected_unwrapped_lon"] = expected_unwrapped_lon
+        if not continuous_ok:
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=(
+                    f"Turf destination longitude jumped discontinuously: lon={tlon:.6f} "
+                    f"vs expected continuous lon={expected_unwrapped_lon:.6f} (canonical={slon:.6f})"
+                ),
+                turf_summary=[tlon, tlat],
+                oracle_summary={
+                    "sphere": [slon, slat],
+                    "expected_unwrapped_lon": expected_unwrapped_lon,
+                },
+                metrics=metrics,
+                rationale=(
+                    "Unwrapped destination longitude must stay physically continuous from the "
+                    "departure longitude and angular distance, not jump by a spurious +-360°."
+                ),
+            )
         return EvalResult(
             verdict=Verdict.EXPECTED_MODEL_DIFF,
             summary=(
@@ -2868,8 +3267,16 @@ def _geodesic_polygon_area(geod: Geodesic, rings: list[list[list[float]]]) -> fl
     return total
 
 
-def _geodesic_geom_area(geod: Geodesic, geom: dict[str, Any]) -> float:
+def _geodesic_geom_area(geod: Geodesic, geom: dict[str, Any] | None) -> float:
+    if not isinstance(geom, dict):
+        return 0.0
     t = geom.get("type")
+    if t == "FeatureCollection":
+        return sum(_geodesic_geom_area(geod, f) for f in geom.get("features", []))
+    if t == "Feature":
+        return _geodesic_geom_area(geod, geom.get("geometry"))
+    if t == "GeometryCollection":
+        return sum(_geodesic_geom_area(geod, g) for g in geom.get("geometries", []))
     if t == "Polygon":
         return _geodesic_polygon_area(geod, geom.get("coordinates", []))
     if t == "MultiPolygon":
@@ -2919,8 +3326,16 @@ def _ring_is_polar_enclosing(ring: list[list[float]]) -> bool:
     return abs(abs(net) - 360.0) <= 1.0
 
 
-def _geom_has_polar_ring(geom: dict[str, Any]) -> bool:
+def _geom_has_polar_ring(geom: dict[str, Any] | None) -> bool:
+    if not isinstance(geom, dict):
+        return False
     t = geom.get("type")
+    if t == "FeatureCollection":
+        return any(_geom_has_polar_ring(f) for f in geom.get("features", []))
+    if t == "Feature":
+        return _geom_has_polar_ring(geom.get("geometry"))
+    if t == "GeometryCollection":
+        return any(_geom_has_polar_ring(g) for g in geom.get("geometries", []))
     if t == "Polygon":
         return any(_ring_is_polar_enclosing(r) for r in geom.get("coordinates", []))
     if t == "MultiPolygon":
@@ -2978,8 +3393,16 @@ def _unwrap_geom_continuous(geom: dict[str, Any]) -> dict[str, Any]:
     return geom
 
 
-def _geom_has_extended_lon(geom: dict[str, Any]) -> bool:
+def _geom_has_extended_lon(geom: dict[str, Any] | None) -> bool:
+    if not isinstance(geom, dict):
+        return False
     t = geom.get("type")
+    if t == "FeatureCollection":
+        return any(_geom_has_extended_lon(f) for f in geom.get("features", []))
+    if t == "Feature":
+        return _geom_has_extended_lon(geom.get("geometry"))
+    if t == "GeometryCollection":
+        return any(_geom_has_extended_lon(g) for g in geom.get("geometries", []))
     polys = (
         [geom.get("coordinates", [])]
         if t == "Polygon"
@@ -2998,6 +3421,29 @@ def _validate_area_input(geom: dict[str, Any], max_lon_jump: float) -> tuple[boo
     struct_errs = validate_geojson_structure(geom)
     if struct_errs:
         return False, struct_errs[0]
+
+    gtype = geom.get("type")
+    if gtype == "FeatureCollection":
+        for idx, feat in enumerate(geom.get("features", [])):
+            if feat is None:
+                continue
+            ok, reason = _validate_area_input(feat, _ring_max_lon_jump(feat))
+            if not ok:
+                return False, f"FeatureCollection[{idx}]: {reason}"
+        return True, ""
+    if gtype == "Feature":
+        inner = geom.get("geometry")
+        if inner is None:
+            return True, ""
+        return _validate_area_input(inner, _ring_max_lon_jump(inner))
+    if gtype == "GeometryCollection":
+        for idx, sub in enumerate(geom.get("geometries", [])):
+            if sub is None:
+                continue
+            ok, reason = _validate_area_input(sub, _ring_max_lon_jump(sub))
+            if not ok:
+                return False, f"GeometryCollection[{idx}]: {reason}"
+        return True, ""
 
     def holes_fit_spherical(g: dict[str, Any]) -> bool:
         t = g.get("type")
@@ -3042,12 +3488,21 @@ def _validate_area_input(geom: dict[str, Any], max_lon_jump: float) -> tuple[boo
         return False, str(exc)
 
 
-def _ring_max_lon_jump(geom: dict[str, Any]) -> float:
+def _ring_max_lon_jump(geom: dict[str, Any] | None) -> float:
+    if not isinstance(geom, dict):
+        return 0.0
+    gtype = geom.get("type")
+    if gtype == "FeatureCollection":
+        return max((_ring_max_lon_jump(f) for f in geom.get("features", [])), default=0.0)
+    if gtype == "Feature":
+        return _ring_max_lon_jump(geom.get("geometry"))
+    if gtype == "GeometryCollection":
+        return max((_ring_max_lon_jump(g) for g in geom.get("geometries", [])), default=0.0)
     max_jump = 0.0
     rings: list[list[list[float]]] = []
-    if geom.get("type") == "Polygon":
+    if gtype == "Polygon":
         rings = geom.get("coordinates", [])
-    elif geom.get("type") == "MultiPolygon":
+    elif gtype == "MultiPolygon":
         for p in geom.get("coordinates", []):
             rings.extend(p)
     for ring in rings:
@@ -3083,8 +3538,16 @@ def _chamberlain_duquette_ring_area(ring: list[list[float]]) -> float:
     return abs(total * factor)
 
 
-def _chamberlain_duquette_geom_area(geom: dict[str, Any]) -> float:
+def _chamberlain_duquette_geom_area(geom: dict[str, Any] | None) -> float:
+    if not isinstance(geom, dict):
+        return 0.0
     t = geom.get("type")
+    if t == "FeatureCollection":
+        return sum(_chamberlain_duquette_geom_area(f) for f in geom.get("features", []))
+    if t == "Feature":
+        return _chamberlain_duquette_geom_area(geom.get("geometry"))
+    if t == "GeometryCollection":
+        return sum(_chamberlain_duquette_geom_area(g) for g in geom.get("geometries", []))
     if t == "Polygon":
         rings = geom.get("coordinates", [])
         if not rings:
@@ -3101,9 +3564,96 @@ def _chamberlain_duquette_geom_area(geom: dict[str, Any]) -> float:
     return 0.0
 
 
+def _turf_ring_needs_exact_sphere(ring: list[list[float]]) -> bool:
+    """Mirror @turf/area analyzeRing().needsExactSphere predicate exactly."""
+    if len(ring) < 4 or len(ring[0]) < 2 or len(ring[-1]) < 2:
+        return False
+    is_closed = ring[0][0] == ring[-1][0] and ring[0][1] == ring[-1][1]
+    n = len(ring) - 1 if is_closed else len(ring)
+    if n < 3:
+        return False
+    all_geo360 = True
+    all_in_geo_range = True
+    has_antimeridian_jump = False
+    net_wrapped_lon = 0.0
+    unwrapped_lon = float(ring[0][0])
+    min_lon = unwrapped_lon
+    max_lon = unwrapped_lon
+    for i in range(n):
+        curr = ring[i]
+        nxt = ring[0 if i + 1 == n else i + 1]
+        if len(curr) < 2 or len(nxt) < 2:
+            return False
+        curr_lon = float(curr[0])
+        curr_lat = float(curr[1])
+        next_lon = float(nxt[0])
+        next_lat = float(nxt[1])
+        if not (
+            math.isfinite(curr_lon)
+            and math.isfinite(curr_lat)
+            and math.isfinite(next_lon)
+            and math.isfinite(next_lat)
+        ):
+            return False
+        if not all_geo360:
+            continue
+        if abs(curr_lon) > 360.0 or abs(curr_lat) > 90.0 or abs(next_lon) > 360.0:
+            all_geo360 = False
+            all_in_geo_range = False
+            continue
+        if abs(curr_lon) > 180.0 or abs(next_lon) > 180.0:
+            all_in_geo_range = False
+        raw_delta = next_lon - curr_lon
+        delta = _wrap_dlon_deg(curr_lon, next_lon)
+        if delta != raw_delta:
+            has_antimeridian_jump = True
+        net_wrapped_lon += delta
+        if i + 1 < n:
+            unwrapped_lon += delta
+            if unwrapped_lon < min_lon:
+                min_lon = unwrapped_lon
+            if unwrapped_lon > max_lon:
+                max_lon = unwrapped_lon
+    if not all_geo360:
+        return False
+    is_polar = abs(net_wrapped_lon) > 180.0
+    crosses_antimeridian = (
+        (min_lon < 180.0 < max_lon)
+        or (min_lon < -180.0 < max_lon)
+        or (max_lon - min_lon > 180.0)
+        or (not all_in_geo_range and has_antimeridian_jump)
+    )
+    return is_polar or crosses_antimeridian
+
+
+def _turf_hybrid_geom_area(geom: dict[str, Any] | None) -> float:
+    """Per-polygon hybrid reference matching @turf/area (exact sphere on AM/polar/wide, CD on regular)."""
+    if not isinstance(geom, dict):
+        return 0.0
+    t = geom.get("type")
+    if t == "FeatureCollection":
+        return sum(_turf_hybrid_geom_area(f) for f in geom.get("features", []))
+    if t == "Feature":
+        return _turf_hybrid_geom_area(geom.get("geometry"))
+    if t == "GeometryCollection":
+        return sum(_turf_hybrid_geom_area(g) for g in geom.get("geometries", []))
+    if t == "MultiPolygon":
+        return sum(
+            _turf_hybrid_geom_area({"type": "Polygon", "coordinates": poly})
+            for poly in geom.get("coordinates", [])
+        )
+    if t == "Polygon":
+        rings = geom.get("coordinates", [])
+        if not rings:
+            return 0.0
+        if any(_turf_ring_needs_exact_sphere(ring) for ring in rings):
+            return _geodesic_polygon_area(GEO_SPHERE, rings)
+        return _chamberlain_duquette_geom_area(geom)
+    return 0.0
+
+
 def evaluate_area(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
-    geom = unwrap_geometry(payload["geojson"])
-    assert geom is not None
+    raw_geojson = payload["geojson"]
 
     if not turf_res.ok:
         return EvalResult(
@@ -3119,6 +3669,30 @@ def evaluate_area(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
         )
 
     turf_area = float(val)
+    if not isinstance(raw_geojson, dict):
+        return EvalResult(
+            verdict=Verdict.INVALID_INPUT_DIFF,
+            summary=f"Invalid input GeoJSON ({type(raw_geojson).__name__}; turf_area={turf_area:.3e} m^2)",
+            metrics={"turf_area": turf_area},
+            rationale="Input must be a GeoJSON Geometry, Feature, or FeatureCollection.",
+        )
+
+    gtype = raw_geojson.get("type")
+    if gtype == "Feature" and raw_geojson.get("geometry") is None:
+        geom: dict[str, Any] = raw_geojson
+    elif gtype == "FeatureCollection":
+        geom = raw_geojson
+    else:
+        unwrapped = unwrap_geometry(raw_geojson)
+        if unwrapped is None:
+            return EvalResult(
+                verdict=Verdict.INVALID_INPUT_DIFF,
+                summary=f"Invalid input GeoJSON (type={gtype!r}; turf_area={turf_area:.3e} m^2)",
+                metrics={"turf_area": turf_area},
+                rationale="Input violates structural GeoJSON validity.",
+            )
+        geom = unwrapped
+
     struct_errs = validate_geojson_structure(geom)
     if struct_errs:
         return EvalResult(
@@ -3133,6 +3707,7 @@ def evaluate_area(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
     sphere_area = _geodesic_geom_area(GEO_SPHERE, geom)
     wgs84_area = _geodesic_geom_area(GEO_WGS84, geom)
     cd_area = _chamberlain_duquette_geom_area(geom)
+    hybrid_area = _turf_hybrid_geom_area(geom)
 
     if not input_valid:
         return EvalResult(
@@ -3167,19 +3742,33 @@ def evaluate_area(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
         if abs(cd_area) > 0.0
         else (0.0 if turf_area == 0.0 else 1.0)
     )
+    rel_err_hybrid = (
+        abs(turf_area - hybrid_area) / abs(hybrid_area)
+        if abs(hybrid_area) > 0.0
+        else (0.0 if turf_area == 0.0 else 1.0)
+    )
 
     metrics = {
         "turf_area": turf_area,
         "cd_ref_area": cd_area,
+        "hybrid_ref_area": hybrid_area,
         "sphere_area": sphere_area,
         "wgs84_area": wgs84_area,
         "rel_err_cd": rel_err_cd,
+        "rel_err_hybrid": rel_err_hybrid,
         "rel_err_sphere": rel_err_sphere,
         "rel_err_wgs84": rel_err_wgs84,
         "max_lon_jump_deg": max_lon_jump,
     }
 
-    if max_lon_jump > 180.0 and rel_err_sphere > 0.01:
+    # Only bypass Chamberlain-Duquette check when Turf matches exact spherical excess within tight
+    # numerical precision (1e-9 for >= 1 m^2, 1e-7 for sub-m^2 IEEE-754 cancellation) so dropped
+    # small holes (e.g. 4e-6) and tiny positive polygons returning 0.0 are always caught.
+    sphere_bypass_tol = 1e-9 if sphere_area >= 1.0 else 1e-7
+    cd_rel_tol = 1e-9 if abs(cd_area) >= 1.0 else 1e-7
+    hybrid_rel_tol = 1e-9 if abs(hybrid_area) >= 1.0 else 1e-7
+
+    if max_lon_jump > 180.0 and rel_err_sphere > 0.01 and rel_err_hybrid > hybrid_rel_tol:
         return EvalResult(
             verdict=Verdict.SUSPECTED_TURF_BUG,
             summary=(
@@ -3195,28 +3784,25 @@ def evaluate_area(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
             ),
         )
 
-    # Only bypass Chamberlain-Duquette check when Turf matches exact spherical excess within tight
-    # numerical precision (1e-9 for >= 1 m^2, 1e-7 for sub-m^2 IEEE-754 cancellation) so dropped
-    # small holes (e.g. 4e-6) and tiny positive polygons returning 0.0 are always caught.
-    sphere_bypass_tol = 1e-9 if sphere_area >= 1.0 else 1e-7
-    cd_rel_tol = 1e-9 if abs(cd_area) >= 1.0 else 1e-7
     if rel_err_sphere > sphere_bypass_tol:
-        # Track 1: Must at least match Chamberlain-Duquette (2007) JPL 07-03 Eq. (1)
-        if rel_err_cd > cd_rel_tol:
+        # Track 1: Must match Chamberlain-Duquette (2007) or per-polygon exact/CD hybrid reference
+        if rel_err_cd > cd_rel_tol and rel_err_hybrid > hybrid_rel_tol:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=(
                     f"Turf area disagrees with both exact sphere (rel_err={rel_err_sphere:.3e}) "
-                    f"and Chamberlain-Duquette reference (turf={turf_area:.6e}, cd_ref={cd_area:.6e})"
+                    f"and Chamberlain-Duquette/hybrid reference (turf={turf_area:.6e}, "
+                    f"cd_ref={cd_area:.6e}, hybrid_ref={hybrid_area:.6e})"
                 ),
                 metrics=metrics,
             )
-        # Track 2: Exact Chamberlain-Duquette match with notable (>1%) spherical truncation error
+        # Track 2: Exact Chamberlain-Duquette/hybrid match with notable (>1%) spherical truncation error
         if rel_err_sphere > 0.01:
+            ref_err = min(rel_err_cd, rel_err_hybrid)
             return EvalResult(
                 verdict=Verdict.EXPECTED_MODEL_DIFF,
                 summary=(
-                    f"Matches Chamberlain-Duquette formula (err={rel_err_cd:.1e}), but formula "
+                    f"Matches Chamberlain-Duquette formula (err={ref_err:.1e}), but formula "
                     f"truncation error vs exact sphere is {rel_err_sphere * 100:.2f}% "
                     f"(turf={turf_area:.3e}, sphere={sphere_area:.3e})"
                 ),
