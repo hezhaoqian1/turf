@@ -1171,8 +1171,8 @@ def _point_to_planar_segment_rhumb_min_m(
         d = lo + GOLDEN_RATIO_INV * (hi - lo)
         fc = dist_at(c)
         fd = dist_at(d)
-        for _ in range(48):
-            if hi - lo <= 1e-12:
+        for _ in range(72):
+            if hi - lo <= 1e-15:
                 break
             if fc < fd:
                 hi = d
@@ -1289,7 +1289,7 @@ def evaluate_point_to_line_distance(
         metrics["min_planar_rhumb_m"] = min_planar_rhumb_m
         metrics["planar_upper_m"] = planar_upper_m
         # Fundamental metric axiom: point-to-segment distance MUST NOT exceed distance to segment endpoints!
-        if turf_m > min_ep_rhumb_m * (1.0 + 1e-6) + 1e-3:
+        if turf_m > min_ep_rhumb_m * (1.0 + 1e-6) + 1e-6:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=(
@@ -1305,7 +1305,7 @@ def evaluate_point_to_line_distance(
                 ),
             )
         # Exact lower bound: no point on any planar segment can be closer than min_planar_rhumb_m!
-        if turf_m < min_planar_rhumb_m * (1.0 - 1e-6) - 1e-3:
+        if turf_m < min_planar_rhumb_m * (1.0 - 1e-6) - 1e-6:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=(
@@ -1318,7 +1318,7 @@ def evaluate_point_to_line_distance(
                 rationale="No projected point A + t*(B - A) on any segment can be closer than the minimum rhumb distance.",
             )
         # Upper bound across planar projection models: catches missed closer segments!
-        if turf_m > planar_upper_m * (1.0 + 1e-6) + 1e-3:
+        if turf_m > planar_upper_m * (1.0 + 1e-6) + 1e-6:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=(
@@ -1350,7 +1350,7 @@ def evaluate_point_to_line_distance(
     metrics["rel_err_sphere"] = rel_err_sphere
     metrics["rel_err_wgs84"] = rel_err_wgs84
 
-    if abs_err_sphere > max(1e-3, sphere_m * 1e-5):
+    if abs_err_sphere > max(1e-5, sphere_m * 1e-5):
         return EvalResult(
             verdict=Verdict.SUSPECTED_TURF_BUG,
             summary=(
@@ -1426,13 +1426,13 @@ def evaluate_point_to_polygon_distance(
 
     # Spherical geodesic edge vs planar lon/lat PIP model boundary:
     # Only exempt when the geodesic edge genuinely bows away from the planar edge (> 1e-9 deg)
-    # and Turf actually returned a near-zero distance (<= 1e-3 m).
+    # and Turf actually returned a near-zero distance (<= 1e-5 m).
     if (
         method == "geodesic"
         and sphere_abs_m < 1e-6
         and not on_boundary
         and planar_boundary_dist > 1e-9
-        and abs(turf_m) <= 1e-3
+        and abs(turf_m) <= 1e-5
     ):
         return EvalResult(
             verdict=Verdict.EXPECTED_MODEL_DIFF,
@@ -1449,7 +1449,7 @@ def evaluate_point_to_polygon_distance(
 
     # Sign & boundary verification
     if expected_sign == 0:
-        if abs(turf_m) > 1e-3:
+        if abs(turf_m) > 1e-6:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=f"Point on polygon boundary returned non-zero distance: {turf_m:.3e}m",
@@ -1475,7 +1475,7 @@ def evaluate_point_to_polygon_distance(
         metrics["min_planar_rhumb_m"] = min_planar_rhumb_m
         metrics["planar_upper_m"] = planar_upper_m
         metrics["min_endpoint_rhumb_m"] = min_ep_rhumb_m
-        if abs(turf_m) > min_ep_rhumb_m * (1.0 + 1e-6) + 1e-3:
+        if abs(turf_m) > min_ep_rhumb_m * (1.0 + 1e-6) + 1e-6:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=(
@@ -1484,7 +1484,7 @@ def evaluate_point_to_polygon_distance(
                 ),
                 metrics=metrics,
             )
-        if abs(turf_m) < min_planar_rhumb_m * (1.0 - 1e-6) - 1e-3:
+        if abs(turf_m) < min_planar_rhumb_m * (1.0 - 1e-6) - 1e-6:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=(
@@ -1494,7 +1494,7 @@ def evaluate_point_to_polygon_distance(
                 metrics=metrics,
                 rationale="No boundary point A + t*(B - A) can be closer than the minimum planar-segment rhumb distance.",
             )
-        if abs(turf_m) > planar_upper_m * (1.0 + 1e-6) + 1e-3:
+        if abs(turf_m) > planar_upper_m * (1.0 + 1e-6) + 1e-6:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=(
@@ -1521,7 +1521,7 @@ def evaluate_point_to_polygon_distance(
     rel_err_sphere = abs_err / max(sphere_abs_m, 1.0)
     rel_err_wgs84 = abs(abs(turf_m) - wgs84_abs_m) / max(wgs84_abs_m, 1.0)
 
-    if abs_err > max(1e-3, sphere_abs_m * 1e-5):
+    if abs_err > max(1e-5, sphere_abs_m * 1e-5):
         return EvalResult(
             verdict=Verdict.SUSPECTED_TURF_BUG,
             summary=(

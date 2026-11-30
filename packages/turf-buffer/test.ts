@@ -1545,3 +1545,817 @@ test("turf-buffer -- longitude-invariant hemisphere overflow rejection across an
 
   t.end();
 });
+
+test("turf-buffer -- Audit B high-latitude bowed rings, hole preservation, and validation hardening", (t) => {
+  // B-1: Valid high-latitude bowed CCW polygons and closed LineStrings must not falsely return undefined
+  const ccwArcticPoly: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [-85, 75],
+        [85, 75],
+        [0, 86],
+        [-85, 75],
+      ],
+    ],
+  };
+  const ccwSubArcticPoly: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [-80, 60],
+        [80, 60],
+        [0, 78],
+        [-80, 60],
+      ],
+    ],
+  };
+  const triNP: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [-89, 80],
+        [0, 89],
+        [89, 80],
+        [-89, 80],
+      ],
+    ],
+  };
+  const triSP: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [-89, -80],
+        [89, -80],
+        [0, -89],
+        [-89, -80],
+      ],
+    ],
+  };
+  const arcticLoop: GeoJSON.LineString = {
+    type: "LineString",
+    coordinates: [
+      [-85, 75],
+      [85, 75],
+      [0, 86],
+      [-85, 75],
+    ],
+  };
+
+  for (const rad of [-5, 0, 1, 10, 50, 100]) {
+    const out = buffer(ccwArcticPoly, rad);
+    t.assert(
+      out && out.geometry.type === "Polygon",
+      `ccwArcticPoly rad=${rad} km returns valid Polygon`
+    );
+  }
+  for (const rad of [0, 10, 50, 100]) {
+    const out = buffer(ccwSubArcticPoly, rad);
+    t.assert(
+      out && out.geometry.type === "Polygon",
+      `ccwSubArcticPoly rad=${rad} km returns valid Polygon`
+    );
+  }
+  for (const rad of [1, 10]) {
+    const out = buffer(arcticLoop, rad);
+    t.assert(
+      out && out.geometry.type === "Polygon",
+      `closed arcticLoop rad=${rad} km returns valid Polygon`
+    );
+  }
+  for (const [label, geom] of [
+    ["triNP", triNP],
+    ["triSP", triSP],
+  ] as const) {
+    for (const rad of [0, 10]) {
+      const out = buffer(geom, rad);
+      t.assert(
+        out && out.geometry.type === "Polygon",
+        `${label} rad=${rad} km returns valid Polygon`
+      );
+    }
+  }
+
+  // B-2: Valid holed high-latitude polygons preserve interior holes under AEQD bowing;
+  // self-intersecting bowtie buffer(0) repair stays intact.
+  const holedArctic86: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [-88, 70],
+        [88, 70],
+        [88, 89],
+        [-88, 89],
+        [-88, 70],
+      ],
+      [
+        [-85, 75],
+        [0, 86],
+        [85, 75],
+        [-85, 75],
+      ],
+    ],
+  };
+  const holedWideArcticHoleBow: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [-85, 50],
+        [85, 50],
+        [85, 88],
+        [-85, 88],
+        [-85, 50],
+      ],
+      [
+        [-80, 60],
+        [0, 78],
+        [80, 60],
+        [-80, 60],
+      ],
+    ],
+  };
+  const bowHoleValid: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [-85, 50],
+        [0, 50],
+        [85, 50],
+        [85, 88],
+        [-85, 88],
+        [-85, 50],
+      ],
+      [
+        [-80, 60],
+        [0, 78],
+        [80, 60],
+        [-80, 60],
+      ],
+    ],
+  };
+
+  const signedArea2d = (ring: GeoJSON.Position[]): number => {
+    const [x0, y0] = ring[0];
+    let sum = 0;
+    for (let i = 0; i < ring.length - 1; i++) {
+      sum +=
+        (ring[i][0] - x0) * (ring[i + 1][1] - y0) -
+        (ring[i + 1][0] - x0) * (ring[i][1] - y0);
+    }
+    return 0.5 * sum;
+  };
+
+  for (const [label, geom, radii] of [
+    ["holedArctic86", holedArctic86, [-10, 0, 10]],
+    ["holedWideArctic_holeBow", holedWideArcticHoleBow, [0, 10]],
+    ["bowHole_valid", bowHoleValid, [0, 10]],
+  ] as Array<[string, GeoJSON.Polygon, number[]]>) {
+    for (const rad of radii) {
+      const out = buffer(geom, rad);
+      t.equal(
+        out?.geometry.type === "Polygon" ? out.geometry.coordinates.length : 0,
+        2,
+        `${label} rad=${rad} km preserves interior hole`
+      );
+      if (out && out.geometry.type === "Polygon") {
+        t.true(
+          signedArea2d(out.geometry.coordinates[0]) > 0,
+          `${label} rad=${rad} km preserves CCW outer lon/lat winding`
+        );
+        t.true(
+          signedArea2d(out.geometry.coordinates[1]) < 0,
+          `${label} rad=${rad} km preserves CW hole lon/lat winding`
+        );
+      }
+    }
+  }
+
+  // B-BUF-4: ccwSubArcticPoly at r=0 preserves positive CCW lon/lat winding
+  const subArcticZero = buffer(ccwSubArcticPoly, 0);
+  t.assert(
+    subArcticZero &&
+      subArcticZero.geometry.type === "Polygon" &&
+      signedArea2d(subArcticZero.geometry.coordinates[0]) > 0,
+    "ccwSubArcticPoly r=0 preserves CCW lon/lat winding"
+  );
+
+  // B-BUF-1: Antipodal seam-wrap buffers with maxRho >= pi/2 must return undefined
+  const eastRect30: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [10, -30],
+        [170, -30],
+        [170, 30],
+        [10, 30],
+        [10, -30],
+      ],
+    ],
+  };
+  const eastRect10: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [10, -10],
+        [170, -10],
+        [170, 10],
+        [10, 10],
+        [10, -10],
+      ],
+    ],
+  };
+  const eastThin: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [60, -0.2],
+        [120, -0.2],
+        [120, 0.2],
+        [60, 0.2],
+        [60, -0.2],
+      ],
+    ],
+  };
+  t.equal(
+    buffer(eastRect30, 3000),
+    undefined,
+    "eastRect [10..170,-30..30] + 3000 km antipodal seam-wrap returns undefined"
+  );
+  for (const steps of [1, 2, 8]) {
+    t.equal(
+      buffer(eastRect10, 5000, { steps }),
+      undefined,
+      `eastRect [10..170,-10..10] + 5000 km (steps=${steps}) returns undefined`
+    );
+  }
+  t.equal(
+    buffer(eastThin, 9500, { steps: 1 }),
+    undefined,
+    "eastThin [60..120,-0.2..0.2] + 9500 km (steps=1) returns undefined"
+  );
+
+  // B-BUF-2: Polar/antimeridian polygon with >180 deg lon jump is not corrupted across lon=0
+  const polarD: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 50],
+        [110, 60],
+        [170, 70],
+        [-110, 60],
+        [0, 50],
+      ],
+      [
+        [50, 58],
+        [60, 58],
+        [55, 65],
+        [50, 58],
+      ],
+    ],
+  };
+  const polarDZero = buffer(polarD, 0);
+  t.assert(
+    polarDZero &&
+      polarDZero.geometry.type === "Polygon" &&
+      polarDZero.geometry.coordinates[0].length === 5,
+    "polarD (>180 deg lon jump) r=0 does not densify across lon=0"
+  );
+
+  // B-BUF-3 / Medium-1 & Medium-2: island-in-hole touching hole vertex stays valid without densifying;
+  // 2-vertex hole-to-outer touch (disconnected interior) vs valid 1-vertex touch
+  const islandInHole: GeoJSON.MultiPolygon = {
+    type: "MultiPolygon",
+    coordinates: [
+      [
+        [
+          [0, 0],
+          [20, 0],
+          [20, 20],
+          [0, 20],
+          [0, 0],
+        ],
+        [
+          [2, 2],
+          [10, 5],
+          [18, 2],
+          [18, 18],
+          [2, 18],
+          [2, 2],
+        ],
+      ],
+      [
+        [
+          [6, 5],
+          [14, 5],
+          [14, 15],
+          [6, 15],
+          [6, 5],
+        ],
+      ],
+    ],
+  };
+  const islandOut = buffer(islandInHole, 0);
+  t.equal(
+    islandOut?.geometry.type === "MultiPolygon"
+      ? islandOut.geometry.coordinates[0][0].length
+      : 0,
+    5,
+    "valid island-in-hole touching hole vertex is accepted without unnecessary densification"
+  );
+  const twoTouchHole: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [5, 0],
+        [10, 0],
+        [10, 10],
+        [5, 10],
+        [0, 10],
+        [0, 0],
+      ],
+      [
+        [5, 0],
+        [2, 5],
+        [5, 10],
+        [8, 5],
+        [5, 0],
+      ],
+    ],
+  };
+  const twoTouchOut = buffer(twoTouchHole, 0);
+  t.assert(
+    twoTouchOut &&
+      twoTouchOut.geometry.type === "MultiPolygon" &&
+      twoTouchOut.geometry.coordinates.length === 2,
+    "disconnected-interior 2-pt hole-to-outer touch splits cleanly into MultiPolygon under buffer(0)"
+  );
+  const oneTouchHole: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [5, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+      [
+        [5, 0],
+        [2, 5],
+        [5, 8],
+        [8, 5],
+        [5, 0],
+      ],
+    ],
+  };
+  const oneTouchOut = buffer(oneTouchHole, 0);
+  t.assert(
+    oneTouchOut &&
+      oneTouchOut.geometry.type === "Polygon" &&
+      oneTouchOut.geometry.coordinates.length === 2 &&
+      oneTouchOut.geometry.coordinates[0].length === 6,
+    "valid 1-pt hole-to-outer touch stays single Polygon without unnecessary densification"
+  );
+
+  const bowtie: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [10, 10],
+        [10, 0],
+        [0, 10],
+        [0, 0],
+      ],
+    ],
+  };
+  const repairedBowtie = buffer(bowtie, 0);
+  t.assert(
+    repairedBowtie &&
+      (repairedBowtie.geometry.type === "Polygon" ||
+        repairedBowtie.geometry.type === "MultiPolygon"),
+    "self-intersecting bowtie buffer(0) repair continues to succeed"
+  );
+
+  // B-5: Prototype-key & non-string units, null collection arrays, 3D non-finite/sparse coords,
+  // and single-Feature properties cloning
+  const pt = point([0, 0], { label: "origin" });
+  const fc = featureCollection([pt]);
+
+  for (const protoKey of ["toString", "valueOf", "constructor", "__proto__"]) {
+    try {
+      buffer(pt, 10, { units: protoKey as unknown as "kilometers" });
+      t.fail(`units=${protoKey} on Point should throw`);
+    } catch (err) {
+      t.equal((err as Error).name, "Error", `units=${protoKey} throws Error`);
+      t.match(
+        (err as Error).message,
+        /units is invalid/i,
+        `units=${protoKey} matches /units is invalid/i`
+      );
+    }
+    try {
+      buffer(fc, 10, { units: protoKey as unknown as "kilometers" });
+      t.fail(`units=${protoKey} on FeatureCollection should throw`);
+    } catch (err) {
+      t.equal(
+        (err as Error).name,
+        "Error",
+        `FC units=${protoKey} throws Error`
+      );
+      t.match(
+        (err as Error).message,
+        /units is invalid/i,
+        `FC units=${protoKey} matches /units is invalid/i`
+      );
+    }
+  }
+
+  for (const [label, badUnits] of [
+    ["Object.create(null)", Object.create(null)],
+    ["Symbol('km')", Symbol("km")],
+    ["number 42", 42],
+    ["null", null],
+  ] as Array<[string, unknown]>) {
+    try {
+      buffer(pt, 10, { units: badUnits as "kilometers" });
+      t.fail(`units=${label} should throw`);
+    } catch (err) {
+      t.equal(
+        (err as Error).name,
+        "Error",
+        `units=${label} throws domain Error (not ${(err as Error).name})`
+      );
+      t.match(
+        (err as Error).message,
+        /units is invalid/i,
+        `units=${label} matches /units is invalid/i`
+      );
+    }
+  }
+
+  const malformedContainers: Array<[string, unknown]> = [
+    ["FC features=null", { type: "FeatureCollection", features: null }],
+    ["GC geometries=null", { type: "GeometryCollection", geometries: null }],
+    [
+      "Feature<GC> geometries=null",
+      {
+        type: "Feature",
+        properties: {},
+        geometry: { type: "GeometryCollection", geometries: null },
+      },
+    ],
+    [
+      "nested GC geometries=null",
+      {
+        type: "GeometryCollection",
+        geometries: [{ type: "GeometryCollection", geometries: null }],
+      },
+    ],
+  ];
+  for (const [label, badContainer] of malformedContainers) {
+    try {
+      buffer(badContainer as GeoJSON.GeoJSON, 10);
+      t.fail(`${label} should throw`);
+    } catch (err) {
+      t.equal(
+        (err as Error).name,
+        "Error",
+        `${label} throws domain Error (not ${(err as Error).name})`
+      );
+    }
+  }
+
+  const sparse3d: number[] = new Array(3);
+  sparse3d[0] = 0;
+  sparse3d[1] = 0;
+  t.equal(
+    buffer({ type: "Point", coordinates: [0, 0, Number.NaN] }, 10),
+    undefined,
+    "3D Point with NaN altitude returns undefined"
+  );
+  t.equal(
+    buffer(
+      { type: "Point", coordinates: [0, 0, Number.POSITIVE_INFINITY] },
+      10
+    ),
+    undefined,
+    "3D Point with Infinity altitude returns undefined"
+  );
+  t.equal(
+    buffer({ type: "Point", coordinates: sparse3d }, 10),
+    undefined,
+    "3D Point with sparse hole returns undefined"
+  );
+  t.assert(
+    buffer({ type: "Point", coordinates: [0, 0, 100] }, 10),
+    "3D Point with finite altitude still buffers cleanly"
+  );
+
+  const srcProps = { label: "keep-me", count: 1 };
+  const srcFeat = point([0, 0], srcProps);
+  const bufferedSingle = buffer(srcFeat, 10);
+  t.assert(bufferedSingle, "single Feature buffers cleanly");
+  if (bufferedSingle) {
+    bufferedSingle.properties.label = "mutated";
+    t.equal(
+      srcFeat.properties.label,
+      "keep-me",
+      "mutating buffered Feature.properties does not mutate input Feature.properties"
+    );
+  }
+
+  t.end();
+});
+
+test("turf-buffer -- Audit B Round-2 per-member <=180 densification, multi-touch validation, and Shamos-Hoey edge cases", (t) => {
+  const signedArea2d = (ring: GeoJSON.Position[]): number => {
+    const [x0, y0] = ring[0];
+    let sum = 0;
+    for (let i = 0; i < ring.length - 1; i++) {
+      sum +=
+        (ring[i][0] - x0) * (ring[i + 1][1] - y0) -
+        (ring[i + 1][0] - x0) * (ring[i][1] - y0);
+    }
+    return 0.5 * sum;
+  };
+
+  // R2-BUF-2: MultiPolygon mixing valid <=180 deg high-latitude holed member with >180 deg antimeridian member
+  const antimeridianMember: GeoJSON.Position[][] = [
+    [
+      [170, -10],
+      [-170, -10],
+      [-170, -5],
+      [170, -5],
+      [170, -10],
+    ],
+  ];
+  const mpHoledAndWide: GeoJSON.MultiPolygon = {
+    type: "MultiPolygon",
+    coordinates: [
+      [
+        [
+          [-88, 70],
+          [88, 70],
+          [88, 89],
+          [-88, 89],
+          [-88, 70],
+        ],
+        [
+          [-85, 75],
+          [0, 86],
+          [85, 75],
+          [-85, 75],
+        ],
+      ],
+      antimeridianMember,
+    ],
+  };
+  const mpBowMixed: GeoJSON.MultiPolygon = {
+    type: "MultiPolygon",
+    coordinates: [
+      [
+        [
+          [-85, 50],
+          [0, 50],
+          [85, 50],
+          [85, 88],
+          [-85, 88],
+          [-85, 50],
+        ],
+        [
+          [-80, 60],
+          [0, 78],
+          [80, 60],
+          [-80, 60],
+        ],
+      ],
+      antimeridianMember,
+    ],
+  };
+  for (const [label, geom] of [
+    ["mpHoledAndWide", mpHoledAndWide],
+    ["mpBowMixed", mpBowMixed],
+  ] as const) {
+    for (const rad of [0, 10]) {
+      const out = buffer(geom, rad);
+      t.equal(
+        out?.geometry.type,
+        "MultiPolygon",
+        `${label} r=${rad} returns MultiPolygon`
+      );
+      if (out && out.geometry.type === "MultiPolygon") {
+        const ringCounts = out.geometry.coordinates
+          .map((p) => p.length)
+          .sort((a, b) => b - a);
+        t.deepEqual(
+          ringCounts,
+          [2, 1],
+          `${label} r=${rad} preserves interior hole alongside >180 deg sibling`
+        );
+        const holedPoly = out.geometry.coordinates.find((p) => p.length === 2);
+        t.assert(holedPoly, `${label} r=${rad} contains 2-ring holed polygon`);
+        if (holedPoly) {
+          t.true(
+            signedArea2d(holedPoly[0]) > 0,
+            `${label} r=${rad} holed member keeps CCW outer ring`
+          );
+          t.true(
+            signedArea2d(holedPoly[1]) < 0,
+            `${label} r=${rad} holed member keeps CW hole ring`
+          );
+        }
+      }
+    }
+  }
+
+  // R2-BUF-2 output-side per-member densification alongside >180 deg sibling
+  const mpSubArcticAndWide: GeoJSON.MultiPolygon = {
+    type: "MultiPolygon",
+    coordinates: [
+      [
+        [
+          [-80, 60],
+          [80, 60],
+          [0, 78],
+          [-80, 60],
+        ],
+      ],
+      antimeridianMember,
+    ],
+  };
+  for (const rad of [0, 10]) {
+    const out = buffer(mpSubArcticAndWide, rad);
+    t.equal(
+      out?.geometry.type,
+      "MultiPolygon",
+      `mpSubArcticAndWide r=${rad} returns MultiPolygon`
+    );
+    if (out && out.geometry.type === "MultiPolygon") {
+      const subArcticPoly = out.geometry.coordinates.find((p) =>
+        p[0].every((pt) => pt[1] > 40)
+      );
+      t.assert(
+        subArcticPoly && signedArea2d(subArcticPoly[0]) > 0,
+        `mpSubArcticAndWide r=${rad} preserves CCW lon/lat winding on <=180 deg member`
+      );
+    }
+  }
+
+  // R2-BUF-3: Valid MultiPolygons touching at 2 vertices stay un-densified MultiPolygon;
+  // overlapping 2-touch holed MultiPolygon repairs cleanly under buffer(0)
+  const validCWrap: GeoJSON.MultiPolygon = {
+    type: "MultiPolygon",
+    coordinates: [
+      [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 3],
+          [6, 3],
+          [3, 3],
+          [3, 7],
+          [6, 7],
+          [10, 7],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+      ],
+      [
+        [
+          [6, 3],
+          [9, 5],
+          [6, 7],
+          [4, 5],
+          [6, 3],
+        ],
+      ],
+    ],
+  };
+  const validCWrapOut = buffer(validCWrap, 0);
+  t.equal(
+    validCWrapOut?.geometry.type === "MultiPolygon"
+      ? validCWrapOut.geometry.coordinates.length
+      : 0,
+    2,
+    "valid C-shaped MultiPolygon touching disjoint member at 2 vertices stays 2-member MultiPolygon"
+  );
+  if (validCWrapOut && validCWrapOut.geometry.type === "MultiPolygon") {
+    const vertCounts = validCWrapOut.geometry.coordinates
+      .map((p) => p[0].length)
+      .sort((a, b) => a - b);
+    t.deepEqual(
+      vertCounts,
+      [5, 11],
+      "valid 2-touch C-shaped MultiPolygon is not unnecessarily densified"
+    );
+  }
+
+  const overlapQuarter: GeoJSON.MultiPolygon = {
+    type: "MultiPolygon",
+    coordinates: [
+      [
+        [
+          [0, 0],
+          [20, 0],
+          [20, 20],
+          [0, 20],
+          [0, 0],
+        ],
+        [
+          [8, 10],
+          [18, 8],
+          [18, 18],
+          [8, 13],
+          [8, 10],
+        ],
+      ],
+      [
+        [
+          [0, 10],
+          [16, 10],
+          [16, 16],
+          [0, 10],
+        ],
+      ],
+    ],
+  };
+  const overlapOut = buffer(overlapQuarter, 0);
+  t.assert(
+    overlapOut &&
+      (overlapOut.geometry.type === "Polygon" ||
+        overlapOut.geometry.type === "MultiPolygon"),
+    "overlapping 2-touch holed MultiPolygon repairs cleanly under buffer(0)"
+  );
+
+  // R2-BUF-1: High-vertex near-yEps vertical self-intersection & micro-scale two-touch polygon
+  const yEps = 1e-8;
+  const selfIntRing: GeoJSON.Position[] = [
+    [0, 0.9 * yEps],
+    [10, 0.9 * yEps - 2e-10],
+    [12, 1.8 * yEps - 4e-10],
+    [10, 1.8 * yEps - 4e-10],
+    [0, 1.8 * yEps],
+    [-2, 10],
+  ];
+  for (let i = 0; i < 70; i++) {
+    selfIntRing.push([-2 + (16 * i) / 69, 60 - (i % 2)]);
+  }
+  selfIntRing.push(
+    [14, -5],
+    [10, 0],
+    [0, 0],
+    [-1, -2],
+    [5, -2],
+    [5, 0.2 * yEps],
+    [6, -3],
+    [-3, -3],
+    [-3, 0.9 * yEps],
+    [0, 0.9 * yEps]
+  );
+  const repairedSelfInt = buffer(
+    { type: "Polygon", coordinates: [selfIntRing] },
+    0
+  );
+  t.assert(
+    repairedSelfInt &&
+      (repairedSelfInt.geometry.type === "Polygon" ||
+        repairedSelfInt.geometry.type === "MultiPolygon"),
+    "85-vertex near-yEps self-intersecting polygon with vertical crossing buffers cleanly"
+  );
+
+  const s = 1e-6;
+  const microTwoTouch: GeoJSON.Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [5 * s, 0],
+        [10 * s, 0],
+        [10 * s, 10 * s],
+        [5 * s, 10 * s],
+        [0, 10 * s],
+        [0, 0],
+      ],
+      [
+        [5 * s, 0],
+        [2 * s, 5 * s],
+        [5 * s, 10 * s],
+        [8 * s, 5 * s],
+        [5 * s, 0],
+      ],
+    ],
+  };
+  const microOut = buffer(microTwoTouch, 0);
+  t.assert(
+    microOut &&
+      microOut.geometry.type === "MultiPolygon" &&
+      microOut.geometry.coordinates.length === 2,
+    "small-scale (1e-6 deg) two-touch holed polygon splits cleanly into MultiPolygon"
+  );
+
+  t.end();
+});
