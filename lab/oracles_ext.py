@@ -33,6 +33,7 @@ from oracles import (
     _ring_winding_sign,
     _signed_ring_area_2d,
     _unwrap_geom_continuous,
+    _validate_area_input,
     align_am_shapely_pair,
     check_rfc7946_winding,
     check_winding_preserved,
@@ -1681,6 +1682,177 @@ def evaluate_point_to_line_distance(
     return EvalResult(Verdict.PASS, "Match", metrics=metrics)
 
 
+def _wrap_lon_delta_deg(delta: float) -> float:
+    if -180.0 <= delta <= 180.0:
+        return delta
+    wrapped = ((delta + 180.0) % 360.0) - 180.0
+    return 180.0 if wrapped == -180.0 and delta > 0.0 else wrapped
+
+
+def _spherical_ring_angle_sum_at_pole(
+    pole_sign: int, ring: list[list[float]]
+) -> float | None:
+    """Exact ENU angle sum at North (+1) or South (-1) pole; None if ring touches that pole."""
+    n = len(ring)
+    if n < 4:
+        return None
+    total = 0.0
+    prev_lon = 0.0
+    prev_s = 0.0
+    prev_c = 0.0
+    for i, v in enumerate(ring):
+        lon = float(v[0])
+        lat = float(v[1])
+        colat_deg = 90.0 - pole_sign * lat
+        if colat_deg <= 0.0 or colat_deg > 180.0:
+            return None
+        if colat_deg == 180.0:
+            s = 1.0
+            c = 0.0
+        else:
+            half_colat = math.radians(colat_deg * 0.5)
+            s = math.sin(half_colat)
+            c = math.cos(half_colat)
+        if i > 0:
+            dlon = math.radians(_wrap_lon_delta_deg(lon - prev_lon))
+            cc = prev_c * c
+            cross = pole_sign * cc * math.sin(dlon)
+            dot = prev_s * s + cc * math.cos(dlon)
+            if dot <= 0.0 and abs(cross) <= 1e-12 * (1.0 - dot):
+                return None
+            total += math.atan2(cross, dot)
+        prev_lon = lon
+        prev_s = s
+        prev_c = c
+    return total
+
+
+def _classify_spherical_ring(
+    ring: list[list[float]],
+) -> tuple[str, int, float | None, float | None]:
+    """Classify a simple spherical ring as ('polar', +-1, sumN, sumS), ('nonpolar', 0, ref, None), or ('bothPoles', 0, None, None)."""
+    sum_n = _spherical_ring_angle_sum_at_pole(1, ring)
+    sum_s = _spherical_ring_angle_sum_at_pole(-1, ring)
+    if sum_n is not None and sum_s is not None:
+        diff = sum_n - sum_s
+        if abs(diff) > math.pi:
+            return ("polar", 1 if diff > 0.0 else -1, sum_n, sum_s)
+        return ("nonpolar", 0, sum_n, sum_s)
+    if sum_n is not None:
+        return ("nonpolar", 0, sum_n, None)
+    if sum_s is not None:
+        return ("nonpolar", 0, sum_s, None)
+    return ("bothPoles", 0, None, None)
+
+
+def _spherical_ring_angle_sum(
+    plon: float, plat: float, ring: list[list[float]]
+) -> float:
+    """Exact Gauss-Bonnet half-solid-angle sum in the local ENU frame at (plon, plat)."""
+    if plat == 90.0:
+        at_n = _spherical_ring_angle_sum_at_pole(1, ring)
+        if at_n is not None:
+            return at_n
+    elif plat == -90.0:
+        at_s = _spherical_ring_angle_sum_at_pole(-1, ring)
+        if at_s is not None:
+            return at_s
+
+    phi0 = math.radians(plat)
+    sin_phi0 = math.sin(phi0)
+    cos_phi0 = math.cos(phi0)
+    total = 0.0
+    u_e = 0.0
+    u_n = 0.0
+    u_p = 0.0
+    for i, v in enumerate(ring):
+        vlon = float(v[0])
+        vlat = float(v[1])
+        dlon = math.radians(_wrap_lon_delta_deg(vlon - plon))
+        phi = math.radians(vlat)
+        dphi = math.radians(vlat - plat)
+        cos_phi = 0.0 if abs(vlat) == 90.0 else math.cos(phi)
+        sin_half_dlon = math.sin(dlon * 0.5)
+        sin_half_dphi = math.sin(dphi * 0.5)
+        sin_half_dlon_sq = sin_half_dlon * sin_half_dlon
+
+        v_e = cos_phi * math.sin(dlon)
+        v_n = math.sin(dphi) + 2.0 * cos_phi * sin_phi0 * sin_half_dlon_sq
+        v_p = -2.0 * sin_half_dphi * sin_half_dphi - 2.0 * cos_phi * cos_phi0 * sin_half_dlon_sq
+
+        if i > 0:
+            cross = u_e * v_n - u_n * v_e
+            dot = u_e * v_e + u_n * v_n + u_p * v_p
+            total += math.atan2(cross, dot)
+        u_e, u_n, u_p = v_e, v_n, v_p
+    return total
+
+
+def _is_point_in_spherical_ring(
+    plon: float,
+    plat: float,
+    ring: list[list[float]],
+    info: tuple[str, int, float | None, float | None] | None = None,
+    hole_pole_context: int | None = None,
+) -> bool:
+    """Exact spherical point-in-ring test on S^2 matching great-circle geodesic edges."""
+    if len(ring) < 4:
+        return False
+    ring_info = _classify_spherical_ring(ring) if info is None else info
+    kind, interior_pole, sum_a, sum_b = ring_info
+    total = _spherical_ring_angle_sum(plon, plat, ring)
+    if kind == "polar":
+        if hole_pole_context == 0:
+            abs_sum = abs(total)
+            if abs(abs_sum - math.pi) <= 1e-12:
+                return total > 0.0
+            return abs_sum > math.pi
+        target_pole = interior_pole if hole_pole_context is None else hole_pole_context
+        ref_sum = sum_a if target_pole == 1 else sum_b
+        assert ref_sum is not None
+        return abs(total - ref_sum) < math.pi
+    if kind == "nonpolar":
+        assert sum_a is not None
+        return abs(total - sum_a) > math.pi
+    abs_sum = abs(total)
+    if abs(abs_sum - math.pi) <= 1e-12:
+        return total > 0.0
+    return abs_sum > math.pi
+
+
+def _is_point_in_spherical_single_polygon(
+    plon: float, plat: float, rings: list[list[list[float]]]
+) -> bool:
+    if not rings:
+        return False
+    outer_info = _classify_spherical_ring(rings[0])
+    if not _is_point_in_spherical_ring(plon, plat, rings[0], outer_info, hole_pole_context=None):
+        return False
+    hole_ctx = outer_info[1] if outer_info[0] == "polar" else 0
+    for hole in rings[1:]:
+        if _is_point_in_spherical_ring(plon, plat, hole, None, hole_pole_context=hole_ctx):
+            return False
+    return True
+
+
+def _is_point_in_spherical_polygon(
+    plon: float, plat: float, geojson: dict[str, Any]
+) -> bool:
+    """Exact spherical point-in-polygon test for Polygon and MultiPolygon (holes, >2*pi masks, polar bands)."""
+    geom = unwrap_geometry(geojson)
+    if geom is None:
+        return False
+    gtype = geom.get("type")
+    if gtype == "Polygon":
+        return _is_point_in_spherical_single_polygon(plon, plat, geom.get("coordinates", []))
+    if gtype == "MultiPolygon":
+        return any(
+            _is_point_in_spherical_single_polygon(plon, plat, poly_rings)
+            for poly_rings in geom.get("coordinates", [])
+        )
+    return False
+
+
 def evaluate_point_to_polygon_distance(
     payload: dict[str, Any], turf_res: TurfResult
 ) -> EvalResult:
@@ -1701,6 +1873,103 @@ def evaluate_point_to_polygon_distance(
             summary=f"Turf pointToPolygonDistance({method}) returned non-finite: {val!r}",
         )
 
+    units = str(payload.get("units", "kilometers"))
+    turf_m = units_to_meters(float(val), units)
+
+    if method == "geodesic":
+        geom = unwrap_geometry(poly_geojson)
+        if geom is None or geom.get("type") not in ("Polygon", "MultiPolygon"):
+            return EvalResult(
+                verdict=Verdict.INVALID_INPUT_DIFF,
+                summary="Invalid input polygon (expected Polygon or MultiPolygon)",
+            )
+        valid_ok, invalid_reason = _validate_area_input(
+            poly_geojson, _ring_max_lon_jump(poly_geojson)
+        )
+        if not valid_ok:
+            return EvalResult(
+                verdict=Verdict.INVALID_INPUT_DIFF,
+                summary=f"Invalid input polygon ({invalid_reason})",
+            )
+
+        rings = _extract_kink_lines(poly_geojson)
+        sphere_abs_m, wgs84_abs_m = _min_distance_sphere_and_wgs84_m(plon, plat, rings)
+        on_boundary = sphere_abs_m <= 1e-8
+        strictly_inside = (
+            False if on_boundary else _is_point_in_spherical_polygon(plon, plat, poly_geojson)
+        )
+        expected_sign = 0 if on_boundary else (-1 if strictly_inside else 1)
+
+        metrics: dict[str, Any] = {
+            "method": method,
+            "turf_m": turf_m,
+            "expected_sign": expected_sign,
+            "sphere_abs_m": sphere_abs_m,
+            "sphere_signed_m": expected_sign * sphere_abs_m,
+            "wgs84_signed_m": expected_sign * wgs84_abs_m,
+        }
+
+        if expected_sign == 0:
+            if abs(turf_m) > 1e-6:
+                return EvalResult(
+                    verdict=Verdict.SUSPECTED_TURF_BUG,
+                    summary=f"Point on polygon boundary returned non-zero distance: {turf_m:.3e}m",
+                    metrics=metrics,
+                )
+            if wgs84_abs_m > 1.0:
+                return EvalResult(
+                    verdict=Verdict.EXPECTED_MODEL_DIFF,
+                    summary=(
+                        f"Matches spherical geodesic boundary (turf={turf_m:.3e}m); "
+                        f"differs from WGS84 ellipsoid geodesic by {wgs84_abs_m:.2f}m"
+                    ),
+                    metrics=metrics,
+                    rationale=(
+                        "Turf geodesic edges follow great circles on the mean sphere "
+                        "(R=6371008.8m) rather than WGS84 ellipsoid geodesics."
+                    ),
+                )
+            return EvalResult(Verdict.PASS, "Match (on boundary)", metrics=metrics)
+
+        if (expected_sign < 0 and turf_m >= 0.0) or (expected_sign > 0 and turf_m <= 0.0):
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=(
+                    f"pointToPolygonDistance wrong sign: turf={turf_m:.2f}m, "
+                    f"expected_sign={expected_sign} ({'inside' if strictly_inside else 'outside/hole'})"
+                ),
+                metrics=metrics,
+                rationale="Documented contract: negative inside spherical polygon, positive outside or inside holes.",
+            )
+
+        expected_sphere = expected_sign * sphere_abs_m
+        abs_err = abs(turf_m - expected_sphere)
+        rel_err_sphere = abs_err / max(sphere_abs_m, 1.0)
+        rel_err_wgs84 = abs(abs(turf_m) - wgs84_abs_m) / max(wgs84_abs_m, 1.0)
+
+        if abs_err > max(1e-5, sphere_abs_m * 1e-5):
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=(
+                    f"pointToPolygonDistance(geodesic) disagrees with exact sphere: "
+                    f"turf={turf_m:.2f}m, sphere={expected_sphere:.2f}m (rel_err={rel_err_sphere * 100:.3f}%)"
+                ),
+                metrics=metrics,
+            )
+
+        if wgs84_abs_m > 1.0 and rel_err_wgs84 > 0.001:
+            return EvalResult(
+                verdict=Verdict.EXPECTED_MODEL_DIFF,
+                summary=(
+                    f"Matches sphere model (err={abs_err:.2f}m); "
+                    f"differs from WGS84 ellipsoid by {rel_err_wgs84 * 100:.3f}%"
+                ),
+                metrics=metrics,
+            )
+
+        return EvalResult(Verdict.PASS, "Match", metrics=metrics)
+
+    # method == "planar"
     poly = to_shapely(poly_geojson)
     pt = Point(plon, plat)
     if not poly.is_valid:
@@ -1710,8 +1979,6 @@ def evaluate_point_to_polygon_distance(
         )
 
     rings = _extract_kink_lines(poly_geojson)
-    units = str(payload.get("units", "kilometers"))
-    turf_m = units_to_meters(float(val), units)
     sphere_abs_m, wgs84_abs_m = _min_distance_sphere_and_wgs84_m(plon, plat, rings)
 
     planar_boundary_dist = float(poly.boundary.distance(pt))
@@ -1728,30 +1995,6 @@ def evaluate_point_to_polygon_distance(
         "planar_boundary_dist_deg": planar_boundary_dist,
     }
 
-    # Spherical geodesic edge vs planar lon/lat PIP model boundary:
-    # Only exempt when the geodesic edge genuinely bows away from the planar edge (> 1e-9 deg)
-    # and Turf actually returned a near-zero distance (<= 1e-5 m).
-    if (
-        method == "geodesic"
-        and sphere_abs_m < 1e-6
-        and not on_boundary
-        and planar_boundary_dist > 1e-9
-        and abs(turf_m) <= 1e-5
-    ):
-        return EvalResult(
-            verdict=Verdict.EXPECTED_MODEL_DIFF,
-            summary=(
-                f"Point lies on bowed spherical geodesic edge (sphere_dist={sphere_abs_m:.3e}m) "
-                f"while planar boundary dist={planar_boundary_dist:.3e}° (turf={turf_m:.3e}m)"
-            ),
-            metrics=metrics,
-            rationale=(
-                "Spherical great-circle polygon edges bow away from straight planar lon/lat segments; "
-                "sign from planar PIP disagrees with zero geodesic edge distance."
-            ),
-        )
-
-    # Sign & boundary verification
     if expected_sign == 0:
         if abs(turf_m) > 1e-6:
             return EvalResult(
@@ -1772,85 +2015,56 @@ def evaluate_point_to_polygon_distance(
             rationale="Documented contract: negative inside polygon, positive outside or inside holes.",
         )
 
-    if method == "planar":
-        min_planar_rhumb_m, planar_upper_m, min_unscaled_m, min_ep_rhumb_m = (
-            _planar_rhumb_bounds_m(plon, plat, rings)
-        )
-        metrics["min_planar_rhumb_m"] = min_planar_rhumb_m
-        metrics["planar_upper_m"] = planar_upper_m
-        metrics["planar_unscaled_m"] = min_unscaled_m
-        metrics["min_endpoint_rhumb_m"] = min_ep_rhumb_m
-        if abs(turf_m) > min_ep_rhumb_m * (1.0 + 1e-6) + 1e-6:
-            return EvalResult(
-                verdict=Verdict.SUSPECTED_TURF_BUG,
-                summary=(
-                    f"pointToPolygonDistance(planar) |dist|={abs(turf_m):.2f}m exceeds "
-                    f"nearest vertex rhumb distance {min_ep_rhumb_m:.2f}m"
-                ),
-                metrics=metrics,
-            )
-        if abs(turf_m) < min_planar_rhumb_m * (1.0 - 1e-6) - 1e-6:
-            return EvalResult(
-                verdict=Verdict.SUSPECTED_TURF_BUG,
-                summary=(
-                    f"pointToPolygonDistance(planar) |dist|={abs(turf_m):.2f}m below exact "
-                    f"planar-segment rhumb lower bound {min_planar_rhumb_m:.2f}m"
-                ),
-                metrics=metrics,
-                rationale="No boundary point A + t*(B - A) can be closer than the minimum planar-segment rhumb distance.",
-            )
-        matches_unscaled = abs(abs(turf_m) - min_unscaled_m) <= max(1e-6, 1e-6 * min_unscaled_m)
-        if abs(turf_m) > planar_upper_m * (1.0 + 1e-6) + 1e-6 and not matches_unscaled:
-            return EvalResult(
-                verdict=Verdict.SUSPECTED_TURF_BUG,
-                summary=(
-                    f"pointToPolygonDistance(planar) |dist|={abs(turf_m):.2f}m exceeds "
-                    f"planar projection upper bound {planar_upper_m:.2f}m "
-                    f"(unscaled_ref={min_unscaled_m:.2f}m; missed closer ring/hole edge)"
-                ),
-                metrics=metrics,
-                rationale="method='planar' ignored a closer outer or interior hole boundary edge or disagreed with planar/rhumb models.",
-            )
-        diff_vs_sphere = abs(abs(turf_m) - sphere_abs_m)
-        rel_vs_sphere = (
-            diff_vs_sphere / sphere_abs_m
-            if sphere_abs_m > 0.0
-            else (0.0 if diff_vs_sphere == 0.0 else 1.0)
-        )
-        if rel_vs_sphere > 0.01 and diff_vs_sphere > max(1e-6, 1e-6 * sphere_abs_m):
-            return EvalResult(
-                verdict=Verdict.EXPECTED_MODEL_DIFF,
-                summary=(
-                    f"pointToPolygonDistance(planar) differs from geodesic sphere by {rel_vs_sphere * 100:.2f}%"
-                ),
-                metrics=metrics,
-            )
-        return EvalResult(Verdict.PASS, "Match", metrics=metrics)
-
-    # method == "geodesic"
-    expected_sphere = expected_sign * sphere_abs_m
-    abs_err = abs(turf_m - expected_sphere)
-    rel_err_sphere = abs_err / max(sphere_abs_m, 1.0)
-    rel_err_wgs84 = abs(abs(turf_m) - wgs84_abs_m) / max(wgs84_abs_m, 1.0)
-
-    if abs_err > max(1e-5, sphere_abs_m * 1e-5):
+    min_planar_rhumb_m, planar_upper_m, min_unscaled_m, min_ep_rhumb_m = (
+        _planar_rhumb_bounds_m(plon, plat, rings)
+    )
+    metrics["min_planar_rhumb_m"] = min_planar_rhumb_m
+    metrics["planar_upper_m"] = planar_upper_m
+    metrics["planar_unscaled_m"] = min_unscaled_m
+    metrics["min_endpoint_rhumb_m"] = min_ep_rhumb_m
+    if abs(turf_m) > min_ep_rhumb_m * (1.0 + 1e-6) + 1e-6:
         return EvalResult(
             verdict=Verdict.SUSPECTED_TURF_BUG,
             summary=(
-                f"pointToPolygonDistance(geodesic) disagrees with exact sphere: "
-                f"turf={turf_m:.2f}m, sphere={expected_sphere:.2f}m (rel_err={rel_err_sphere * 100:.3f}%)"
+                f"pointToPolygonDistance(planar) |dist|={abs(turf_m):.2f}m exceeds "
+                f"nearest vertex rhumb distance {min_ep_rhumb_m:.2f}m"
             ),
             metrics=metrics,
         )
-
-    if wgs84_abs_m > 1.0 and rel_err_wgs84 > 0.001:
+    if abs(turf_m) < min_planar_rhumb_m * (1.0 - 1e-6) - 1e-6:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"pointToPolygonDistance(planar) |dist|={abs(turf_m):.2f}m below exact "
+                f"planar-segment rhumb lower bound {min_planar_rhumb_m:.2f}m"
+            ),
+            metrics=metrics,
+            rationale="No boundary point A + t*(B - A) can be closer than the minimum planar-segment rhumb distance.",
+        )
+    matches_unscaled = abs(abs(turf_m) - min_unscaled_m) <= max(1e-6, 1e-6 * min_unscaled_m)
+    if abs(turf_m) > planar_upper_m * (1.0 + 1e-6) + 1e-6 and not matches_unscaled:
+        return EvalResult(
+            verdict=Verdict.SUSPECTED_TURF_BUG,
+            summary=(
+                f"pointToPolygonDistance(planar) |dist|={abs(turf_m):.2f}m exceeds "
+                f"planar projection upper bound {planar_upper_m:.2f}m "
+                f"(unscaled_ref={min_unscaled_m:.2f}m; missed closer ring/hole edge)"
+            ),
+            metrics=metrics,
+            rationale="method='planar' ignored a closer outer or interior hole boundary edge or disagreed with planar/rhumb models.",
+        )
+    diff_vs_sphere = abs(abs(turf_m) - sphere_abs_m)
+    rel_vs_sphere = (
+        diff_vs_sphere / sphere_abs_m
+        if sphere_abs_m > 0.0
+        else (0.0 if diff_vs_sphere == 0.0 else 1.0)
+    )
+    if rel_vs_sphere > 0.01 and diff_vs_sphere > max(1e-6, 1e-6 * sphere_abs_m):
         return EvalResult(
             verdict=Verdict.EXPECTED_MODEL_DIFF,
             summary=(
-                f"Matches sphere model (err={abs_err:.2f}m); "
-                f"differs from WGS84 ellipsoid by {rel_err_wgs84 * 100:.3f}%"
+                f"pointToPolygonDistance(planar) differs from geodesic sphere by {rel_vs_sphere * 100:.2f}%"
             ),
             metrics=metrics,
         )
-
     return EvalResult(Verdict.PASS, "Match", metrics=metrics)

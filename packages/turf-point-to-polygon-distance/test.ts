@@ -3,6 +3,7 @@ import test from "tape";
 import path from "path";
 import { fileURLToPath } from "url";
 import { loadJsonFileSync } from "load-json-file";
+import { booleanPointInPolygon } from "@turf/boolean-point-in-polygon";
 import { point } from "@turf/helpers";
 import { polygon } from "@turf/helpers";
 import { pointToPolygonDistance } from "./index.js";
@@ -1094,6 +1095,353 @@ test("turf-point-to-polygon-distance -- RFC 7946 antimeridian bbox preservation 
     t.ok(
       inMoat > 50 && inMoat < 60,
       `${method} [3.5, 5] in moat between hole and island is positive (~+55.4 km), got ${inMoat}`
+    );
+  }
+
+  t.end();
+});
+
+test("turf-point-to-polygon-distance -- >2pi world masks, polar bands, equatorial continuity, and exact AM bbox", (t) => {
+  // 1. >2pi non-polar world-minus-hole mask (all 4 outer/hole winding combinations)
+  const worldOuterCCW = [
+    [-170, -80],
+    [-60, -80],
+    [60, -80],
+    [170, -80],
+    [170, 80],
+    [60, 80],
+    [-60, 80],
+    [-170, 80],
+    [-170, -80],
+  ];
+  const worldOuterCW = [...worldOuterCCW].reverse();
+  const worldHoleCW = [
+    [-10, -10],
+    [-10, 10],
+    [10, 10],
+    [10, -10],
+    [-10, -10],
+  ];
+  const worldHoleCCW = [...worldHoleCW].reverse();
+
+  for (const [label, rings] of [
+    ["CCW+CW", [worldOuterCCW, worldHoleCW]],
+    ["CCW+CCW", [worldOuterCCW, worldHoleCCW]],
+    ["CW+CW", [worldOuterCW, worldHoleCW]],
+    ["CW+CCW", [worldOuterCW, worldHoleCCW]],
+  ] as const) {
+    const wm = polygon(rings.map((r) => r.map((p) => [...p])));
+    const dHole = pointToPolygonDistance([0, 0], wm);
+    const dSolid = pointToPolygonDistance([30, 0], wm);
+    const dGap = pointToPolygonDistance([180, 0], wm);
+    t.ok(
+      Math.abs(dHole - 1111.9508) < 0.01,
+      `worldMask(${label}) [0,0] inside hole is ~+1111.95 km, got ${dHole}`
+    );
+    t.ok(
+      Math.abs(dSolid + 2223.9016) < 0.01,
+      `worldMask(${label}) [30,0] solid interior is ~-2223.90 km, got ${dSolid}`
+    );
+    t.ok(
+      Math.abs(dGap - 1111.9508) < 0.01,
+      `worldMask(${label}) [180,0] outside Pacific gap is ~+1111.95 km, got ${dGap}`
+    );
+  }
+
+  // Antimeridian-crossing >2pi non-polar world mask
+  const worldCrossAm = polygon([
+    [
+      [-150, -80],
+      [-40, -80],
+      [80, -80],
+      [-170, -80],
+      [-170, 80],
+      [80, 80],
+      [-40, 80],
+      [-150, 80],
+      [-150, -80],
+    ],
+    [
+      [-10, -10],
+      [-10, 10],
+      [10, 10],
+      [10, -10],
+      [-10, -10],
+    ],
+  ]);
+  t.ok(
+    Math.abs(pointToPolygonDistance([0, 0], worldCrossAm) - 1111.9508) < 0.01,
+    "worldCrossAm [0,0] inside hole is ~+1111.95 km"
+  );
+  t.ok(
+    Math.abs(pointToPolygonDistance([30, 0], worldCrossAm) + 2223.9016) < 0.01,
+    "worldCrossAm [30,0] solid interior is ~-2223.90 km"
+  );
+  t.ok(
+    Math.abs(pointToPolygonDistance([-160, 0], worldCrossAm) - 1111.9508) <
+      0.01,
+    "worldCrossAm [-160,0] outside gap is ~+1111.95 km"
+  );
+
+  // 2. Cross-equator tropical band [-30 CCW, +30 CW] (+ same-winding & flipped)
+  const rM30CCW = [
+    [0, -30],
+    [120, -30],
+    [-120, -30],
+    [0, -30],
+  ];
+  const rM30CW = [...rM30CCW].reverse();
+  const rP30CW = [
+    [0, 30],
+    [-120, 30],
+    [120, 30],
+    [0, 30],
+  ];
+  const rP30CCW = [...rP30CW].reverse();
+
+  for (const [label, rings] of [
+    ["[-30 CCW, +30 CW]", [rM30CCW, rP30CW]],
+    ["[-30 CCW, +30 CCW]", [rM30CCW, rP30CCW]],
+    ["[+30 CW, -30 CCW]", [rP30CW, rM30CCW]],
+    ["[+30 CW, -30 CW]", [rP30CW, rM30CW]],
+  ] as const) {
+    const tb = polygon(rings.map((r) => r.map((p) => [...p])));
+    const dEq = pointToPolygonDistance([0, 0], tb);
+    const dS89 = pointToPolygonDistance([0, -89], tb);
+    const dN89 = pointToPolygonDistance([0, 89], tb);
+    t.ok(
+      Math.abs(dEq + 3335.8524) < 0.01,
+      `tropicalBand(${label}) [0,0] is ~-3335.85 km, got ${dEq}`
+    );
+    t.ok(
+      Math.abs(dS89 - 4490.9233) < 0.01,
+      `tropicalBand(${label}) [0,-89] is ~+4490.92 km, got ${dS89}`
+    );
+    t.ok(
+      Math.abs(dN89 - 4490.9233) < 0.01,
+      `tropicalBand(${label}) [0,89] is ~+4490.92 km to +30 hole, got ${dN89}`
+    );
+  }
+
+  // Tropical band with an additional non-polar square hole
+  const tropWithNonPolarHole = polygon([
+    rM30CCW,
+    rP30CW,
+    [
+      [10, -5],
+      [10, 5],
+      [20, 5],
+      [20, -5],
+      [10, -5],
+    ],
+  ]);
+  t.ok(
+    pointToPolygonDistance([15, 0], tropWithNonPolarHole) > 500,
+    "point inside non-polar hole of tropical band is positive"
+  );
+  t.ok(
+    pointToPolygonDistance([0, 0], tropWithNonPolarHole) < -1000,
+    "point in solid tropical band outside non-polar hole is negative"
+  );
+
+  // 3. Same-hemisphere complement polar band [60N CW, 30N CCW] & same-winding [60N CW, 30N CW]
+  const r60NCW = [
+    [0, 60],
+    [-120, 60],
+    [120, 60],
+    [0, 60],
+  ];
+  for (const [label, rings] of [
+    ["[60N CW, 30N CCW]", [r60NCW, rP30CCW]],
+    ["[60N CW, 30N CW]", [r60NCW, rP30CW]],
+  ] as const) {
+    const band = polygon(rings.map((r) => r.map((p) => [...p])));
+    const d45 = pointToPolygonDistance([0, 45], band);
+    const dN89 = pointToPolygonDistance([0, 89], band);
+    const dEq = pointToPolygonDistance([0, 0], band);
+    t.ok(
+      d45 < -1254 && d45 > -1255,
+      `band30_60(${label}) [0,45] inside band is ~-1254.57 km, got ${d45}`
+    );
+    t.ok(
+      dN89 > 1734 && dN89 < 1735,
+      `band30_60(${label}) [0,89] outside measures to 60N outer (~+1734.67 km), got ${dN89}`
+    );
+    t.ok(
+      Math.abs(dEq - 3335.8524) < 0.01,
+      `band30_60(${label}) [0,0] inside 30N hole is ~+3335.85 km, got ${dEq}`
+    );
+  }
+
+  // 4. Equatorial continuity sweep (no 20,015 km tie-break cliff at lat = +-1e-11)
+  const ccwLats = [1e-9, 1e-11, 0, -1e-11, -1e-10, -1e-9, -1];
+  for (const lat of ccwLats) {
+    const ccwRing = polygon([
+      [
+        [0, lat],
+        [120, lat],
+        [-120, lat],
+        [0, lat],
+      ],
+    ]);
+    const d = pointToPolygonDistance([0, 90], ccwRing);
+    t.ok(
+      d < -9900 && d > -10200,
+      `CCW ring at lat=${lat} continuously contains [0,90] (no cliff), got ${d}`
+    );
+  }
+  const cwLats = [1, 1e-9, 1e-11, 0, -1e-11, -1e-10, -1e-9];
+  for (const lat of cwLats) {
+    const cwRing = polygon([
+      [
+        [0, lat],
+        [-120, lat],
+        [120, lat],
+        [0, lat],
+      ],
+    ]);
+    const d = pointToPolygonDistance([0, 90], cwRing);
+    t.ok(
+      d > 9700 && d < 10200,
+      `CW ring at lat=${lat} continuously excludes [0,90] (no cliff), got ${d}`
+    );
+  }
+
+  // 5. Pole-touching edges/vertices and micro-scale CW/CCW polygons
+  const overPolePoly = polygon([
+    [
+      [0, 45],
+      [180, 45],
+      [-90, 45],
+      [0, 45],
+    ],
+  ]);
+  t.ok(
+    Math.abs(pointToPolygonDistance([0, 90], overPolePoly)) < 1e-9,
+    "point at North Pole on over-pole edge is ~0 km"
+  );
+  t.ok(
+    pointToPolygonDistance([-90, 60], overPolePoly) < -1000,
+    "[-90, 60] inside overPolePoly is negative"
+  );
+  t.ok(
+    pointToPolygonDistance([90, 60], overPolePoly) > 1000,
+    "[90, 60] outside overPolePoly is positive"
+  );
+
+  const poleVertexPoly = polygon([
+    [
+      [0, 80],
+      [10, 80],
+      [10, 90],
+      [0, 90],
+      [0, 80],
+    ],
+  ]);
+  t.ok(
+    pointToPolygonDistance([5, 85], poleVertexPoly) < 0,
+    "[5, 85] inside North-Pole-vertex polygon is negative"
+  );
+  t.ok(
+    pointToPolygonDistance([5, 75], poleVertexPoly) > 0,
+    "[5, 75] outside North-Pole-vertex polygon is positive"
+  );
+
+  const eps = 1e-10;
+  const tinyCW = polygon([
+    [
+      [10, 45],
+      [10, 45 + eps],
+      [10 + eps, 45 + eps],
+      [10 + eps, 45],
+      [10, 45],
+    ],
+  ]);
+  t.ok(
+    pointToPolygonDistance([10 + eps * 0.5, 45 + eps * 0.5], tinyCW, {
+      units: "meters",
+    }) < 0,
+    "micro-scale 1e-10 deg CW square center is negative"
+  );
+  t.ok(
+    pointToPolygonDistance([10 - eps * 0.5, 45 + eps * 0.5], tinyCW, {
+      units: "meters",
+    }) > 0,
+    "micro-scale 1e-10 deg CW square exterior is positive"
+  );
+
+  // 6. Planar fitsAntimeridianX exact dyadic match vs booleanPointInPolygon (56-2)
+  const roundUpMaxX = -100 + 3 * 2 ** -46;
+  const xOverflow = 260 + 2 ** -44;
+  const polyMismatchMax: Feature<Polygon> = {
+    type: "Feature",
+    bbox: [175, -5, roundUpMaxX, 5],
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [175, -5],
+          [-170, -5],
+          [-170, 5],
+          [xOverflow, 5],
+          [175, -5],
+        ],
+      ],
+    },
+  };
+  const polyMismatchMaxRaw: Polygon = polyMismatchMax.geometry;
+  for (const pt of [
+    [0, 0],
+    [180, 4],
+  ] as [number, number][]) {
+    const pip = booleanPointInPolygon(pt, polyMismatchMax);
+    const got = pointToPolygonDistance(pt, polyMismatchMax, {
+      method: "planar",
+    });
+    const expected = pointToPolygonDistance(pt, polyMismatchMaxRaw, {
+      method: "planar",
+    });
+    t.ok(
+      pip && got < 0 && Math.abs(got - expected) < 1e-9,
+      `planar exact AM maxX+360 reject at ${JSON.stringify(pt)} matches raw planar & pip: got=${got}, exp=${expected}`
+    );
+  }
+
+  const roundDownMinX = 100 - 3 * 2 ** -46;
+  const xUnderflow = -260 - 2 ** -44;
+  const polyMismatchMin: Feature<Polygon> = {
+    type: "Feature",
+    bbox: [roundDownMinX, -5, -175, 5],
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [-175, -5],
+          [170, -5],
+          [170, 5],
+          [xUnderflow, 5],
+          [-175, -5],
+        ],
+      ],
+    },
+  };
+  const polyMismatchMinRaw: Polygon = polyMismatchMin.geometry;
+  for (const pt of [
+    [0, 0],
+    [-180, 4],
+  ] as [number, number][]) {
+    const pip = booleanPointInPolygon(pt, polyMismatchMin);
+    const got = pointToPolygonDistance(pt, polyMismatchMin, {
+      method: "planar",
+    });
+    const expected = pointToPolygonDistance(pt, polyMismatchMinRaw, {
+      method: "planar",
+    });
+    t.ok(
+      pip && got < 0 && Math.abs(got - expected) < 1e-9,
+      `planar exact AM minX-360 reject at ${JSON.stringify(pt)} matches raw planar & pip: got=${got}, exp=${expected}`
     );
   }
 

@@ -491,7 +491,8 @@ def test_hardening_4_pt2poly_geodesic_edge_vs_planar_sign_model_diff() -> None:
     )
     inv_line = GEO_SPHERE.InverseLine(45.0, -30.0, 45.0, 30.0)
     mid = inv_line.Position(inv_line.s13 / 2.0)
-    # Point lies exactly on geodesic edge (sphere_abs_m ~= 0), yet strictly outside planar box (lat > 45)
+    # Point lies on spherical geodesic edge (expected_sign == 0, sphere_abs_m ~= 0);
+    # reports EXPECTED_MODEL_DIFF due to genuine sphere-vs-WGS84 geodesic bowing (~1.45 km).
     ev_geod_edge = evaluate_point_to_polygon_distance(
         {
             "point": point_geom(float(mid["lon2"]), float(mid["lat2"])),
@@ -502,6 +503,7 @@ def test_hardening_4_pt2poly_geodesic_edge_vs_planar_sign_model_diff() -> None:
         TurfResult(ok=True, result=0.0),
     )
     assert ev_geod_edge.verdict == Verdict.EXPECTED_MODEL_DIFF
+    assert ev_geod_edge.metrics["expected_sign"] == 0
 
     # Point 5e-13 deg outside boundary is NOT strictly on boundary -> returning 0.0m is wrong sign (BUG)
     sq = polygon_geom([[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]])
@@ -3338,3 +3340,147 @@ def test_audit_e_r2_blocker4_destination_360_seam() -> None:
         {"origin": point_geom(0.0, 0.0), "distance": 0.001, "bearing": -90.0, "units": "kilometers"},
         TurfResult(ok=True, result=feature(point_geom(sp_zero["lon2"] + 360.0, sp_zero["lat2"]))),
     ).verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_audit_56_pt2poly_spherical_pip_oracle_sync() -> None:
+    """Finding 56-3: evaluate_point_to_polygon_distance(geodesic) uses exact spherical PIP."""
+    from oracles_ext import (
+        _extract_kink_lines,
+        _is_point_in_spherical_polygon,
+        _min_distance_sphere_and_wgs84_m,
+    )
+
+    wide_poly = polygon_geom(
+        [[[-60.0, 50.0], [60.0, 50.0], [60.0, 70.0], [-60.0, 70.0], [-60.0, 50.0]]]
+    )
+    tiny_poly = polygon_geom(
+        [[[-0.1, 45.0], [0.1, 45.0], [0.1, 46.0], [-0.1, 46.0], [-0.1, 45.0]]]
+    )
+    world_outer_ccw = [
+        [-170.0, -80.0],
+        [-60.0, -80.0],
+        [60.0, -80.0],
+        [170.0, -80.0],
+        [170.0, 80.0],
+        [60.0, 80.0],
+        [-60.0, 80.0],
+        [-170.0, 80.0],
+        [-170.0, -80.0],
+    ]
+    world_hole_cw = [[-10.0, -10.0], [-10.0, 10.0], [10.0, 10.0], [10.0, -10.0], [-10.0, -10.0]]
+    world_mask = polygon_geom([world_outer_ccw, world_hole_cw])
+    world_mask_cw = polygon_geom([list(reversed(world_outer_ccw)), list(reversed(world_hole_cw))])
+
+    tropical_band = polygon_geom(
+        [
+            [[0.0, -30.0], [120.0, -30.0], [-120.0, -30.0], [0.0, -30.0]],
+            [[0.0, 30.0], [-120.0, 30.0], [120.0, 30.0], [0.0, 30.0]],
+        ]
+    )
+    complement_band = polygon_geom(
+        [
+            [[0.0, 60.0], [-120.0, 60.0], [120.0, 60.0], [0.0, 60.0]],
+            [[0.0, 30.0], [120.0, 30.0], [-120.0, 30.0], [0.0, 30.0]],
+        ]
+    )
+    complement_band_same_wind = polygon_geom(
+        [
+            [[0.0, 60.0], [-120.0, 60.0], [120.0, 60.0], [0.0, 60.0]],
+            [[0.0, 30.0], [-120.0, 30.0], [120.0, 30.0], [0.0, 30.0]],
+        ]
+    )
+    am_holed = polygon_geom(
+        [
+            [[170.0, 0.0], [-170.0, 0.0], [-170.0, 10.0], [170.0, 10.0], [170.0, 0.0]],
+            [[175.0, 3.0], [175.0, 7.0], [-175.0, 7.0], [-175.0, 3.0], [175.0, 3.0]],
+        ]
+    )
+    island_in_hole_mp = {
+        "type": "MultiPolygon",
+        "coordinates": [
+            [
+                [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+                [[3.0, 3.0], [3.0, 7.0], [7.0, 7.0], [7.0, 3.0], [3.0, 3.0]],
+            ],
+            [
+                [[4.0, 4.0], [6.0, 4.0], [6.0, 6.0], [4.0, 6.0], [4.0, 4.0]],
+            ],
+        ],
+    }
+
+    # (label, pt, poly, expected_inside)
+    cases: list[tuple[str, tuple[float, float], dict[str, object], bool]] = [
+        ("widePoly [0,60] lune outside", (0.0, 60.0), wide_poly, False),
+        ("widePoly [0,50] planar south edge outside gc", (0.0, 50.0), wide_poly, False),
+        ("widePoly [0,69] spherical inside", (0.0, 69.0), wide_poly, True),
+        ("tinyPoly [0,45.0000366] lune outside", (0.0, 45.0000366), tiny_poly, False),
+        ("tinyPoly [0,45] planar edge outside gc", (0.0, 45.0), tiny_poly, False),
+        ("tinyPoly [0,45.00005] spherical inside", (0.0, 45.00005), tiny_poly, True),
+        ("worldMask [0,0] inside hole", (0.0, 0.0), world_mask, False),
+        ("worldMask [30,0] solid interior", (30.0, 0.0), world_mask, True),
+        ("worldMask [180,0] outside Pacific gap", (180.0, 0.0), world_mask, False),
+        ("worldMaskCW [0,0] inside hole", (0.0, 0.0), world_mask_cw, False),
+        ("worldMaskCW [30,0] solid interior", (30.0, 0.0), world_mask_cw, True),
+        ("worldMaskCW [180,0] outside Pacific gap", (180.0, 0.0), world_mask_cw, False),
+        ("tropicalBand [0,0] inside band", (0.0, 0.0), tropical_band, True),
+        ("tropicalBand [0,-89] outside S pole", (0.0, -89.0), tropical_band, False),
+        ("tropicalBand [0,89] inside N hole", (0.0, 89.0), tropical_band, False),
+        ("complementBand [0,45] inside band", (0.0, 45.0), complement_band, True),
+        ("complementBand [0,89] outside N pole", (0.0, 89.0), complement_band, False),
+        ("complementBand [0,0] inside S hole", (0.0, 0.0), complement_band, False),
+        ("complementBandSameWind [0,45] inside", (0.0, 45.0), complement_band_same_wind, True),
+        ("complementBandSameWind [0,89] outside", (0.0, 89.0), complement_band_same_wind, False),
+        ("amHoled [180,5] inside AM hole", (180.0, 5.0), am_holed, False),
+        ("amHoled [172,5] solid AM interior", (172.0, 5.0), am_holed, True),
+        ("islandInHoleMP [5,5] inside island", (5.0, 5.0), island_in_hole_mp, True),
+        ("islandInHoleMP [3.5,5] in moat", (3.5, 5.0), island_in_hole_mp, False),
+    ]
+
+    for label, (plon, plat), poly, expected_inside in cases:
+        assert _is_point_in_spherical_polygon(plon, plat, poly) is expected_inside, (
+            f"{label}: spherical PIP mismatch"
+        )
+        sphere_m, _ = _min_distance_sphere_and_wgs84_m(plon, plat, _extract_kink_lines(poly))
+        signed_m = -sphere_m if expected_inside else sphere_m
+        payload = {
+            "point": point_geom(plon, plat),
+            "polygon": poly,
+            "method": "geodesic",
+            "units": "meters",
+        }
+        ev_ok = evaluate_point_to_polygon_distance(payload, TurfResult(ok=True, result=signed_m))
+        assert ev_ok.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), (
+            f"{label}: expected PASS/EXPECTED_MODEL_DIFF, got {ev_ok.verdict} ({ev_ok.summary})"
+        )
+        assert ev_ok.metrics["expected_sign"] == (-1 if expected_inside else 1)
+
+        # Wrong-sign output must always be caught as SUSPECTED_TURF_BUG
+        ev_wrong_sign = evaluate_point_to_polygon_distance(
+            payload, TurfResult(ok=True, result=-signed_m)
+        )
+        assert ev_wrong_sign.verdict == Verdict.SUSPECTED_TURF_BUG, (
+            f"{label}: wrong sign slipped as {ev_wrong_sign.verdict} ({ev_wrong_sign.summary})"
+        )
+
+    # tinyPoly [0, 45.0000366] (0.78m < 1m) must strictly be Verdict.PASS (no WGS84 diff)
+    tiny_lune_m, _ = _min_distance_sphere_and_wgs84_m(0.0, 45.0000366, _extract_kink_lines(tiny_poly))
+    ev_tiny_pass = evaluate_point_to_polygon_distance(
+        {"point": point_geom(0.0, 45.0000366), "polygon": tiny_poly, "method": "geodesic", "units": "meters"},
+        TurfResult(ok=True, result=tiny_lune_m),
+    )
+    assert ev_tiny_pass.verdict == Verdict.PASS
+
+    # Equatorial CCW/CW rings near lat=0 must have continuous sign at North Pole [0, 90] (no cliff)
+    for lat in (1e-9, 0.0, -1e-11, -1.0):
+        ccw_eq = polygon_geom([[[0.0, lat], [120.0, lat], [-120.0, lat], [0.0, lat]]])
+        cw_eq = polygon_geom([[[0.0, lat], [-120.0, lat], [120.0, lat], [0.0, lat]]])
+        assert _is_point_in_spherical_polygon(0.0, 90.0, ccw_eq) is True
+        assert _is_point_in_spherical_polygon(0.0, 90.0, cw_eq) is False
+
+    # Equator boundary point returns PASS (not EXPECTED_MODEL_DIFF)
+    sq = polygon_geom([[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]])
+    ev_eq_bnd = evaluate_point_to_polygon_distance(
+        {"point": point_geom(0.5, 0.0), "polygon": sq, "method": "geodesic", "units": "meters"},
+        TurfResult(ok=True, result=0.0),
+    )
+    assert ev_eq_bnd.verdict == Verdict.PASS
