@@ -1,4 +1,5 @@
 import type {
+  BBox,
   Feature,
   Position,
   GeometryCollection,
@@ -308,20 +309,74 @@ function cloneGeoJSON<T extends AllGeoJSON>(geojson: T): T {
   return clone(geojson);
 }
 
+// Returns bbox if it is a valid finite 4D/6D RFC 7946 bounding box, otherwise undefined.
+function pickValidBBox(bbox: unknown): BBox | undefined {
+  if (!Array.isArray(bbox)) {
+    return undefined;
+  }
+  const len = bbox.length;
+  if (len !== 4 && len !== 6) {
+    return undefined;
+  }
+  const west = bbox[0];
+  const south = bbox[1];
+  const east = len === 6 ? bbox[3] : bbox[2];
+  const north = len === 6 ? bbox[4] : bbox[3];
+  if (
+    typeof west !== "number" ||
+    !Number.isFinite(west) ||
+    typeof south !== "number" ||
+    !Number.isFinite(south) ||
+    typeof east !== "number" ||
+    !Number.isFinite(east) ||
+    typeof north !== "number" ||
+    !Number.isFinite(north) ||
+    south > north
+  ) {
+    return undefined;
+  }
+  if (
+    len === 6 &&
+    (typeof bbox[2] !== "number" ||
+      !Number.isFinite(bbox[2]) ||
+      typeof bbox[5] !== "number" ||
+      !Number.isFinite(bbox[5]) ||
+      bbox[2] > bbox[5])
+  ) {
+    return undefined;
+  }
+  if (west > east && (Math.abs(west) > 180 || Math.abs(east) > 180)) {
+    return undefined;
+  }
+  return bbox as BBox;
+}
+
+// Evaluates ring winding while forwarding an explicit RFC 7946 bbox when present.
+function isRingClockwise(coords: Position[], bbox?: BBox): boolean {
+  if (bbox !== undefined) {
+    return booleanClockwise({
+      type: "LineString",
+      coordinates: coords,
+      bbox,
+    });
+  }
+  return booleanClockwise(coords);
+}
+
 // Recursively rewinds a FeatureCollection, Feature, or Geometry in place.
 function rewindGeoJSON(geojson: AllGeoJSON, reverse: boolean): void {
   if (geojson.type === "FeatureCollection") {
     for (let i = 0; i < geojson.features.length; i++) {
       const feature = geojson.features[i];
       if (feature.geometry !== null) {
-        rewindGeometry(feature.geometry, reverse);
+        rewindGeometry(feature.geometry, reverse, pickValidBBox(feature.bbox));
       }
     }
     return;
   }
   if (geojson.type === "Feature") {
     if (geojson.geometry !== null) {
-      rewindGeometry(geojson.geometry, reverse);
+      rewindGeometry(geojson.geometry, reverse, pickValidBBox(geojson.bbox));
     }
     return;
   }
@@ -329,10 +384,15 @@ function rewindGeoJSON(geojson: AllGeoJSON, reverse: boolean): void {
 }
 
 // Recursively rewinds a Geometry (including arbitrarily nested GeometryCollections and null entries).
-function rewindGeometry(geometry: Geometry | null, reverse: boolean): void {
+function rewindGeometry(
+  geometry: Geometry | null,
+  reverse: boolean,
+  parentBBox?: BBox
+): void {
   if (geometry === null) {
     return;
   }
+  const effectiveBBox = pickValidBBox(geometry.bbox) ?? parentBBox;
   switch (geometry.type) {
     case "GeometryCollection":
       for (let i = 0; i < geometry.geometries.length; i++) {
@@ -340,19 +400,19 @@ function rewindGeometry(geometry: Geometry | null, reverse: boolean): void {
       }
       return;
     case "LineString":
-      rewindLineString(geometry.coordinates, reverse);
+      rewindLineString(geometry.coordinates, reverse, effectiveBBox);
       return;
     case "Polygon":
-      rewindPolygon(geometry.coordinates, reverse);
+      rewindPolygon(geometry.coordinates, reverse, effectiveBBox);
       return;
     case "MultiLineString":
       for (let i = 0; i < geometry.coordinates.length; i++) {
-        rewindLineString(geometry.coordinates[i], reverse);
+        rewindLineString(geometry.coordinates[i], reverse, effectiveBBox);
       }
       return;
     case "MultiPolygon":
       for (let i = 0; i < geometry.coordinates.length; i++) {
-        rewindPolygon(geometry.coordinates[i], reverse);
+        rewindPolygon(geometry.coordinates[i], reverse, effectiveBBox);
       }
       return;
     case "Point":
@@ -362,27 +422,35 @@ function rewindGeometry(geometry: Geometry | null, reverse: boolean): void {
 }
 
 // Rewind LineString - clockwise by default, counter-clockwise when reverse is true.
-function rewindLineString(coords: Position[], reverse: boolean): void {
+function rewindLineString(
+  coords: Position[],
+  reverse: boolean,
+  bbox?: BBox
+): void {
   if (coords.length < 3) {
     return;
   }
-  if (booleanClockwise(coords) === reverse) {
+  if (isRingClockwise(coords, bbox) === reverse) {
     coords.reverse();
   }
 }
 
 // Rewind Polygon - outer ring counterclockwise and inner rings clockwise (inverted when reverse is true).
-function rewindPolygon(coords: Position[][], reverse: boolean): void {
+function rewindPolygon(
+  coords: Position[][],
+  reverse: boolean,
+  bbox?: BBox
+): void {
   if (coords.length === 0) {
     return;
   }
   // outer ring
-  if (coords[0].length >= 3 && booleanClockwise(coords[0]) !== reverse) {
+  if (coords[0].length >= 3 && isRingClockwise(coords[0], bbox) !== reverse) {
     coords[0].reverse();
   }
   // inner rings
   for (let i = 1; i < coords.length; i++) {
-    if (coords[i].length >= 3 && booleanClockwise(coords[i]) === reverse) {
+    if (coords[i].length >= 3 && isRingClockwise(coords[i], bbox) === reverse) {
       coords[i].reverse();
     }
   }

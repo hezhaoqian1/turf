@@ -5,6 +5,14 @@ const PI_OVER_180 = Math.PI / 180;
 const TWO_PI = 2 * Math.PI;
 const FOUR_PI = 4 * Math.PI;
 const EQUATOR_TIE_TOL = 1e-12;
+const GEO_BOUNDARY_TOL = 1e-9;
+
+type BBox2D = [number, number, number, number];
+
+interface ValidatedRing {
+  ring: Position[];
+  bbox: BBox2D | null;
+}
 
 /**
  * Takes a ring and return true or false whether or not the ring is clockwise or counter-clockwise.
@@ -24,7 +32,7 @@ const EQUATOR_TIE_TOL = 1e-12;
 function booleanClockwise(
   line: Feature<LineString> | LineString | Position[]
 ): boolean {
-  const ring = extractAndValidateRing(line);
+  const { ring, bbox } = extractAndValidateRing(line);
   const m = ring.length;
   if (m < 3) {
     return false;
@@ -37,50 +45,303 @@ function booleanClockwise(
     return false;
   }
 
-  let allGeo360 = true;
-  for (let i = 0; i < n; i++) {
-    if (Math.abs(ring[i][0]) > 360 || Math.abs(ring[i][1]) > 90) {
-      allGeo360 = false;
-      break;
-    }
-  }
-
-  if (allGeo360) {
-    let totalShift = 0;
-    let hasAntimeridianJump = false;
-    let unwrappedLon = ring[0][0];
-    let minUnwrappedLon = unwrappedLon;
-    let maxUnwrappedLon = unwrappedLon;
-
+  // Only closed rings in canonical [-180, 180] x [-90, 90] enter spherical/antimeridian handling;
+  // open LineStrings and already-unwrapped/non-geographic rings stay strictly planar.
+  if (isClosed) {
+    let allGeo180 = true;
+    let minX = ring[0][0];
+    let maxX = ring[0][0];
+    let minY = ring[0][1];
+    let maxY = ring[0][1];
     for (let i = 0; i < n; i++) {
-      const currLon = ring[i][0];
-      const nextLon = ring[i + 1 === n ? 0 : i + 1][0];
-      const shift = wrapLonShift(nextLon - currLon);
-      if (shift !== 0) {
-        hasAntimeridianJump = true;
-        totalShift += shift;
+      const lon = ring[i][0];
+      const lat = ring[i][1];
+      if (Math.abs(lon) > 180 || Math.abs(lat) > 90) {
+        allGeo180 = false;
+        break;
       }
-      if (i + 1 < n) {
-        unwrappedLon = nextLon + 360 * totalShift;
-        if (unwrappedLon < minUnwrappedLon) minUnwrappedLon = unwrappedLon;
-        if (unwrappedLon > maxUnwrappedLon) maxUnwrappedLon = unwrappedLon;
-      }
+      if (lon < minX) minX = lon;
+      if (lon > maxX) maxX = lon;
+      if (lat < minY) minY = lat;
+      if (lat > maxY) maxY = lat;
     }
 
-    if (totalShift !== 0) {
-      return isPolarRingClockwise(ring, n, totalShift);
-    }
+    if (allGeo180) {
+      const rawLonSpan = maxX - minX;
+      const latSpan = maxY - minY;
+      const isFullLonSpan = latSpan > 0 && rawLonSpan >= 360 - GEO_BOUNDARY_TOL;
+      const trackVerticalWalls = latSpan > 0 && rawLonSpan > 180;
 
-    if (hasAntimeridianJump && minUnwrappedLon !== maxUnwrappedLon) {
-      return ringSignedAreaSign(ring, n, true) < 0;
+      let totalShift = 0;
+      let hasAntimeridianJump = false;
+      let unwrappedLon = ring[0][0];
+      let minUnwrappedLon = unwrappedLon;
+      let maxUnwrappedLon = unwrappedLon;
+      let westUp: Array<[number, number]> | null = null;
+      let westDown: Array<[number, number]> | null = null;
+      let eastUp: Array<[number, number]> | null = null;
+      let eastDown: Array<[number, number]> | null = null;
+
+      for (let i = 0; i < n; i++) {
+        const curr = ring[i];
+        const next = ring[i + 1 === n ? 0 : i + 1];
+        const currLon = curr[0];
+        const currLat = curr[1];
+        const nextLon = next[0];
+        const nextLat = next[1];
+
+        const rawDelta = nextLon - currLon;
+        const absDelta = Math.abs(rawDelta);
+        if (
+          trackVerticalWalls &&
+          absDelta <= GEO_BOUNDARY_TOL &&
+          currLat !== nextLat
+        ) {
+          const edgeMinLon = currLon < nextLon ? currLon : nextLon;
+          const edgeMaxLon = currLon > nextLon ? currLon : nextLon;
+          const onWest = edgeMinLon <= minX + GEO_BOUNDARY_TOL;
+          const onEast = edgeMaxLon >= maxX - GEO_BOUNDARY_TOL;
+          if (onWest || onEast) {
+            const lo = currLat < nextLat ? currLat : nextLat;
+            const hi = currLat > nextLat ? currLat : nextLat;
+            const goingUp = nextLat > currLat;
+            if (onWest) {
+              if (goingUp) {
+                (westUp ??= []).push([lo, hi]);
+              } else {
+                (westDown ??= []).push([lo, hi]);
+              }
+            }
+            if (onEast) {
+              if (goingUp) {
+                (eastUp ??= []).push([lo, hi]);
+              } else {
+                (eastDown ??= []).push([lo, hi]);
+              }
+            }
+          }
+        }
+
+        const shift = wrapLonShift(rawDelta);
+        if (shift !== 0) {
+          hasAntimeridianJump = true;
+          totalShift += shift;
+        }
+        if (i + 1 < n) {
+          unwrappedLon = nextLon + 360 * totalShift;
+          if (unwrappedLon < minUnwrappedLon) minUnwrappedLon = unwrappedLon;
+          if (unwrappedLon > maxUnwrappedLon) maxUnwrappedLon = unwrappedLon;
+        }
+      }
+
+      if (totalShift !== 0) {
+        const hasFullHeightOpposingWalls =
+          trackVerticalWalls &&
+          ((intervalsCoverFullSpan(westUp, minY, maxY, GEO_BOUNDARY_TOL) &&
+            intervalsCoverFullSpan(eastDown, minY, maxY, GEO_BOUNDARY_TOL)) ||
+            (intervalsCoverFullSpan(eastUp, minY, maxY, GEO_BOUNDARY_TOL) &&
+              intervalsCoverFullSpan(westDown, minY, maxY, GEO_BOUNDARY_TOL)));
+        const hasPoleCutOpposingWalls =
+          isFullLonSpan &&
+          (hasPoleTouchingOpposingPair(
+            westUp,
+            eastDown,
+            minY,
+            maxY,
+            GEO_BOUNDARY_TOL
+          ) ||
+            hasPoleTouchingOpposingPair(
+              eastUp,
+              westDown,
+              minY,
+              maxY,
+              GEO_BOUNDARY_TOL
+            ));
+        if (hasFullHeightOpposingWalls || hasPoleCutOpposingWalls) {
+          return ringSignedAreaSign(ring, n, false) < 0;
+        }
+        return isPolarRingClockwise(ring, n, totalShift);
+      }
+
+      const hasNonAntimeridianBBox =
+        bbox !== null &&
+        bbox[0] <= bbox[2] &&
+        bbox[2] - bbox[0] < 360 - GEO_BOUNDARY_TOL &&
+        bbox[0] <= minX + GEO_BOUNDARY_TOL &&
+        bbox[2] >= maxX - GEO_BOUNDARY_TOL &&
+        bbox[1] <= minY + GEO_BOUNDARY_TOL &&
+        bbox[3] >= maxY - GEO_BOUNDARY_TOL;
+      // Two opposing overlapping vertical walls on the +-180 seam mark a planar full-globe cut
+      // (catches 4-vtx & 5-vtx exact/1-ULP world boxes even with off-center midpoints, while
+      // never catching simple antimeridian rings like twoOffsetGridCells whose seam edges do not oppose).
+      const hasOpposingWorldCut =
+        isFullLonSpan &&
+        (intervalsOverlap(westUp, eastDown) ||
+          intervalsOverlap(eastUp, westDown));
+
+      if (
+        hasAntimeridianJump &&
+        !hasNonAntimeridianBBox &&
+        !hasOpposingWorldCut &&
+        minUnwrappedLon !== maxUnwrappedLon
+      ) {
+        return ringSignedAreaSign(ring, n, true) < 0;
+      }
     }
   }
 
   return ringSignedAreaSign(ring, n, false) < 0;
 }
 
+// Returns true if an open interval in a strictly overlaps an open interval in b.
+function intervalsOverlap(
+  a: Array<[number, number]> | null,
+  b: Array<[number, number]> | null
+): boolean {
+  if (!a || !b || a.length === 0 || b.length === 0) {
+    return false;
+  }
+  if (a.length === 1 && b.length === 1) {
+    return a[0][1] > b[0][0] && b[0][1] > a[0][0];
+  }
+  const sa = a.slice().sort((u, v) => u[0] - v[0]);
+  const sb = b.slice().sort((u, v) => u[0] - v[0]);
+  let i = 0;
+  let j = 0;
+  while (i < sa.length && j < sb.length) {
+    if (sa[i][1] > sb[j][0] && sb[j][1] > sa[i][0]) {
+      return true;
+    }
+    if (sa[i][1] <= sb[j][1]) {
+      i++;
+    } else {
+      j++;
+    }
+  }
+  return false;
+}
+
+// Returns true if the union of intervals covers [minY + effTol, maxY - effTol] without gaps > effTol.
+function intervalsCoverFullSpan(
+  intervals: Array<[number, number]> | null,
+  minY: number,
+  maxY: number,
+  tol: number
+): boolean {
+  if (!intervals || intervals.length === 0) {
+    return false;
+  }
+  const span = maxY - minY;
+  const effTol = span * 0.25 < tol ? span * 0.25 : tol;
+  const targetLo = minY + effTol;
+  const targetHi = maxY - effTol;
+  if (intervals.length === 1) {
+    return intervals[0][0] <= targetLo && intervals[0][1] >= targetHi;
+  }
+  const sorted = intervals.slice().sort((a, b) => a[0] - b[0]);
+  if (sorted[0][0] > targetLo) {
+    return false;
+  }
+  let reach = sorted[0][1];
+  for (let i = 1; i < sorted.length; i++) {
+    if (reach >= targetHi) {
+      return true;
+    }
+    if (sorted[i][0] > reach + effTol) {
+      return false;
+    }
+    if (sorted[i][1] > reach) {
+      reach = sorted[i][1];
+    }
+  }
+  return reach >= targetHi;
+}
+
+// Returns true if an interval [lo, hi] touches targetLat within tol.
+function intervalsTouchLat(
+  intervals: Array<[number, number]> | null,
+  targetLat: number,
+  tol: number
+): boolean {
+  if (!intervals || intervals.length === 0) {
+    return false;
+  }
+  for (let i = 0; i < intervals.length; i++) {
+    if (
+      intervals[i][0] <= targetLat + tol &&
+      intervals[i][1] >= targetLat - tol
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns true if opposing vertical seam walls overlap and both touch the same pole (+-90).
+function hasPoleTouchingOpposingPair(
+  a: Array<[number, number]> | null,
+  b: Array<[number, number]> | null,
+  minY: number,
+  maxY: number,
+  tol: number
+): boolean {
+  if (!intervalsOverlap(a, b)) {
+    return false;
+  }
+  return (
+    (minY <= -90 + tol &&
+      intervalsTouchLat(a, -90, tol) &&
+      intervalsTouchLat(b, -90, tol)) ||
+    (maxY >= 90 - tol &&
+      intervalsTouchLat(a, 90, tol) &&
+      intervalsTouchLat(b, 90, tol))
+  );
+}
+
+// Parses a valid finite 4D/6D RFC 7946 bbox into [west, south, east, north], or null if absent/invalid.
+function parseBBox2D(bbox: unknown): BBox2D | null {
+  if (!Array.isArray(bbox)) {
+    return null;
+  }
+  const len = bbox.length;
+  if (len !== 4 && len !== 6) {
+    return null;
+  }
+  const west = bbox[0];
+  const south = bbox[1];
+  const east = len === 6 ? bbox[3] : bbox[2];
+  const north = len === 6 ? bbox[4] : bbox[3];
+  if (
+    typeof west !== "number" ||
+    !Number.isFinite(west) ||
+    typeof south !== "number" ||
+    !Number.isFinite(south) ||
+    typeof east !== "number" ||
+    !Number.isFinite(east) ||
+    typeof north !== "number" ||
+    !Number.isFinite(north) ||
+    south > north
+  ) {
+    return null;
+  }
+  if (
+    len === 6 &&
+    (typeof bbox[2] !== "number" ||
+      !Number.isFinite(bbox[2]) ||
+      typeof bbox[5] !== "number" ||
+      !Number.isFinite(bbox[5]) ||
+      bbox[2] > bbox[5])
+  ) {
+    return null;
+  }
+  if (west > east && (Math.abs(west) > 180 || Math.abs(east) > 180)) {
+    return null;
+  }
+  return [west, south, east, north];
+}
+
 // Validates that input is a LineString Feature, LineString Geometry, or Position[] with finite numbers.
-function extractAndValidateRing(line: unknown): Position[] {
+function extractAndValidateRing(line: unknown): ValidatedRing {
   if (line === null || line === undefined) {
     throw new Error("line is required");
   }
@@ -91,6 +352,7 @@ function extractAndValidateRing(line: unknown): Position[] {
   }
 
   let coords: unknown;
+  let bbox: BBox2D | null = null;
   if (Array.isArray(line)) {
     coords = line;
   } else {
@@ -98,6 +360,7 @@ function extractAndValidateRing(line: unknown): Position[] {
       type?: unknown;
       geometry?: unknown;
       coordinates?: unknown;
+      bbox?: unknown;
     };
     if (obj.type === "Feature") {
       if (
@@ -109,9 +372,12 @@ function extractAndValidateRing(line: unknown): Position[] {
           "line must be a LineString Feature, LineString Geometry, or an Array of positions"
         );
       }
-      coords = (obj.geometry as { coordinates?: unknown }).coordinates;
+      const geom = obj.geometry as { coordinates?: unknown; bbox?: unknown };
+      coords = geom.coordinates;
+      bbox = parseBBox2D(geom.bbox) ?? parseBBox2D(obj.bbox);
     } else if (obj.type === "LineString") {
       coords = obj.coordinates;
+      bbox = parseBBox2D(obj.bbox);
     } else {
       throw new Error(
         "line must be a LineString Feature, LineString Geometry, or an Array of positions"
@@ -148,7 +414,7 @@ function extractAndValidateRing(line: unknown): Position[] {
     }
   }
 
-  return coords as Position[];
+  return { ring: coords as Position[], bbox };
 }
 
 // Exact integer 360-degree shift bringing rawDelta in [-720, 720] into [-180, 180], preserving +-180 signs.

@@ -663,3 +663,593 @@ test("turf-rewind -- validation & no pre-mutation on error (REWIND-4)", (t) => {
 
   t.end();
 });
+
+test("turf-rewind -- world boxes, full-lon bands, & holed world masks (71-1)", (t) => {
+  const world5_90 = [
+    [-180, -90],
+    [0, -90],
+    [180, -90],
+    [180, 90],
+    [-180, 90],
+    [-180, -90],
+  ];
+  const world5_85 = [
+    [-180, -85],
+    [0, -85],
+    [180, -85],
+    [180, 85],
+    [-180, 85],
+    [-180, -85],
+  ];
+  const bandN = [
+    [-180, 10],
+    [180, 10],
+    [180, 50],
+    [60, 50],
+    [-60, 50],
+    [-180, 50],
+    [-180, 10],
+  ];
+  const rect240S = [
+    [-120, -20],
+    [0, -20],
+    [120, -20],
+    [120, -10],
+    [-120, -10],
+    [-120, -20],
+  ];
+  const nearWorld4 = [
+    [-180, -85],
+    [179.99999999999997, -85],
+    [179.99999999999997, 85],
+    [-180, 85],
+    [-180, -85],
+  ];
+  const nearWorld5 = [
+    [-180, -85],
+    [0, -85],
+    [179.99999999999997, -85],
+    [179.99999999999997, 85],
+    [-180, 85],
+    [-180, -85],
+  ];
+  const world5Offcenter = [
+    [-180, -85],
+    [50, -85],
+    [180, -85],
+    [180, 85],
+    [-180, 85],
+    [-180, -85],
+  ];
+  const neAntarcticaCCW = [
+    [180, -72],
+    [120, -67],
+    [60, -68],
+    [0, -70],
+    [-60, -64],
+    [-120, -73],
+    [-180, -72],
+    [-180, -90],
+    [180, -90],
+    [180, -72],
+  ];
+
+  for (const [label, ring] of [
+    ["world5_90", world5_90],
+    ["world5_85", world5_85],
+    ["bandN", bandN],
+    ["rect240S", rect240S],
+    ["nearWorld4", nearWorld4],
+    ["nearWorld5", nearWorld5],
+    ["world5Offcenter", world5Offcenter],
+    ["neAntarcticaCCW", neAntarcticaCCW],
+  ] as Array<[string, number[][]]>) {
+    t.deepEqual(
+      rewind(polygon([ring])),
+      polygon([ring]),
+      `${label} CCW preserved`
+    );
+    t.deepEqual(
+      rewind(polygon([[...ring].reverse()])),
+      polygon([ring]),
+      `${label} CW rewound to CCW`
+    );
+    t.deepEqual(
+      rewind(polygon([ring]), { reverse: true }),
+      polygon([[...ring].reverse()]),
+      `${label} reverse:true flips to CW`
+    );
+  }
+
+  // Holed Web Mercator world mask: CCW outer + CW hole preserved, inverted fixed
+  const holeCW = [
+    [0, 0],
+    [0, 10],
+    [10, 10],
+    [10, 0],
+    [0, 0],
+  ];
+  t.deepEqual(
+    rewind(polygon([world5_85, holeCW])),
+    polygon([world5_85, holeCW]),
+    "holed 5-vtx Web Mercator world mask preserves CCW outer and CW hole"
+  );
+  t.deepEqual(
+    rewind(polygon([[...world5_85].reverse(), [...holeCW].reverse()])),
+    polygon([world5_85, holeCW]),
+    "inverted holed 5-vtx Web Mercator world mask fixed to RFC 7946"
+  );
+  t.deepEqual(
+    rewind(polygon([world5_85, holeCW]), { reverse: true }),
+    polygon([[...world5_85].reverse(), [...holeCW].reverse()]),
+    "holed 5-vtx Web Mercator world mask reverse:true flips both rings"
+  );
+
+  t.end();
+});
+
+test("turf-rewind -- unwrapped [0,360] rings & explicit RFC 7946 bbox (71-2)", (t) => {
+  const unwrapped350 = [
+    [0, 0],
+    [350, 0],
+    [350, 80],
+    [0, 80],
+    [0, 0],
+  ];
+  const unwrapped200 = [
+    [10, 0],
+    [200, 0],
+    [200, 10],
+    [10, 10],
+    [10, 0],
+  ];
+  const unwrappedNeg = [
+    [-350, 0],
+    [0, 0],
+    [0, 80],
+    [-350, 80],
+    [-350, 0],
+  ];
+  for (const [label, ring] of [
+    ["unwrapped350", unwrapped350],
+    ["unwrapped200", unwrapped200],
+    ["unwrappedNeg", unwrappedNeg],
+  ] as Array<[string, number[][]]>) {
+    t.deepEqual(
+      rewind(polygon([ring])),
+      polygon([ring]),
+      `${label} CCW preserved`
+    );
+    t.deepEqual(
+      rewind(polygon([[...ring].reverse()])),
+      polygon([ring]),
+      `${label} CW rewound to CCW`
+    );
+  }
+
+  // Wide planar bboxPolygon-style Features ([-170,-60,170,70] and [-100,-50,100,50])
+  const bp170Ring = [
+    [-170, -60],
+    [170, -60],
+    [170, 70],
+    [-170, 70],
+    [-170, -60],
+  ];
+  const bp170 = polygon([bp170Ring], {}, { bbox: [-170, -60, 170, 70] });
+  t.deepEqual(
+    rewind(bp170),
+    bp170,
+    "wide non-antimeridian bboxPolygon([-170,-60,170,70]) preserved CCW"
+  );
+  t.deepEqual(
+    rewind(
+      polygon([[...bp170Ring].reverse()], {}, { bbox: [-170, -60, 170, 70] })
+    ),
+    bp170,
+    "CW wide non-antimeridian bbox polygon rewound to CCW"
+  );
+  t.deepEqual(
+    rewind(bp170, { reverse: true }),
+    polygon([[...bp170Ring].reverse()], {}, { bbox: [-170, -60, 170, 70] }),
+    "wide non-antimeridian bboxPolygon reverse:true flips to CW"
+  );
+
+  const bp100Ring = [
+    [-100, -50],
+    [100, -50],
+    [100, 50],
+    [-100, 50],
+    [-100, -50],
+  ];
+  const bp100 = polygon([bp100Ring], {}, { bbox: [-100, -50, 100, 50] });
+  t.deepEqual(
+    rewind(bp100),
+    bp100,
+    "wide non-antimeridian bboxPolygon([-100,-50,100,50]) preserved CCW"
+  );
+
+  // Holed wide planar polygon with explicit non-antimeridian bbox & wide CW hole
+  const wideHoleCW = [
+    [-150, -40],
+    [-150, 40],
+    [150, 40],
+    [150, -40],
+    [-150, -40],
+  ];
+  const wideHoled = polygon(
+    [bp170Ring, wideHoleCW],
+    {},
+    { bbox: [-170, -60, 170, 70] }
+  );
+  t.deepEqual(
+    rewind(wideHoled),
+    wideHoled,
+    "holed wide non-antimeridian bbox polygon preserves CCW outer & CW hole"
+  );
+
+  // Bare Polygon geometry with 4D & 6D bbox
+  const bareWideGeom = {
+    type: "Polygon" as const,
+    bbox: [-170, -60, 0, 170, 70, 500] as [
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+    ],
+    coordinates: [bp170Ring],
+  };
+  t.deepEqual(
+    rewind(bareWideGeom),
+    bareWideGeom,
+    "bare Polygon with 6D non-antimeridian geometry.bbox preserved CCW"
+  );
+
+  // Explicit RFC 7946 §5.2 antimeridian bbox (west > east)
+  const amCCW = [
+    [170, 0],
+    [-170, 0],
+    [-170, 10],
+    [170, 10],
+    [170, 0],
+  ];
+  const amBBoxPoly = polygon([amCCW], {}, { bbox: [170, 0, -170, 10] });
+  t.deepEqual(
+    rewind(amBBoxPoly),
+    amBBoxPoly,
+    "antimeridian bboxPolygon([170,0,-170,10]) preserved CCW"
+  );
+  t.deepEqual(
+    rewind(polygon([[...amCCW].reverse()], {}, { bbox: [170, 0, -170, 10] })),
+    amBBoxPoly,
+    "CW antimeridian bbox polygon rewound to CCW"
+  );
+
+  // Innermost geometry.bbox overrides feature.bbox
+  const overrideFeat = {
+    type: "Feature" as const,
+    bbox: [170, -60, -170, 70] as [number, number, number, number],
+    properties: {},
+    geometry: {
+      type: "Polygon" as const,
+      bbox: [-170, -60, 170, 70] as [number, number, number, number],
+      coordinates: [bp170Ring],
+    },
+  };
+  t.deepEqual(
+    rewind(overrideFeat),
+    overrideFeat,
+    "innermost non-AM geometry.bbox overrides AM feature.bbox"
+  );
+
+  // Container bboxes (FC / GC) do NOT leak into antimeridian children without own bbox
+  const mixedFc = {
+    type: "FeatureCollection" as const,
+    bbox: [-170, -60, 170, 70] as [number, number, number, number],
+    features: [polygon([amCCW]), bp170],
+  };
+  t.deepEqual(
+    rewind(mixedFc),
+    mixedFc,
+    "FeatureCollection bbox does not corrupt antimeridian child feature"
+  );
+  const mixedGc = {
+    type: "GeometryCollection" as const,
+    bbox: [-170, -60, 170, 70] as [number, number, number, number],
+    geometries: [polygon([amCCW]).geometry],
+  };
+  t.deepEqual(
+    rewind(mixedGc),
+    mixedGc,
+    "GeometryCollection bbox does not corrupt antimeridian child geometry"
+  );
+
+  // Genuine polar cap with @turf/bbox attached still preserved CCW
+  const northAsymCCW = [
+    [0, 80],
+    [90, 82],
+    [180, 80],
+    [-90, 78],
+    [0, 80],
+  ];
+  const polarWithBBox = polygon(
+    [northAsymCCW],
+    {},
+    { bbox: [-90, 78, 180, 82] }
+  );
+  t.deepEqual(
+    rewind(polarWithBBox),
+    polarWithBBox,
+    "polar cap with non-AM bbox preserved CCW"
+  );
+
+  t.end();
+});
+
+test("turf-rewind -- wide open LineStrings stay planar & translation-invariant (71-3)", (t) => {
+  const colS = [
+    [-120, -10],
+    [0, -10],
+    [120, -10],
+  ];
+  const colN = [
+    [-120, 10],
+    [0, 10],
+    [120, 10],
+  ];
+  const rwColS = rewind(lineString(colS));
+  const rwColN = rewind(lineString(colN));
+  t.deepEqual(
+    rwColS,
+    lineString([...colS].reverse()),
+    "collinear open LineString in South matches North rewind behavior"
+  );
+  t.deepEqual(
+    rwColN,
+    lineString([...colN].reverse()),
+    "collinear open LineString in North rewound consistently"
+  );
+  t.deepEqual(
+    rewind(lineString(colS), { reverse: true }),
+    lineString(colS),
+    "collinear open LineString in South untouched with reverse:true"
+  );
+  t.deepEqual(
+    rewind(lineString(colN), { reverse: true }),
+    lineString(colN),
+    "collinear open LineString in North untouched with reverse:true"
+  );
+
+  const wideArc = (y: number) => [
+    [-120, y],
+    [0, y],
+    [120, y],
+    [120, y + 10],
+    [-120, y + 10],
+  ];
+  for (const y of [-60, -20, 0, 20, 60]) {
+    const ls = lineString(wideArc(y));
+    t.deepEqual(
+      rewind(ls),
+      lineString([...wideArc(y)].reverse()),
+      `wide open CCW LineString rewound to CW identically at y=${y}`
+    );
+    t.deepEqual(
+      rewind(ls, { reverse: true }),
+      ls,
+      `wide open CCW LineString preserved CCW with reverse:true at y=${y}`
+    );
+  }
+
+  t.end();
+});
+
+test("turf-rewind -- seam-alias/gridded polar rings & global/stale/6D bboxes (71-R2)", (t) => {
+  // Blocker 1 & 2: Seam-alias & gridded polar polygons preserved CCW and rewound from CW
+  const offPoleNorthSeam = [
+    [0, 80],
+    [90, 75],
+    [180, 70],
+    [-180, 70],
+    [-90, 75],
+    [0, 80],
+  ];
+  const offPoleSouthSeam = [
+    [0, -80],
+    [-90, -75],
+    [-180, -70],
+    [180, -70],
+    [90, -75],
+    [0, -80],
+  ];
+  const gridded1795 = [
+    [-179.5, 70],
+    [-179.5, 70.5],
+    [-90, 75],
+    [0, 80],
+    [90, 75],
+    [179.5, 70.5],
+    [179.5, 70],
+    [-179.5, 70],
+  ];
+  const gridded180 = [
+    [-180, 70],
+    [-180, 70.5],
+    [-90, 75],
+    [0, 80],
+    [90, 75],
+    [180, 70.5],
+    [180, 70],
+    [-180, 70],
+  ];
+  const eezStepped = [
+    [-170, 72],
+    [-170, 74],
+    [-90, 78],
+    [0, 82],
+    [90, 78],
+    [170, 70],
+    [170, 72],
+    [-170, 72],
+  ];
+  for (const [label, ring] of [
+    ["offPoleNorthSeam", offPoleNorthSeam],
+    ["offPoleSouthSeam", offPoleSouthSeam],
+    ["gridded1795", gridded1795],
+    ["gridded180", gridded180],
+    ["eezStepped", eezStepped],
+  ] as Array<[string, number[][]]>) {
+    t.deepEqual(
+      rewind(polygon([ring])),
+      polygon([ring]),
+      `${label} polar polygon preserved CCW`
+    );
+    t.deepEqual(
+      rewind(polygon([[...ring].reverse()])),
+      polygon([ring]),
+      `${label} CW polar polygon rewound to CCW`
+    );
+  }
+
+  // Subdivided-wall world mask preserved CCW
+  const worldSubdivWalls = [
+    [-180, -85],
+    [0, -85],
+    [180, -85],
+    [180, 0],
+    [180, 85],
+    [-180, 85],
+    [-180, 0],
+    [-180, -85],
+  ];
+  t.deepEqual(
+    rewind(polygon([worldSubdivWalls])),
+    polygon([worldSubdivWalls]),
+    "subdivided-wall world mask preserved CCW"
+  );
+  t.deepEqual(
+    rewind(polygon([[...worldSubdivWalls].reverse()])),
+    polygon([worldSubdivWalls]),
+    "subdivided-wall CW world mask rewound to CCW"
+  );
+
+  // Blocker 3 Repro #8: Holed world mask with valid RFC 7946 bbox [-180,-85,180,85] + CW Fiji hole
+  const worldMaskCCW = [
+    [-180, -85],
+    [180, -85],
+    [180, 85],
+    [-180, 85],
+    [-180, -85],
+  ];
+  const fijiCW = [
+    [175, -18],
+    [175, -16],
+    [-175, -16],
+    [-175, -18],
+    [175, -18],
+  ];
+  const fijiCCW = [...fijiCW].reverse();
+  const holedWorldBBox = polygon(
+    [worldMaskCCW, fijiCW],
+    {},
+    { bbox: [-180, -85, 180, 85] }
+  );
+  t.deepEqual(
+    rewind(holedWorldBBox),
+    holedWorldBBox,
+    "holed world mask with global bbox preserves CCW outer & CW Fiji AM hole"
+  );
+  t.deepEqual(
+    rewind(
+      polygon(
+        [[...worldMaskCCW].reverse(), fijiCCW],
+        {},
+        { bbox: [-180, -85, 180, 85] }
+      )
+    ),
+    holedWorldBBox,
+    "inverted holed world mask with global bbox fixed to CCW outer & CW Fiji hole"
+  );
+
+  // Blocker 3 Repro #9: Global MultiPolygon with bbox [-180,-85,180,85] + mainland + CCW Fiji island
+  const mainlandCCW = [
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+  ];
+  const globalMp = {
+    type: "MultiPolygon" as const,
+    bbox: [-180, -85, 180, 85] as [number, number, number, number],
+    coordinates: [[mainlandCCW], [fijiCCW]],
+  };
+  t.deepEqual(
+    rewind(globalMp),
+    globalMp,
+    "global MultiPolygon with full-360 bbox preserves CCW mainland & CCW Fiji"
+  );
+  t.deepEqual(
+    rewind({
+      ...globalMp,
+      coordinates: [[[...mainlandCCW].reverse()], [fijiCW]],
+    }),
+    globalMp,
+    "global MultiPolygon with full-360 bbox rewinds CW mainland & CW Fiji to CCW"
+  );
+
+  // Blocker 3 Repro #10: Global MultiLineString with bbox [-180,-85,180,85] + closed CCW Fiji ring
+  const globalMls = {
+    type: "MultiLineString" as const,
+    bbox: [-180, -85, 180, 85] as [number, number, number, number],
+    coordinates: [mainlandCCW, fijiCCW],
+  };
+  t.deepEqual(
+    rewind(globalMls),
+    {
+      ...globalMls,
+      coordinates: [[...mainlandCCW].reverse(), fijiCW],
+    },
+    "global MultiLineString with full-360 bbox rewinds closed CCW Fiji ring to CW"
+  );
+
+  // Blocker 3 Repro #11: Stale non-enclosing bbox [0,0,10,10] on CCW Fiji ring
+  const staleBBoxFiji = polygon([fijiCCW], {}, { bbox: [0, 0, 10, 10] });
+  t.deepEqual(
+    rewind(staleBBoxFiji),
+    staleBBoxFiji,
+    "stale non-enclosing bbox does not invert CCW Fiji polygon"
+  );
+
+  // Non-AM bbox [-180,-60,170,70] & invalid 6D minZ > maxZ bbox
+  const bpWestEdgeRing = [
+    [-180, -60],
+    [170, -60],
+    [170, 70],
+    [-180, 70],
+    [-180, -60],
+  ];
+  const bpWestEdge = polygon(
+    [bpWestEdgeRing],
+    {},
+    { bbox: [-180, -60, 170, 70] }
+  );
+  t.deepEqual(
+    rewind(bpWestEdge),
+    bpWestEdge,
+    "wide non-AM bbox [-180,-60,170,70] preserved CCW"
+  );
+  const bad6DFiji = polygon(
+    [fijiCCW],
+    {},
+    { bbox: [-175, -18, 500, 175, -16, 100] }
+  );
+  t.deepEqual(
+    rewind(bad6DFiji),
+    bad6DFiji,
+    "invalid 6D minZ > maxZ bbox ignored so CCW Fiji polygon stays CCW"
+  );
+
+  t.end();
+});
