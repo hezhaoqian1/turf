@@ -665,3 +665,260 @@ test("turf-polygonize -- validation, non-finite coords, -0, and no aliasing", (t
   t.equal(ring[0].length, 3, "3D Z coordinate preserved");
   t.end();
 });
+
+test("turf-polygonize -- nested GeometryCollection, DAG reuse, cycles, and deep nesting", (t) => {
+  const callPolygonize = (val: unknown) =>
+    polygonize(val as unknown as Parameters<typeof polygonize>[0]);
+
+  const wrapGC = (inner: unknown, depth: number): Record<string, unknown> => {
+    let cur: unknown = inner;
+    for (let i = 0; i < depth; i++) {
+      cur = { type: "GeometryCollection", geometries: [cur] };
+    }
+    return cur as Record<string, unknown>;
+  };
+
+  const outerGeom = lineString(squareCoords(0, 0, 10, 10)).geometry;
+  const innerGeom = lineString(squareCoords(2, 2, 8, 8)).geometry;
+  const extraGeom = lineString(squareCoords(20, 0, 25, 5)).geometry;
+
+  // Depth-3 GeometryCollection
+  const gc3 = callPolygonize(wrapGC(outerGeom, 3));
+  t.equal(gc3.features.length, 1, "depth-3 GeometryCollection yields 1 poly");
+  t.ok(
+    Math.abs(polygonArea2D(gc3.features[0]) - 100) < 1e-9,
+    "depth-3 GeometryCollection area is 100"
+  );
+
+  // Feature<GeometryCollection> at depth 3
+  const featGc3 = callPolygonize({
+    type: "Feature",
+    properties: {},
+    geometry: wrapGC(outerGeom, 3),
+  });
+  t.equal(
+    featGc3.features.length,
+    1,
+    "Feature<GeometryCollection> depth-3 yields 1 poly"
+  );
+
+  // FeatureCollection containing depth-3 GeometryCollections forming holed polygon
+  const fcGc3 = callPolygonize({
+    type: "FeatureCollection",
+    features: [
+      { type: "Feature", properties: {}, geometry: wrapGC(outerGeom, 3) },
+      { type: "Feature", properties: {}, geometry: wrapGC(innerGeom, 3) },
+    ],
+  });
+  t.equal(
+    fcGc3.features.length,
+    2,
+    "FeatureCollection with depth-3 GCs yields 2 polys"
+  );
+  t.deepEqual(
+    fcGc3.features.map((f) => f.geometry.coordinates.length - 1).sort(),
+    [0, 1],
+    "FeatureCollection depth-3 GCs attach hole cleanly"
+  );
+  const fcAreas = fcGc3.features.map(polygonArea2D).sort((a, b) => a - b);
+  t.ok(
+    Math.abs(fcAreas[0] - 36) < 1e-9 && Math.abs(fcAreas[1] - 64) < 1e-9,
+    "FeatureCollection depth-3 GC areas match 36 and 64"
+  );
+
+  // Depth-5 nested GeometryCollection with mixed LineString + MultiLineString
+  const depth5Mixed = callPolygonize({
+    type: "GeometryCollection",
+    geometries: [
+      wrapGC(outerGeom, 4),
+      wrapGC(
+        multiLineString([squareCoords(2, 2, 8, 8), squareCoords(20, 0, 25, 5)])
+          .geometry,
+        4
+      ),
+    ],
+  });
+  t.equal(
+    depth5Mixed.features.length,
+    3,
+    "depth-5 mixed LineString + MultiLineString GC yields 3 polys"
+  );
+  t.deepEqual(
+    depth5Mixed.features.map((f) => f.geometry.coordinates.length - 1).sort(),
+    [0, 0, 1],
+    "depth-5 mixed GC attaches inner hole cleanly"
+  );
+  const depth5Total = depth5Mixed.features.reduce(
+    (s, f) => s + polygonArea2D(f),
+    0
+  );
+  t.ok(
+    Math.abs(depth5Total - 125) < 1e-9,
+    "depth-5 mixed GC total area is 125"
+  );
+
+  // Empty nested GeometryCollections
+  t.equal(
+    callPolygonize(geometryCollection([])).features.length,
+    0,
+    "empty GeometryCollection yields 0 polys"
+  );
+  t.equal(
+    callPolygonize(wrapGC({ type: "GeometryCollection", geometries: [] }, 3))
+      .features.length,
+    0,
+    "depth-4 empty GeometryCollection yields 0 polys"
+  );
+
+  // Multi-branching nested GeometryCollection
+  const multiBranch = callPolygonize({
+    type: "GeometryCollection",
+    geometries: [
+      {
+        type: "GeometryCollection",
+        geometries: [
+          { type: "GeometryCollection", geometries: [outerGeom] },
+          { type: "GeometryCollection", geometries: [innerGeom] },
+        ],
+      },
+      {
+        type: "GeometryCollection",
+        geometries: [{ type: "GeometryCollection", geometries: [extraGeom] }],
+      },
+    ],
+  });
+  t.equal(
+    multiBranch.features.length,
+    3,
+    "multi-branching nested GC yields 3 polys"
+  );
+  t.deepEqual(
+    multiBranch.features.map((f) => f.geometry.coordinates.length - 1).sort(),
+    [0, 0, 1],
+    "multi-branching nested GC preserves hole attachment"
+  );
+
+  // DAG reuse of GeometryCollection (siblings, diamond DAG, across features)
+  const sharedGc = {
+    type: "GeometryCollection",
+    geometries: [{ type: "GeometryCollection", geometries: [outerGeom] }],
+  };
+  const siblingDag = callPolygonize({
+    type: "GeometryCollection",
+    geometries: [sharedGc, sharedGc],
+  });
+  t.equal(siblingDag.features.length, 1, "sibling DAG GC yields 1 poly");
+
+  let diamond: Record<string, unknown> = {
+    type: "GeometryCollection",
+    geometries: [outerGeom],
+  };
+  for (let i = 0; i < 40; i++) {
+    diamond = { type: "GeometryCollection", geometries: [diamond, diamond] };
+  }
+  const diamondOut = callPolygonize(diamond);
+  t.equal(
+    diamondOut.features.length,
+    1,
+    "40-level diamond DAG GC yields 1 poly without exponential blowup"
+  );
+
+  const fcDag = callPolygonize({
+    type: "FeatureCollection",
+    features: [
+      { type: "Feature", properties: {}, geometry: sharedGc },
+      { type: "Feature", properties: {}, geometry: sharedGc },
+    ],
+  });
+  t.equal(
+    fcDag.features.length,
+    1,
+    "shared GC across features in FeatureCollection yields 1 poly"
+  );
+
+  // Circular GeometryCollection references throw clean Error (not RangeError/TypeError)
+  const selfCycle: { type: string; geometries: unknown[] } = {
+    type: "GeometryCollection",
+    geometries: [],
+  };
+  selfCycle.geometries.push(selfCycle);
+
+  const cycleA: { type: string; geometries: unknown[] } = {
+    type: "GeometryCollection",
+    geometries: [],
+  };
+  const cycleB: { type: string; geometries: unknown[] } = {
+    type: "GeometryCollection",
+    geometries: [cycleA],
+  };
+  cycleA.geometries.push(cycleB);
+
+  for (const cyclic of [
+    selfCycle,
+    cycleA,
+    { type: "Feature", properties: {}, geometry: selfCycle },
+    {
+      type: "FeatureCollection",
+      features: [{ type: "Feature", properties: {}, geometry: cycleA }],
+    },
+  ]) {
+    let caught: unknown;
+    try {
+      callPolygonize(cyclic);
+    } catch (e) {
+      caught = e;
+    }
+    t.ok(
+      caught instanceof Error &&
+        !(caught instanceof RangeError) &&
+        !(caught instanceof TypeError) &&
+        /circular/i.test(caught.message),
+      "cyclic GeometryCollection throws clean circular-reference Error"
+    );
+  }
+
+  // Deeply nested GeometryCollection (depth 500 & depth 5000) without stack overflow
+  const gc500 = callPolygonize(wrapGC(outerGeom, 500));
+  t.equal(gc500.features.length, 1, "depth-500 nested GC yields 1 poly");
+  const gc5000 = callPolygonize(wrapGC(outerGeom, 5000));
+  t.equal(
+    gc5000.features.length,
+    1,
+    "depth-5000 nested GC yields 1 poly without stack overflow"
+  );
+
+  // Invalid geometries & coords nested at depth 3 throw clean Error (not TypeError)
+  const sparseGeoms: unknown[] = [outerGeom, innerGeom];
+  delete sparseGeoms[1];
+  for (const badNested of [
+    wrapGC(point([0, 0]).geometry, 3),
+    wrapGC(null, 3),
+    wrapGC({ type: "GeometryCollection", geometries: null }, 3),
+    wrapGC({ type: "GeometryCollection", geometries: sparseGeoms }, 2),
+    wrapGC(
+      {
+        type: "LineString",
+        coordinates: [
+          [0, 0],
+          [NaN, 0],
+          [1, 1],
+          [0, 0],
+        ],
+      },
+      3
+    ),
+  ]) {
+    let caught: unknown;
+    try {
+      callPolygonize(badNested);
+    } catch (e) {
+      caught = e;
+    }
+    t.ok(
+      caught instanceof Error && !(caught instanceof TypeError),
+      "malformed depth-3 GeometryCollection throws clean Error (not TypeError)"
+    );
+  }
+
+  t.end();
+});

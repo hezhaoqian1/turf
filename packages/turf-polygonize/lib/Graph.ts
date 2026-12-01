@@ -2,8 +2,6 @@ import { Node } from "./Node.js";
 import { Edge } from "./Edge.js";
 import { EdgeRing } from "./EdgeRing.js";
 import { coordinatesEqual } from "./util.js";
-import { flattenEach } from "@turf/meta";
-import { featureOf } from "@turf/invariant";
 import {
   FeatureCollection,
   LineString,
@@ -33,51 +31,93 @@ function validateAndNormalizeCoord(coord: unknown): number[] {
   return out;
 }
 
-function validateGeometry(geometry: unknown): void {
-  if (!isRecord(geometry)) {
-    throw new Error(
-      "Invalid input to Graph::fromGeoJson, Feature with geometry required"
-    );
-  }
-  const type = geometry.type;
-  if (type === "LineString") {
-    if (!Array.isArray(geometry.coordinates)) {
-      throw new Error("Invalid LineString: coordinates must be an array");
-    }
-    return;
-  }
-  if (type === "MultiLineString") {
-    const coords = geometry.coordinates;
-    if (!Array.isArray(coords)) {
-      throw new Error("Invalid MultiLineString: coordinates must be an array");
-    }
-    for (let i = 0; i < coords.length; i++) {
-      if (!(i in coords) || !Array.isArray(coords[i])) {
-        throw new Error("Invalid MultiLineString: each line must be an array");
+function validateGeometry(
+  geometry: unknown,
+  lines: unknown[][],
+  visited: Set<Record<string, unknown>>
+): void {
+  const ancestors = new Set<Record<string, unknown>>();
+  const stack: Array<{
+    container: Record<string, unknown>;
+    geometries: unknown[];
+    index: number;
+  }> = [];
+
+  let current: unknown = geometry;
+  let hasCurrent = true;
+
+  while (hasCurrent || stack.length > 0) {
+    if (!hasCurrent) {
+      const frame = stack[stack.length - 1];
+      if (frame.index >= frame.geometries.length) {
+        stack.pop();
+        ancestors.delete(frame.container);
+        visited.add(frame.container);
+        continue;
       }
-    }
-    return;
-  }
-  if (type === "GeometryCollection") {
-    const geometries = geometry.geometries;
-    if (!Array.isArray(geometries)) {
-      throw new Error(
-        "Invalid GeometryCollection: geometries must be an array"
-      );
-    }
-    for (let i = 0; i < geometries.length; i++) {
-      if (!(i in geometries)) {
+      const i = frame.index++;
+      if (!(i in frame.geometries)) {
         throw new Error(
           "Invalid GeometryCollection: geometries must not contain empty slots"
         );
       }
-      validateGeometry(geometries[i]);
+      current = frame.geometries[i];
     }
-    return;
+    hasCurrent = false;
+
+    if (!isRecord(current)) {
+      throw new Error(
+        "Invalid input to Graph::fromGeoJson, Feature with geometry required"
+      );
+    }
+    const type = current.type;
+    if (type === "LineString") {
+      if (!Array.isArray(current.coordinates)) {
+        throw new Error("Invalid LineString: coordinates must be an array");
+      }
+      lines.push(current.coordinates);
+      continue;
+    }
+    if (type === "MultiLineString") {
+      const coords = current.coordinates;
+      if (!Array.isArray(coords)) {
+        throw new Error(
+          "Invalid MultiLineString: coordinates must be an array"
+        );
+      }
+      for (let i = 0; i < coords.length; i++) {
+        if (!(i in coords) || !Array.isArray(coords[i])) {
+          throw new Error(
+            "Invalid MultiLineString: each line must be an array"
+          );
+        }
+        lines.push(coords[i]);
+      }
+      continue;
+    }
+    if (type === "GeometryCollection") {
+      if (ancestors.has(current)) {
+        throw new Error(
+          "Invalid GeometryCollection: circular reference detected"
+        );
+      }
+      if (visited.has(current)) {
+        continue;
+      }
+      const geometries = current.geometries;
+      if (!Array.isArray(geometries)) {
+        throw new Error(
+          "Invalid GeometryCollection: geometries must be an array"
+        );
+      }
+      ancestors.add(current);
+      stack.push({ container: current, geometries, index: 0 });
+      continue;
+    }
+    throw new Error(
+      `Invalid input to Graph::fromGeoJson: must be a LineString, given ${String(type)}`
+    );
   }
-  throw new Error(
-    `Invalid input to Graph::fromGeoJson: must be a LineString, given ${String(type)}`
-  );
 }
 
 /**
@@ -86,7 +126,7 @@ function validateGeometry(geometry: unknown): void {
  * @param {GeoJSON} geoJson - input geoJson.
  * @throws {Error} if geoJson is invalid.
  */
-function validateGeoJson(geoJson: unknown): void {
+function validateGeoJson(geoJson: unknown): unknown[][] {
   if (!isRecord(geoJson)) throw new Error("No geojson passed");
 
   const type = geoJson.type;
@@ -101,6 +141,9 @@ function validateGeoJson(geoJson: unknown): void {
       `Invalid input type '${String(type)}'. Geojson must be FeatureCollection, GeometryCollection, LineString, MultiLineString or Feature`
     );
   }
+
+  const lines: unknown[][] = [];
+  const visited = new Set<Record<string, unknown>>();
 
   if (type === "FeatureCollection") {
     const features = geoJson.features;
@@ -118,17 +161,18 @@ function validateGeoJson(geoJson: unknown): void {
           "Invalid input to Graph::fromGeoJson, Feature with geometry required"
         );
       }
-      validateGeometry(features[i].geometry);
+      validateGeometry(features[i].geometry, lines, visited);
     }
-    return;
+    return lines;
   }
 
   if (type === "Feature") {
-    validateGeometry(geoJson.geometry);
-    return;
+    validateGeometry(geoJson.geometry, lines, visited);
+    return lines;
   }
 
-  validateGeometry(geoJson);
+  validateGeometry(geoJson, lines, visited);
+  return lines;
 }
 
 /**
@@ -159,13 +203,12 @@ class Graph {
       | MultiLineString
       | Feature<LineString | MultiLineString>
   ) {
-    validateGeoJson(geoJson);
+    const lines = validateGeoJson(geoJson);
 
     const graph = new Graph();
-    flattenEach(geoJson, (feature) => {
-      featureOf(feature, "LineString", "Graph::fromGeoJson");
+    for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
       // When a LineString is formed by many segments, split them
-      const coords = feature.geometry.coordinates;
+      const coords = lines[lineIdx];
       let prev: number[] | undefined;
       for (let i = 0; i < coords.length; i++) {
         if (!(i in coords)) {
@@ -180,7 +223,7 @@ class Graph {
         }
         prev = cur;
       }
-    });
+    }
 
     return graph;
   }
