@@ -128,6 +128,12 @@ function collect(
     rtree.load(treeItems);
   }
 
+  const fcParsedBBox = hasPoints ? parseBBox2D(polygons.bbox) : null;
+  const fcAmBBox: BBox2D | null =
+    fcParsedBBox !== null && fcParsedBBox[0] > fcParsedBBox[2]
+      ? fcParsedBBox
+      : null;
+
   for (let i = 0; i < polygons.features.length; i++) {
     const poly = polygons.features[i];
     if (!poly || typeof poly !== "object") {
@@ -137,9 +143,21 @@ function collect(
       poly.properties = {};
     }
     const values: unknown[] = [];
-    if (hasPoints && poly.geometry) {
-      const queries = getSearchBBoxes(poly);
+    const geom = poly.geometry;
+    if (hasPoints && geom && typeof geom === "object") {
+      const ownBBox = parseBBox2D(geom.bbox) ?? parseBBox2D(poly.bbox);
+      const effectiveBBox = ownBBox ?? fcAmBBox;
+      const queries = getSearchBBoxes(poly, effectiveBBox);
       if (queries.length > 0) {
+        const evalPoly: Feature<Polygon | MultiPolygon> =
+          ownBBox === null && fcAmBBox !== null
+            ? {
+                type: "Feature",
+                properties: null,
+                geometry: geom,
+                bbox: fcAmBBox,
+              }
+            : poly;
         const matched: Entry[] = [];
         let ordered = true;
         let lastIndex = -1;
@@ -147,7 +165,7 @@ function collect(
           const potentialPoints = rtree.search(queries[q]);
           for (let j = 0; j < potentialPoints.length; j++) {
             const pt = potentialPoints[j];
-            if (booleanPointInPolygon([pt.minX, pt.minY], poly)) {
+            if (booleanPointInPolygon([pt.minX, pt.minY], evalPoly)) {
               if (pt.index < lastIndex) {
                 ordered = false;
               }
@@ -346,13 +364,15 @@ function checkAntimeridianFit(
   return allFit ? "am" : "planar";
 }
 
-function getSearchBBoxes(poly: Feature<Polygon | MultiPolygon>): BBoxQuery[] {
+function getSearchBBoxes(
+  poly: Feature<Polygon | MultiPolygon>,
+  parsedBBox: BBox2D | null
+): BBoxQuery[] {
   const geom: Polygon | MultiPolygon | null | undefined = poly.geometry;
   if (!geom || typeof geom !== "object") {
     return [];
   }
 
-  const parsedBBox = parseBBox2D(geom.bbox) ?? parseBBox2D(poly.bbox);
   if (parsedBBox !== null) {
     const minX = parsedBBox[0];
     const minY = parsedBBox[1];

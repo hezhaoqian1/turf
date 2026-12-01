@@ -526,3 +526,346 @@ test("turf collect -- prototype safety on inProperty and outProperty (COL-4)", (
 
   t.end();
 });
+
+test("turf collect -- FeatureCollection.bbox antimeridian inheritance, precedence, and immutability (C95-F1)", (t) => {
+  const amCoords = [
+    [
+      [170, -10],
+      [-170, -10],
+      [-170, 10],
+      [170, 10],
+      [170, -10],
+    ],
+  ];
+  const pts = featureCollection([
+    point([175, 0], { v: "east" }),
+    point([-175, 0], { v: "west" }),
+    point([180, 0], { v: "seam" }),
+    point([-180, 0], { v: "seam_neg" }),
+    point([185, 0], { v: "over180" }),
+    point([-185, 0], { v: "under_neg180" }),
+    point([0, 0], { v: "pm" }),
+    point([5, 5], { v: "planar_5_5" }),
+    point([5, 25], { v: "planar_5_25" }),
+  ]);
+
+  // 4D AM FeatureCollection.bbox inherited by child without bbox; no child mutation; in-place FC return
+  const amChild4d = polygon(amCoords);
+  const fc4d = featureCollection([amChild4d], { bbox: [170, -10, -170, 10] });
+  const r4d = collect(fc4d, pts, "v", "vals");
+  t.equal(r4d, fc4d);
+  t.deepEqual(r4d.features[0].properties?.vals, [
+    "east",
+    "west",
+    "seam",
+    "seam_neg",
+    "over180",
+    "under_neg180",
+  ]);
+  t.equal("bbox" in amChild4d, false);
+  t.equal("bbox" in amChild4d.geometry, false);
+
+  // 6D AM FeatureCollection.bbox
+  const amChild6d = polygon(amCoords);
+  const fc6d = featureCollection([amChild6d], {
+    bbox: [170, -10, -50, -170, 10, 500],
+  });
+  const r6d = collect(fc6d, pts, "v", "vals");
+  t.deepEqual(r6d.features[0].properties?.vals, [
+    "east",
+    "west",
+    "seam",
+    "seam_neg",
+    "over180",
+    "under_neg180",
+  ]);
+  t.equal("bbox" in amChild6d, false);
+
+  // Holed AM polygons (CCW outer/CW hole and CW outer/CCW hole) with 4D and 6D FC.bbox
+  const ccwHoledCoords = [
+    [
+      [170, -10],
+      [-170, -10],
+      [-170, 10],
+      [170, 10],
+      [170, -10],
+    ],
+    [
+      [176, -4],
+      [176, 4],
+      [-176, 4],
+      [-176, -4],
+      [176, -4],
+    ],
+  ];
+  const cwHoledCoords = [
+    [
+      [170, -10],
+      [170, 10],
+      [-170, 10],
+      [-170, -10],
+      [170, -10],
+    ],
+    [
+      [176, -4],
+      [-176, -4],
+      [-176, 4],
+      [176, 4],
+      [176, -4],
+    ],
+  ];
+  const holedPts = featureCollection([
+    point([172, 0], { v: "solid_east" }),
+    point([-172, 0], { v: "solid_west" }),
+    point([180, 0], { v: "in_hole_seam" }),
+    point([178, 0], { v: "in_hole_east" }),
+    point([176, 0], { v: "hole_boundary" }),
+    point([0, 0], { v: "outside" }),
+  ]);
+  const rHoled4d = collect(
+    featureCollection([polygon(ccwHoledCoords), polygon(cwHoledCoords)], {
+      bbox: [170, -10, -170, 10],
+    }),
+    holedPts,
+    "v",
+    "vals"
+  );
+  t.deepEqual(rHoled4d.features[0].properties?.vals, [
+    "solid_east",
+    "solid_west",
+    "hole_boundary",
+  ]);
+  t.deepEqual(rHoled4d.features[1].properties?.vals, [
+    "solid_east",
+    "solid_west",
+    "hole_boundary",
+  ]);
+  const rHoled6d = collect(
+    featureCollection([polygon(ccwHoledCoords), polygon(cwHoledCoords)], {
+      bbox: [170, -10, 0, -170, 10, 200],
+    }),
+    holedPts,
+    "v",
+    "vals"
+  );
+  t.deepEqual(rHoled6d.features[0].properties?.vals, [
+    "solid_east",
+    "solid_west",
+    "hole_boundary",
+  ]);
+  t.deepEqual(rHoled6d.features[1].properties?.vals, [
+    "solid_east",
+    "solid_west",
+    "hole_boundary",
+  ]);
+
+  // Split AM MultiPolygon meeting at +/-180 seam with AM FC.bbox (no child bbox)
+  type PolyFeat = Parameters<typeof collect>[0]["features"][number];
+  const amMPNoBBox = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "MultiPolygon",
+      coordinates: [
+        [
+          [
+            [170, -10],
+            [180, -10],
+            [180, 10],
+            [170, 10],
+            [170, -10],
+          ],
+        ],
+        [
+          [
+            [-180, -10],
+            [-170, -10],
+            [-170, 10],
+            [-180, 10],
+            [-180, -10],
+          ],
+        ],
+      ],
+    },
+  } as unknown as PolyFeat;
+  const rMpFc = collect(
+    featureCollection([amMPNoBBox], { bbox: [170, -10, -170, 10] }),
+    pts,
+    "v",
+    "vals"
+  );
+  t.deepEqual(rMpFc.features[0].properties?.vals, [
+    "east",
+    "west",
+    "seam",
+    "seam_neg",
+    "over180",
+    "under_neg180",
+  ]);
+  t.equal("bbox" in amMPNoBBox, false);
+
+  // Mixed FeatureCollection under AM FC.bbox: AM child, planar siblings, and innermost bbox precedence
+  const mixedAm = polygon(amCoords);
+  const mixedPlanarNoBBox = polygon([
+    [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+      [0, 0],
+    ],
+  ]);
+  const mixedPlanarHighY = polygon([
+    [
+      [0, 20],
+      [10, 20],
+      [10, 30],
+      [0, 30],
+      [0, 20],
+    ],
+  ]);
+  const mixedEastPlanarFeatBBox = polygon(
+    [
+      [
+        [172, -5],
+        [178, -5],
+        [178, 5],
+        [172, 5],
+        [172, -5],
+      ],
+    ],
+    {},
+    { bbox: [172, -5, 178, 5] }
+  );
+  const mixedEastGeomWins = polygon(
+    [
+      [
+        [172, -5],
+        [178, -5],
+        [178, 5],
+        [172, 5],
+        [172, -5],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  mixedEastGeomWins.geometry.bbox = [172, -5, 178, 5];
+
+  const rMixed = collect(
+    featureCollection(
+      [
+        mixedAm,
+        mixedPlanarNoBBox,
+        mixedPlanarHighY,
+        mixedEastPlanarFeatBBox,
+        mixedEastGeomWins,
+      ],
+      { bbox: [170, -10, -170, 10] }
+    ),
+    pts,
+    "v",
+    "vals"
+  );
+  t.deepEqual(rMixed.features[0].properties?.vals, [
+    "east",
+    "west",
+    "seam",
+    "seam_neg",
+    "over180",
+    "under_neg180",
+  ]);
+  t.deepEqual(rMixed.features[1].properties?.vals, ["pm", "planar_5_5"]);
+  t.deepEqual(rMixed.features[2].properties?.vals, ["planar_5_25"]);
+  // Child's own valid planar Feature.bbox and Geometry.bbox win over AM FC.bbox (exclude wrapped -185)
+  t.deepEqual(rMixed.features[3].properties?.vals, ["east"]);
+  t.deepEqual(rMixed.features[4].properties?.vals, ["east"]);
+  t.equal("bbox" in mixedAm, false);
+  t.equal("bbox" in mixedPlanarNoBBox, false);
+
+  // Invalid child Feature.bbox or Geometry.bbox falls back cleanly to valid AM FC.bbox without mutation
+  const badChildFeatBBox = polygon(amCoords, {}, { bbox: [NaN, 0, 10, 10] });
+  const badChildGeomBBox = polygon(amCoords);
+  badChildGeomBBox.geometry.bbox = [200, -10, -200, 10];
+  const rBadChild = collect(
+    featureCollection([badChildFeatBBox, badChildGeomBBox], {
+      bbox: [170, -10, -170, 10],
+    }),
+    pts,
+    "v",
+    "vals"
+  );
+  t.deepEqual(rBadChild.features[0].properties?.vals, [
+    "east",
+    "west",
+    "seam",
+    "seam_neg",
+    "over180",
+    "under_neg180",
+  ]);
+  t.deepEqual(rBadChild.features[1].properties?.vals, [
+    "east",
+    "west",
+    "seam",
+    "seam_neg",
+    "over180",
+    "under_neg180",
+  ]);
+  t.equal(Number.isNaN(badChildFeatBBox.bbox?.[0]), true);
+  t.deepEqual(badChildGeomBBox.geometry.bbox, [200, -10, -200, 10]);
+
+  // Planar FeatureCollection.bbox (even stale/disjoint) is NEVER inherited onto child polygons
+  const rStalePlanarFc = collect(
+    featureCollection(
+      [
+        polygon([
+          [
+            [0, 0],
+            [10, 0],
+            [10, 10],
+            [0, 10],
+            [0, 0],
+          ],
+        ]),
+      ],
+      { bbox: [50, 50, 60, 60] }
+    ),
+    pts,
+    "v",
+    "vals"
+  );
+  t.deepEqual(rStalePlanarFc.features[0].properties?.vals, [
+    "pm",
+    "planar_5_5",
+  ]);
+
+  // Invalid AM FeatureCollection.bbox is ignored cleanly
+  const rInvalidFc = collect(
+    featureCollection([polygon(amCoords)], { bbox: [200, -10, -200, 10] }),
+    pts,
+    "v",
+    "vals"
+  );
+  t.deepEqual(rInvalidFc.features[0].properties?.vals, ["pm", "planar_5_5"]);
+
+  // Frozen child polygon feature/geometry (mutable properties) succeeds without mutation
+  const frozenChild = polygon(amCoords, {});
+  Object.freeze(frozenChild.geometry);
+  Object.freeze(frozenChild);
+  const rFrozen = collect(
+    featureCollection([frozenChild], { bbox: [170, -10, -170, 10] }),
+    pts,
+    "v",
+    "vals"
+  );
+  t.deepEqual(rFrozen.features[0].properties?.vals, [
+    "east",
+    "west",
+    "seam",
+    "seam_neg",
+    "over180",
+    "under_neg180",
+  ]);
+
+  t.end();
+});
