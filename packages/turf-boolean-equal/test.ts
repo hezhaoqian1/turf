@@ -127,3 +127,1100 @@ test("turf-boolean-equal -- throws", (t) => {
   );
   t.end();
 });
+
+import fs from "fs";
+import type { Feature, Geometry } from "geojson";
+import {
+  degreesToRadians,
+  feature,
+  geometryCollection,
+  lengthToRadians,
+  multiLineString,
+  multiPoint,
+  multiPolygon,
+  radiansToDegrees,
+} from "@turf/helpers";
+
+const equalRaw = equal as unknown as (
+  f1: unknown,
+  f2: unknown,
+  opts?: unknown
+) => boolean;
+
+function deepFreeze<T>(obj: T): T {
+  if (obj !== null && typeof obj === "object") {
+    Object.freeze(obj);
+    for (const val of Object.values(obj as Record<string, unknown>)) {
+      deepFreeze(val);
+    }
+  }
+  return obj;
+}
+
+test("turf-boolean-equal -- explicit upstream fixture verification (Windows-safe)", (t) => {
+  const trueDir = path.join(__dirname, "test", "true");
+  const falseDir = path.join(__dirname, "test", "false");
+  const trueFiles = fs
+    .readdirSync(trueDir)
+    .filter((f) => f.endsWith(".geojson"))
+    .sort();
+  const falseFiles = fs
+    .readdirSync(falseDir)
+    .filter((f) => f.endsWith(".geojson"))
+    .sort();
+
+  t.equal(trueFiles.length, 12, "all 12 true fixtures discovered");
+  t.equal(falseFiles.length, 7, "all 7 false fixtures discovered");
+
+  for (const file of trueFiles) {
+    const geojson = loadJsonFileSync<{
+      features: [Feature, Feature];
+      properties?: { precision?: number };
+    }>(path.join(trueDir, file));
+    const [f1, f2] = geojson.features;
+    const opts = geojson.properties;
+    t.true(equal(f1, f2, opts), "[true-fs] " + file);
+    t.true(equal(f2, f1, opts), "[true-fs-sym] " + file);
+    t.true(equal(f1, f1, opts), "[true-fs-refl1] " + file);
+    t.true(equal(f2, f2, opts), "[true-fs-refl2] " + file);
+  }
+
+  for (const file of falseFiles) {
+    const geojson = loadJsonFileSync<{
+      features: [Feature, Feature];
+      properties?: { precision?: number };
+    }>(path.join(falseDir, file));
+    const [f1, f2] = geojson.features;
+    const opts = geojson.properties;
+    t.false(equal(f1, f2, opts), "[false-fs] " + file);
+    t.false(equal(f2, f1, opts), "[false-fs-sym] " + file);
+    t.true(equal(f1, f1, opts), "[false-fs-refl1] " + file);
+    t.true(equal(f2, f2, opts), "[false-fs-refl2] " + file);
+  }
+  t.end();
+});
+
+test("turf-boolean-equal -- EQUAL-1 closed LineString and MultiLineString rotation/reversal", (t) => {
+  const ring = lineString([
+    [0, 0],
+    [1, 0],
+    [1, 1],
+    [0, 0],
+  ]);
+  const ringRev = lineString([
+    [0, 0],
+    [1, 1],
+    [1, 0],
+    [0, 0],
+  ]);
+  const ringRot = lineString([
+    [1, 0],
+    [1, 1],
+    [0, 0],
+    [1, 0],
+  ]);
+  const ringRevRot = lineString([
+    [1, 0],
+    [0, 0],
+    [1, 1],
+    [1, 0],
+  ]);
+  const ringOther = lineString([
+    [0, 0],
+    [2, 0],
+    [1, 1],
+    [0, 0],
+  ]);
+
+  t.true(equal(ring, ringRev), "reversed closed LineString");
+  t.true(equal(ringRev, ring), "reversed closed LineString (sym)");
+  t.true(equal(ring, ringRot), "rotated closed LineString");
+  t.true(equal(ringRot, ring), "rotated closed LineString (sym)");
+  t.true(equal(ring, ringRevRot), "reversed & rotated closed LineString");
+  t.true(equal(ringRevRot, ring), "reversed & rotated closed LineString (sym)");
+  t.false(equal(ring, ringOther), "distinct closed LineString");
+
+  const mls1 = multiLineString([
+    [
+      [0, 0],
+      [1, 0],
+      [1, 1],
+      [0, 0],
+    ],
+    [
+      [10, 10],
+      [12, 10],
+    ],
+  ]);
+  const mls2 = multiLineString([
+    [
+      [12, 10],
+      [10, 10],
+    ],
+    [
+      [1, 0],
+      [0, 0],
+      [1, 1],
+      [1, 0],
+    ],
+  ]);
+  t.true(
+    equal(mls1, mls2),
+    "MultiLineString with closed rotated/reversed ring"
+  );
+  t.true(equal(mls2, mls1), "MultiLineString symmetry");
+
+  const closedSeam = lineString([
+    [5, 0],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+    [5, 0],
+  ]);
+  const closedClean = lineString([
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+  ]);
+  t.true(equal(closedSeam, closedClean), "closed LineString collinear seam");
+  t.true(
+    equal(closedSeam, closedClean, { precision: Infinity }),
+    "closed LineString exact collinear seam at precision Infinity"
+  );
+  t.end();
+});
+
+test("turf-boolean-equal -- EQUAL-2 1-to-1 bipartite matching and symmetry", (t) => {
+  const outer = [
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+  ];
+  const outerCWRot = [
+    [10, 10],
+    [10, 0],
+    [0, 0],
+    [0, 10],
+    [10, 10],
+  ];
+  const h1 = [
+    [1, 1],
+    [1, 3],
+    [3, 3],
+    [3, 1],
+    [1, 1],
+  ];
+  const h1Close = [
+    [1, 1],
+    [1, 3],
+    [3, 3],
+    [3 + 1e-7, 1],
+    [1, 1],
+  ];
+  const h1Rot = [
+    [3, 3],
+    [3, 1],
+    [1, 1],
+    [1, 3],
+    [3, 3],
+  ];
+  const h2 = [
+    [5, 5],
+    [5, 8],
+    [8, 8],
+    [8, 5],
+    [5, 5],
+  ];
+  const h2Rot = [
+    [8, 8],
+    [8, 5],
+    [5, 5],
+    [5, 8],
+    [8, 8],
+  ];
+
+  t.true(
+    equal(polygon([outer, h1, h2]), polygon([outerCWRot, h2Rot, h1Rot])),
+    "polygon with permuted rotated/reversed holes"
+  );
+  t.false(
+    equal(polygon([outer, h1]), polygon([h1, outer])),
+    "swapped exterior ring and hole"
+  );
+  t.false(
+    equal(polygon([outer, h1, h1]), polygon([outer, h1, h2])),
+    "polygon [O, H1, H1] vs [O, H1, H2] AB"
+  );
+  t.false(
+    equal(polygon([outer, h1, h2]), polygon([outer, h1, h1])),
+    "polygon [O, H1, H1] vs [O, H1, H2] BA"
+  );
+  t.false(
+    equal(polygon([outer, h1, h1Close]), polygon([outer, h1, h2])),
+    "polygon [O, H1, H1+1e-7] vs [O, H1, H2] AB"
+  );
+  t.false(
+    equal(polygon([outer, h1, h2]), polygon([outer, h1, h1Close])),
+    "polygon [O, H1, H1+1e-7] vs [O, H1, H2] BA"
+  );
+
+  // MultiPoint bijection & Kuhn augmenting-path re-routing
+  const mpA = multiPoint([
+    [0, 0],
+    [0, 1e-7],
+  ]);
+  const mpB = multiPoint([
+    [0, 0],
+    [100, 100],
+  ]);
+  t.false(equal(mpA, mpB), "MultiPoint near-dup vs distinct AB");
+  t.false(equal(mpB, mpA), "MultiPoint near-dup vs distinct BA");
+
+  const mpAug1 = multiPoint([
+    [0, 0],
+    [0, 8e-7],
+  ]);
+  const mpAug2 = multiPoint([
+    [0, 0],
+    [0, -8e-7],
+  ]);
+  t.true(equal(mpAug1, mpAug2), "MultiPoint augmenting-path match AB");
+  t.true(equal(mpAug2, mpAug1), "MultiPoint augmenting-path match BA");
+
+  // MultiLineString & MultiPolygon bijection
+  const mlsDup = multiLineString([
+    [
+      [0, 0],
+      [1, 1],
+    ],
+    [
+      [0, 0],
+      [1, 1],
+    ],
+  ]);
+  const mlsDiff = multiLineString([
+    [
+      [0, 0],
+      [1, 1],
+    ],
+    [
+      [10, 10],
+      [20, 20],
+    ],
+  ]);
+  t.false(equal(mlsDup, mlsDiff), "MultiLineString [L1,L1] vs [L1,L2] AB");
+  t.false(equal(mlsDiff, mlsDup), "MultiLineString [L1,L1] vs [L1,L2] BA");
+
+  const sq2 = [
+    [20, 20],
+    [30, 20],
+    [30, 30],
+    [20, 30],
+    [20, 20],
+  ];
+  const mpPolyDup = multiPolygon([[outer], [outer]]);
+  const mpPolyDiff = multiPolygon([[outer], [sq2]]);
+  t.false(equal(mpPolyDup, mpPolyDiff), "MultiPolygon [P1,P1] vs [P1,P2] AB");
+  t.false(equal(mpPolyDiff, mpPolyDup), "MultiPolygon [P1,P1] vs [P1,P2] BA");
+
+  t.end();
+});
+
+test("turf-boolean-equal -- EQUAL-3 all candidate starts and near-closed lines", (t) => {
+  const pA = polygon([
+    [
+      [0, 0],
+      [1e-7, 2e-7],
+      [5, 0],
+      [5, 5],
+      [0, 5],
+      [2e-7, 1e-7],
+      [0, 0],
+    ],
+  ]);
+  const pB = polygon([
+    [
+      [0, 0],
+      [2e-7, 1e-7],
+      [0, 5],
+      [5, 5],
+      [5, 0],
+      [1e-7, 2e-7],
+      [0, 0],
+    ],
+  ]);
+  t.true(equal(pA, pB), "reversed polygon with p[1] ~ p[n-2] AB");
+  t.true(equal(pB, pA), "reversed polygon with p[1] ~ p[n-2] BA");
+
+  const openNear1 = lineString([
+    [0, 0],
+    [5, 0],
+    [5, 5],
+    [1e-7, 1e-7],
+  ]);
+  const openNear2 = lineString([
+    [1e-7, 1e-7],
+    [5, 5],
+    [5, 0],
+    [0, 0],
+  ]);
+  t.true(equal(openNear1, openNear2), "reversed near-closed LineString AB");
+  t.true(equal(openNear2, openNear1), "reversed near-closed LineString BA");
+
+  const rA = polygon([
+    [
+      [0, 0],
+      [5, 0],
+      [5, 5],
+      [1e-7, 1e-7],
+      [0, 5],
+      [0, 0],
+    ],
+  ]);
+  const rB = polygon([
+    [
+      [5, 0],
+      [5, 5],
+      [1e-7, 1e-7],
+      [0, 5],
+      [0, 0],
+      [5, 0],
+    ],
+  ]);
+  t.true(equal(rA, rB), "rotated polygon with 2 near-start vertices AB");
+  t.true(equal(rB, rA), "rotated polygon with 2 near-start vertices BA");
+
+  const qA = polygon([
+    [
+      [0, 0],
+      [2, 0],
+      [1, 1],
+      [2, 2],
+      [0, 2],
+      [1, 1],
+      [0, 0],
+    ],
+  ]);
+  const qB = polygon([
+    [
+      [1, 1],
+      [0, 0],
+      [2, 0],
+      [1, 1],
+      [2, 2],
+      [0, 2],
+      [1, 1],
+    ],
+  ]);
+  t.true(equal(qA, qB), "pinched ring rotated AB");
+  t.true(equal(qB, qA), "pinched ring rotated BA");
+  t.end();
+});
+
+test("turf-boolean-equal -- EQUAL-4 precision Infinity, 325, 0, NaN, and boundaries", (t) => {
+  const p = point([1, 2]);
+  t.true(equal(p, p, { precision: Infinity }), "precision Infinity reflexive");
+  t.true(equal(p, p, { precision: 325 }), "precision 325 reflexive");
+  t.false(
+    equal(point([1, 2]), point([1 + 1e-15, 2]), { precision: Infinity }),
+    "precision Infinity strict"
+  );
+  t.false(
+    equal(point([1, 2]), point([1 + 1e-15, 2]), { precision: 325 }),
+    "precision 325 strict"
+  );
+  t.true(
+    equal(point([-0, -0]), point([0, 0]), { precision: Infinity }),
+    "-0 equals +0 at precision Infinity"
+  );
+  t.true(
+    equal(point([0, 0]), point([0.9, 0.9]), { precision: 0 }),
+    "precision 0 accepts < 1"
+  );
+  t.false(
+    equal(point([0, 0]), point([1, 0]), { precision: 0 }),
+    "precision 0 rejects === 1"
+  );
+  t.false(
+    equal(point([0, 0]), point([1e-6, 0]), { precision: 6 }),
+    "precision 6 strict < 1e-6 boundary"
+  );
+  t.true(
+    equal(point([0, 0]), point([5e-7, 0]), { precision: NaN }),
+    "precision NaN resets to 6"
+  );
+  t.end();
+});
+
+test("turf-boolean-equal -- EQUAL-5 mixed Feature/Geometry and property equality", (t) => {
+  const ptFeat = point([1, 2], { prop: "A" });
+  const ptGeom: Geometry = { type: "Point", coordinates: [1, 2] };
+  t.true(equal(ptFeat, ptGeom), "Feature<Point> vs raw Point");
+  t.true(equal(ptGeom, ptFeat), "raw Point vs Feature<Point>");
+  t.true(equal(poly1, poly1.geometry), "Feature<Polygon> vs raw Polygon");
+  t.true(equal(poly1.geometry, poly1), "raw Polygon vs Feature<Polygon>");
+
+  // Feature properties deep equality edge cases (HOLD EQUAL-9)
+  t.true(
+    equal(
+      point([1, 2], { a: { b: [1, 2] } }),
+      point([1, 2], { a: { b: [1, 2] } })
+    ),
+    "nested properties match"
+  );
+  t.true(
+    equal(point([1, 2], { a: NaN }), point([1, 2], { a: NaN })),
+    "NaN property value is reflexive"
+  );
+  t.false(
+    equal(point([1, 2], { a: null }), point([1, 2], { a: {} })),
+    "nested null vs {} property"
+  );
+  t.false(
+    equal(point([1, 2], { x: undefined }), point([1, 2], { y: undefined })),
+    "different keys with undefined values"
+  );
+  t.false(
+    equal(point([1, 2], { a: [1, 2] }), point([1, 2], { a: { 0: 1, 1: 2 } })),
+    "array vs plain object with numeric keys"
+  );
+  t.true(
+    equal(
+      {
+        type: "Feature",
+        properties: null,
+        geometry: { type: "Point", coordinates: [1, 2] },
+      },
+      point([1, 2])
+    ),
+    "top-level null properties equals empty {}"
+  );
+
+  // Cycle-safe property equality
+  const cyc1: Record<string, unknown> = { a: 1 };
+  cyc1.self = cyc1;
+  const cyc2: Record<string, unknown> = { a: 1 };
+  cyc2.self = cyc2;
+  const cyc3: Record<string, unknown> = { a: 2 };
+  cyc3.self = cyc3;
+  t.true(equal(point([1, 2], cyc1), point([1, 2], cyc2)), "equal cyclic props");
+  t.false(
+    equal(point([1, 2], cyc1), point([1, 2], cyc3)),
+    "unequal cyclic props"
+  );
+  t.end();
+});
+
+test("turf-boolean-equal -- EQUAL-6 GeometryCollection, Feature(null), options:null, validation, frozen", (t) => {
+  const gPt1 = point([0, 0]).geometry;
+  const gPt2 = point([5, 5]).geometry;
+  const gLine = lineString([
+    [0, 0],
+    [1, 1],
+  ]).geometry;
+
+  t.true(
+    equal(geometryCollection([gPt1, gLine]), geometryCollection([gPt1, gLine])),
+    "identical GeometryCollection"
+  );
+  t.true(
+    equal(geometryCollection([gPt1, gLine]), geometryCollection([gLine, gPt1])),
+    "reordered GeometryCollection"
+  );
+  t.false(
+    equal(geometryCollection([gPt1, gPt1]), geometryCollection([gPt1, gPt2])),
+    "GeometryCollection 1-to-1 bijection AB"
+  );
+  t.false(
+    equal(geometryCollection([gPt1, gPt2]), geometryCollection([gPt1, gPt1])),
+    "GeometryCollection 1-to-1 bijection BA"
+  );
+  t.true(
+    equal(geometryCollection([]), geometryCollection([])),
+    "empty GeometryCollection"
+  );
+
+  const nestedA = geometryCollection([
+    geometryCollection([gPt1, gPt2]).geometry,
+    gLine,
+  ]);
+  const nestedB = geometryCollection([
+    gLine,
+    geometryCollection([gPt2, gPt1]).geometry,
+  ]);
+  t.true(equal(nestedA, nestedB), "nested GeometryCollection");
+
+  const gcNullA = {
+    type: "GeometryCollection",
+    geometries: [gPt1, null],
+  };
+  const gcNullB = {
+    type: "GeometryCollection",
+    geometries: [null, gPt1],
+  };
+  t.true(equalRaw(gcNullA, gcNullB), "GeometryCollection with null entries");
+
+  // Feature(null)
+  t.true(equal(feature(null), feature(null)), "Feature(null) vs Feature(null)");
+  t.true(
+    equal(feature(null, { a: 1 }), feature(null, { a: 1 })),
+    "Feature(null) matching properties"
+  );
+  t.false(
+    equal(feature(null, { a: 1 }), feature(null, { a: 2 })),
+    "Feature(null) differing properties"
+  );
+  t.false(equal(feature(null), point([0, 0])), "Feature(null) vs Point");
+  t.false(
+    equal(feature(null), point([0, 0]).geometry),
+    "Feature(null) vs raw Point"
+  );
+
+  // options: null & invalid inputs
+  t.true(equalRaw(point([0, 0]), point([0, 0]), null), "options: null");
+  t.throws(
+    () => equalRaw(point([0, 0]), point([0, 0]), "bad"),
+    /options must be an object/,
+    "invalid string options throws"
+  );
+  t.throws(
+    () => equalRaw(null, point([0, 0])),
+    /feature1 is required/,
+    "null feature1 throws"
+  );
+  t.throws(
+    () => equalRaw(point([0, 0]), null),
+    /feature2 is required/,
+    "null feature2 throws"
+  );
+  t.throws(
+    () =>
+      equalRaw(
+        { type: "Point", coordinates: [NaN, 0] },
+        { type: "Point", coordinates: [NaN, 0] }
+      ),
+    /finite/,
+    "NaN raw coordinates throw"
+  );
+  t.throws(
+    () =>
+      equalRaw(
+        { type: "Point", coordinates: [Infinity, 0] },
+        { type: "Point", coordinates: [Infinity, 0] }
+      ),
+    /finite/,
+    "Infinity raw coordinates throw"
+  );
+
+  // Deep-frozen inputs must never be mutated or throw
+  const frozenPoly = deepFreeze(
+    polygon([
+      [
+        [0, 0],
+        [0.1, 0.3],
+        [0.3, 0.9],
+        [0.3, 2],
+        [0, 2],
+        [0, 0],
+      ],
+    ])
+  );
+  const frozenOpts = deepFreeze({ precision: 6 });
+  t.true(
+    equal(frozenPoly, frozenPoly, frozenOpts),
+    "deep-frozen inputs do not throw"
+  );
+  t.end();
+});
+
+test("turf-boolean-equal -- EQUAL-7 precision-aligned collinearity and HOLD EQUAL-8/10", (t) => {
+  t.true(
+    equal(
+      lineString([
+        [0, 0],
+        [0.1, 0.3],
+        [0.3, 0.9],
+      ]),
+      lineString([
+        [0, 0],
+        [0.3, 0.9],
+      ])
+    ),
+    "decimal collinear (0,0)-(0.1,0.3)-(0.3,0.9)"
+  );
+  t.true(
+    equal(
+      lineString([
+        [0, 0],
+        [0.1, 0.7],
+        [0.3, 2.1],
+      ]),
+      lineString([
+        [0, 0],
+        [0.3, 2.1],
+      ])
+    ),
+    "decimal collinear (0,0)-(0.1,0.7)-(0.3,2.1)"
+  );
+  t.true(
+    equal(
+      lineString([
+        [0, 0],
+        [1, 1e-8],
+        [2, 0],
+      ]),
+      lineString([
+        [0, 0],
+        [2, 0],
+      ]),
+      { precision: 6 }
+    ),
+    "near-collinear 1e-8 equal at precision 6"
+  );
+  t.false(
+    equal(
+      lineString([
+        [0, 0],
+        [1, 1e-8],
+        [2, 0],
+      ]),
+      lineString([
+        [0, 0],
+        [2, 0],
+      ]),
+      { precision: 9 }
+    ),
+    "near-collinear 1e-8 NOT equal at precision 9"
+  );
+
+  // Decimal collinear vertex at Polygon seam
+  const decPolySeam = polygon([
+    [
+      [0.1, 0.3],
+      [0.3, 0.9],
+      [0.3, 2],
+      [0, 2],
+      [0, 0],
+      [0.1, 0.3],
+    ],
+  ]);
+  const decPolyClean = polygon([
+    [
+      [0, 0],
+      [0.3, 0.9],
+      [0.3, 2],
+      [0, 2],
+      [0, 0],
+    ],
+  ]);
+  t.true(
+    equal(decPolySeam, decPolyClean),
+    "polygon decimal collinear midpoint at seam"
+  );
+
+  // Tiny valid polygon stays valid (>= 4 positions)
+  const tinyTri = polygon([
+    [
+      [0, 0],
+      [1e-7, 0],
+      [0, 1e-7],
+      [0, 0],
+    ],
+  ]);
+  t.true(equal(tinyTri, tinyTri), "tiny triangle remains valid and reflexive");
+
+  // Gradual curve deviating > tol overall must not collapse to chord
+  const curve = lineString([
+    [0, 0],
+    [1, 6e-7],
+    [2, 1.5e-6],
+    [3, 6e-7],
+    [4, 0],
+  ]);
+  const chord = lineString([
+    [0, 0],
+    [4, 0],
+  ]);
+  t.false(
+    equal(curve, chord, { precision: 6 }),
+    "gradual curve deviating > tol does not collapse to chord"
+  );
+  t.true(
+    equal(curve, lineString(curve.geometry.coordinates.slice().reverse()), {
+      precision: 6,
+    }),
+    "gradual curve equals its own reversal"
+  );
+
+  // HOLD EQUAL-8: 3D Z comparison and Z-spike preservation
+  t.false(
+    equal(point([0, 0, 10]), point([0, 0, 20])),
+    "HOLD EQUAL-8: 3D different Z"
+  );
+  t.false(equal(point([0, 0, 0]), point([0, 0])), "HOLD EQUAL-8: 3D vs 2D");
+  t.false(
+    equal(
+      lineString([
+        [0, 0, 0],
+        [1, 1 + 1e-8, 100],
+        [2, 2, 0],
+      ]),
+      lineString([
+        [0, 0, 0],
+        [2, 2, 0],
+      ])
+    ),
+    "HOLD EQUAL-8: near-collinear XY with Z-spike is preserved"
+  );
+  t.true(
+    equal(
+      lineString([
+        [0, 0, 0],
+        [0.1, 0.3, 1],
+        [0.3, 0.9, 3],
+      ]),
+      lineString([
+        [0, 0, 0],
+        [0.3, 0.9, 3],
+      ])
+    ),
+    "3D collinear decimal midpoint drops when Z is also collinear"
+  );
+
+  // HOLD EQUAL-10: same-type planar coordinate equality
+  t.false(
+    equal(
+      lineString([
+        [0, 0],
+        [2, 0],
+        [1, 0],
+      ]),
+      lineString([
+        [0, 0],
+        [2, 0],
+      ])
+    ),
+    "HOLD EQUAL-10: backtracking LineString"
+  );
+  t.false(
+    equal(point([180, 0]), point([-180, 0])),
+    "HOLD EQUAL-10: antimeridian distinct coordinates"
+  );
+  t.end();
+});
+
+function makeCircleRing(
+  center: [number, number],
+  radiusKm: number,
+  steps: number
+): number[][] {
+  const lon1 = degreesToRadians(center[0]);
+  const lat1 = degreesToRadians(center[1]);
+  const sinLat1 = Math.sin(lat1);
+  const cosLat1 = Math.cos(lat1);
+  const rad = lengthToRadians(radiusKm, "kilometers");
+  const sinRad = Math.sin(rad);
+  const cosRad = Math.cos(rad);
+  const coords: number[][] = [];
+  for (let i = 0; i < steps; i++) {
+    const brg = degreesToRadians((i * -360) / steps);
+    const sinBrg = Math.sin(brg);
+    const cosBrg = Math.cos(brg);
+    const sinLat2 = sinLat1 * cosRad + cosLat1 * sinRad * cosBrg;
+    const lat2 = Math.asin(sinLat2 > 1 ? 1 : sinLat2 < -1 ? -1 : sinLat2);
+    const lon2 =
+      lon1 +
+      Math.atan2(sinBrg * sinRad, cosLat1 * cosRad - sinLat1 * sinRad * cosBrg);
+    coords.push([radiansToDegrees(lon2), radiansToDegrees(lat2)]);
+  }
+  coords.push(coords[0].slice());
+  return coords;
+}
+
+function truncateRingOrLine(coords: number[][], precision: number): number[][] {
+  const factor = Math.pow(10, precision);
+  return coords.map((p) =>
+    p.map((v) => {
+      const r = Math.round(v * factor) / factor;
+      return r === 0 ? 0 : r;
+    })
+  );
+}
+
+function makeCircularArc(
+  cx: number,
+  cy: number,
+  radius: number,
+  startDeg: number,
+  spanDeg: number,
+  count: number
+): number[][] {
+  const coords: number[][] = [];
+  for (let i = 0; i < count; i++) {
+    const a = ((startDeg + (spanDeg * i) / (count - 1)) * Math.PI) / 180;
+    coords.push([cx + radius * Math.cos(a), cy + radius * Math.sin(a)]);
+  }
+  return coords;
+}
+
+function makeRegularRing(
+  cx: number,
+  cy: number,
+  radius: number,
+  sides: number
+): number[][] {
+  const coords: number[][] = [];
+  for (let i = 0; i < sides; i++) {
+    const a = (2 * Math.PI * i) / sides;
+    coords.push([cx + radius * Math.cos(a), cy + radius * Math.sin(a)]);
+  }
+  coords.push(coords[0].slice());
+  return coords;
+}
+
+function mulberry32(seed: number): () => number {
+  let state = seed;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+test("turf-boolean-equal -- R2 smooth circles, truncate, jitter, road arcs, and phase-flip", (t) => {
+  // Exact Blocker #1 repro: 20m circle vs truncate(7) at default precision 6
+  const c20m = polygon([makeCircleRing([-75.343, 39.984], 0.02, 64)]);
+  const c20mTrunc = polygon([
+    truncateRingOrLine(c20m.geometry.coordinates[0], 7),
+  ]);
+  t.true(equal(c20m, c20mTrunc), "20m circle vs truncate(7) AB");
+  t.true(equal(c20mTrunc, c20m), "20m circle vs truncate(7) BA");
+
+  // Grid across radii (5m..10km) and steps (32..256) with precision 6..8 vs truncate(prec + 1)
+  const circleGrid: Array<[number, number, number]> = [
+    [0.005, 32, 6],
+    [0.005, 64, 6],
+    [0.005, 256, 7],
+    [0.02, 32, 5],
+    [0.02, 64, 6],
+    [0.02, 128, 6],
+    [0.1, 64, 5],
+    [0.1, 128, 5],
+    [0.1, 256, 6],
+    [0.5, 128, 5],
+    [0.5, 256, 5],
+    [2, 128, 6],
+    [10, 256, 6],
+  ];
+  for (const [radiusKm, steps, prec] of circleGrid) {
+    const baseRing = makeCircleRing([-75.343, 39.984], radiusKm, steps);
+    const truncRing = truncateRingOrLine(baseRing, prec + 1);
+    const p1 = polygon([baseRing]);
+    const p2 = polygon([truncRing]);
+    t.true(
+      equal(p1, p2, { precision: prec }),
+      `circle r=${radiusKm}km steps=${steps} prec=${prec} AB`
+    );
+    t.true(
+      equal(p2, p1, { precision: prec }),
+      `circle r=${radiusKm}km steps=${steps} prec=${prec} BA`
+    );
+  }
+
+  // Jittered circles (+/- 5e-8 << 1e-6) across radii & steps at default precision 6
+  const rng = mulberry32(424242);
+  for (const radiusKm of [0.005, 0.02, 0.1, 1]) {
+    for (const steps of [32, 64, 128]) {
+      const baseRing = makeCircleRing([-75.343, 39.984], radiusKm, steps);
+      const jittered = baseRing
+        .slice(0, -1)
+        .map(([x, y]) => [
+          x + (rng() * 2 - 1) * 5e-8,
+          y + (rng() * 2 - 1) * 5e-8,
+        ]);
+      jittered.push(jittered[0].slice());
+      const p1 = polygon([baseRing]);
+      const p2 = polygon([jittered]);
+      t.true(
+        equal(p1, p2),
+        `jittered circle r=${radiusKm}km steps=${steps} AB`
+      );
+      t.true(
+        equal(p2, p1),
+        `jittered circle r=${radiusKm}km steps=${steps} BA`
+      );
+    }
+  }
+
+  // Smooth open circular road arcs vs truncate(7) at default precision 6
+  const arcConfigs: Array<[number, number, number]> = [
+    [0.005, 128, 60],
+    [0.05, 200, 60],
+  ];
+  for (const [r, count, span] of arcConfigs) {
+    const arc = makeCircularArc(-75.343, 39.984, r, 15, span, count);
+    const arcTrunc = truncateRingOrLine(arc, 7);
+    const l1 = lineString(arc);
+    const l2 = lineString(arcTrunc);
+    const l2Rev = lineString(arcTrunc.slice().reverse());
+    t.true(equal(l1, l2), `road arc R=${r} n=${count} vs truncate(7) AB`);
+    t.true(equal(l2, l1), `road arc R=${r} n=${count} vs truncate(7) BA`);
+    t.true(equal(l1, l2Rev), `road arc R=${r} n=${count} reversed AB`);
+    t.true(equal(l2Rev, l1), `road arc R=${r} n=${count} reversed BA`);
+  }
+
+  // Symmetric 64-gon with -1e-12 single-vertex min-X phase flip
+  const phaseConfigs: Array<[number, number]> = [
+    [1, 2],
+    [0.0001, 6],
+  ];
+  for (const [r, prec] of phaseConfigs) {
+    const ring1 = makeRegularRing(0, 0, r, 64);
+    const ring2 = ring1.map((p) => p.slice());
+    // Shift opposite vertex slightly negative in X to flip min-X canonical start
+    ring2[32][0] -= 1e-12;
+    const p1 = polygon([ring1]);
+    const p2 = polygon([ring2]);
+    t.true(
+      equal(p1, p2, { precision: prec }),
+      `64-gon phase-flip R=${r} prec=${prec} AB`
+    );
+    t.true(
+      equal(p2, p1, { precision: prec }),
+      `64-gon phase-flip R=${r} prec=${prec} BA`
+    );
+  }
+
+  // Closed LineString with decimal collinear vertex at seam (Tier 2 ULP cleanup)
+  const closedDecSeam = lineString([
+    [0.1, 0.3],
+    [0.3, 0.9],
+    [0.3, 2],
+    [0, 2],
+    [0, 0],
+    [0.1, 0.3],
+  ]);
+  const closedDecClean = lineString([
+    [0, 0],
+    [0.3, 0.9],
+    [0.3, 2],
+    [0, 2],
+    [0, 0],
+  ]);
+  t.true(
+    equal(closedDecSeam, closedDecClean),
+    "closed LineString decimal collinear seam AB"
+  );
+  t.true(
+    equal(closedDecClean, closedDecSeam),
+    "closed LineString decimal collinear seam BA"
+  );
+  t.end();
+});
+
+test("turf-boolean-equal -- R2 cumulative seam-drift prevention in cleanRingTol", (t) => {
+  const quad = polygon([
+    [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+      [0, 0],
+    ],
+  ]);
+
+  // Exact Blocker #2 pop-direction repro: pts[4] deviates 1.5966e-6 (1.60x tol)
+  // from edge (0,10)-(0,0), while pts[4] is < 1e-6 from (0,10)-(0.95e-6,2.5)
+  // and pts[5] is < 1e-6 from (0,10)-(0,0).
+  const popDrift = polygon([
+    [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+      [1.5966e-6, 5],
+      [0.95e-6, 2.5],
+      [0, 0],
+    ],
+  ]);
+  t.false(
+    equal(popDrift, quad, { precision: 6 }),
+    "Blocker #2 pop-direction seam drift (1.60x tol) rejected AB"
+  );
+  t.false(
+    equal(quad, popDrift, { precision: 6 }),
+    "Blocker #2 pop-direction seam drift (1.60x tol) rejected BA"
+  );
+
+  // Complementary shift-direction repro across lex-min vertex open[0]=[0,2]:
+  // open[1]=[0.05e-6,6] deviates 1.35e-6 (> tol) from chord ([0.5e-6,0], [2.0e-6,10]).
+  const shiftDrift = polygon([
+    [
+      [0, 2],
+      [0.05e-6, 6],
+      [2.0e-6, 10],
+      [10, 10],
+      [10, 0],
+      [0.5e-6, 0],
+      [0, 2],
+    ],
+  ]);
+  const shiftQuad = polygon([
+    [
+      [0.5e-6, 0],
+      [2.0e-6, 10],
+      [10, 10],
+      [10, 0],
+      [0.5e-6, 0],
+    ],
+  ]);
+  t.false(
+    equal(shiftDrift, shiftQuad, { precision: 6 }),
+    "shift-direction seam drift (1.35x tol) rejected AB"
+  );
+  t.false(
+    equal(shiftQuad, shiftDrift, { precision: 6 }),
+    "shift-direction seam drift (1.35x tol) rejected BA"
+  );
+
+  // Randomized seam-drift invariant fuzz (100 cases): bowed edges near seam with
+  // peak deviation > tol must NEVER collapse to the chord quad.
+  const rng = mulberry32(991122);
+  let violations = 0;
+  for (let i = 0; i < 100; i++) {
+    const peak = (1.15 + rng() * 1.35) * 1e-6; // 1.15x..2.50x tol
+    const shoulder = (0.7 + rng() * 0.28) * 1e-6; // < tol
+    const midY = 4 + rng() * 2;
+    const lowY = 1.5 + rng() * 1.5;
+    const ring: number[][] = [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+      [peak, midY],
+      [shoulder, lowY],
+      [0, 0],
+    ];
+    const open = ring.slice(0, -1);
+    const rot = Math.floor(rng() * open.length);
+    const rotated = open.slice(rot).concat(open.slice(0, rot));
+    if (rng() < 0.5) rotated.reverse();
+    rotated.push(rotated[0].slice());
+    const pBowed = polygon([rotated]);
+    if (
+      equal(pBowed, quad, { precision: 6 }) ||
+      equal(quad, pBowed, { precision: 6 }) ||
+      !equal(pBowed, polygon([ring]), { precision: 6 })
+    ) {
+      violations++;
+    }
+  }
+  t.equal(violations, 0, "0/100 randomized seam-drift invariant violations");
+  t.end();
+});
