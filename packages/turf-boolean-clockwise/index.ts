@@ -73,18 +73,6 @@ function booleanClockwise(
     }
 
     if (allGeo180) {
-      const hasNonAntimeridianBBox =
-        bbox !== null &&
-        bbox[0] <= bbox[2] &&
-        bbox[2] - bbox[0] < 360 - GEO_BOUNDARY_TOL &&
-        bbox[0] <= minX + GEO_BOUNDARY_TOL &&
-        bbox[2] >= maxX - GEO_BOUNDARY_TOL &&
-        bbox[1] <= minY + GEO_BOUNDARY_TOL &&
-        bbox[3] >= maxY - GEO_BOUNDARY_TOL;
-      if (hasNonAntimeridianBBox) {
-        return ringSignedAreaSign(ring, n, false) < 0;
-      }
-
       const rawLonSpan = maxX - minX;
       const latSpan = maxY - minY;
       const isFullLonSpan = latSpan > 0 && rawLonSpan >= 360 - GEO_BOUNDARY_TOL;
@@ -153,28 +141,30 @@ function booleanClockwise(
       }
 
       if (totalShift !== 0) {
-        const hasDominantOpposingWalls =
+        const hasPlanarOpposingWalls =
           trackVerticalWalls &&
-          (hasDominantOpposingPair(
+          (hasPlanarOpposingPair(
             westUp,
             eastDown,
             ring,
             n,
             minX,
             maxX,
+            minY,
+            maxY,
             latSpan,
-            isFullLonSpan,
             GEO_BOUNDARY_TOL
           ) ||
-            hasDominantOpposingPair(
+            hasPlanarOpposingPair(
               eastUp,
               westDown,
               ring,
               n,
               minX,
               maxX,
+              minY,
+              maxY,
               latSpan,
-              isFullLonSpan,
               GEO_BOUNDARY_TOL
             ));
         const hasPoleCutOpposingWalls =
@@ -193,12 +183,22 @@ function booleanClockwise(
               maxY,
               GEO_BOUNDARY_TOL
             ));
-        if (hasDominantOpposingWalls || hasPoleCutOpposingWalls) {
+        if (hasPlanarOpposingWalls || hasPoleCutOpposingWalls) {
           return ringSignedAreaSign(ring, n, false) < 0;
         }
         return isPolarRingClockwise(ring, n, totalShift);
       }
 
+      // Applied only on totalShift === 0 (antimeridian branch) so coordinate [minX,minY,maxX,maxY]
+      // bboxes from @turf/bbox, GDAL, PostGIS, and Shapely never invert polar caps.
+      const hasNonAntimeridianBBox =
+        bbox !== null &&
+        bbox[0] <= bbox[2] &&
+        bbox[2] - bbox[0] < 360 - GEO_BOUNDARY_TOL &&
+        bbox[0] <= minX + GEO_BOUNDARY_TOL &&
+        bbox[2] >= maxX - GEO_BOUNDARY_TOL &&
+        bbox[1] <= minY + GEO_BOUNDARY_TOL &&
+        bbox[3] >= maxY - GEO_BOUNDARY_TOL;
       // Two opposing overlapping vertical walls on the +-180 seam mark a planar full-globe cut
       // (catches 4-vtx & 5-vtx exact/1-ULP world boxes even with off-center midpoints, while
       // never catching simple antimeridian rings like twoOffsetGridCells whose seam edges do not oppose).
@@ -209,6 +209,7 @@ function booleanClockwise(
 
       if (
         hasAntimeridianJump &&
+        !hasNonAntimeridianBBox &&
         !hasOpposingWorldCut &&
         minUnwrappedLon !== maxUnwrappedLon
       ) {
@@ -305,16 +306,175 @@ function opposingOverlapInfo(
   return { totalOverlap, minOvLat, maxOvLat };
 }
 
-// Returns true if a continuous cross-globe chain (without an antimeridian jump) exhibits a
-// seam-slit polar-cap profile: overshooting past one wall end while plunging back near the other.
-function isSeamSlitPolarCap(
+interface ShoulderScan {
+  dropFrac: number;
+  troughY: number;
+  troughIdx: number;
+}
+
+// Scans inward from one seam-wall attachment point to measure a local seam-ear drop
+// within the seam neighborhood (skipping short rasterized horizontal steps at attachLat).
+function scanSeamShoulder(
+  seamLon: number,
+  attachLat: number,
+  interior: Position[],
+  fromStart: boolean,
+  wallTop: number,
+  ovSpan: number,
+  latSign: 1 | -1,
+  earTol: number,
+  tol: number
+): ShoulderScan {
+  const m = interior.length;
+  const step = fromStart ? 1 : -1;
+  let idx = fromStart ? 0 : m - 1;
+
+  // Skip short horizontal/sloped raster steps between wallTop and attachLat (plus small reprojection bow)
+  // without traversing wide continental plateaus (e.g., 90-deg U-shaped strips) or poleward peninsulas.
+  const leadTol = 0.05 * ovSpan > earTol ? 0.05 * ovSpan : earTol;
+  while (idx >= 0 && idx < m) {
+    const p = interior[idx];
+    const y = latSign * p[1];
+    const dLon = Math.abs(p[0] - seamLon);
+    if (y >= wallTop - earTol && y <= attachLat + leadTol && dLon <= 30 + tol) {
+      idx += step;
+    } else {
+      break;
+    }
+  }
+
+  if (idx < 0 || idx >= m) {
+    return { dropFrac: 0, troughY: wallTop, troughIdx: fromStart ? 0 : m - 1 };
+  }
+
+  const first = interior[idx];
+  const firstY = latSign * first[1];
+  const firstDLon = Math.abs(first[0] - seamLon);
+  if (firstY >= wallTop - earTol || firstDLon > 60 + tol) {
+    return { dropFrac: 0, troughY: wallTop, troughIdx: idx };
+  }
+
+  // Scan the entire local seam dip while within 60 deg of the seam and below wallTop,
+  // tolerating small coastal wiggles inside the ear without crossing into distant mid-ocean bays.
+  let troughY = firstY;
+  let troughIdx = idx;
+  idx += step;
+  while (idx >= 0 && idx < m) {
+    const p = interior[idx];
+    const y = latSign * p[1];
+    const dLon = Math.abs(p[0] - seamLon);
+    if (dLon > 60 + tol || y >= wallTop - earTol) {
+      break;
+    }
+    if (y < troughY) {
+      troughY = y;
+      troughIdx = idx;
+    }
+    idx += step;
+  }
+
+  return { dropFrac: (wallTop - troughY) / ovSpan, troughY, troughIdx };
+}
+
+// Evaluates whether a poleward-attached cross-globe coastline chain belongs to a gridded polar cap
+// (either via a high-latitude monotone seam step or via local seam-shoulder ears).
+function isPolarCoastlineChain(
+  startPt: Position,
+  interior: Position[],
+  endPt: Position,
+  eqLat: number,
+  wallTop: number,
+  ovSpan: number,
+  latSpan: number,
+  latSign: 1 | -1,
+  tol: number
+): boolean {
+  const startLat = latSign * startPt[1];
+  const endLat = latSign * endPt[1];
+  // Coastline must attach at the poleward end of the opposing walls (excludes Web Mercator pole-clipped caps).
+  if (startLat < wallTop - tol || endLat < wallTop - tol) {
+    return false;
+  }
+
+  const earTol = latSpan * 1e-6 < tol ? latSpan * 1e-6 : tol;
+  const m = interior.length;
+
+  // High-latitude monotone seam-step polar cap (e.g., gridded180, gridded1795, arctic sea ice, dupWallPolar).
+  if (eqLat >= 60 && ovSpan < 0.6 * latSpan) {
+    let chainMax = -Infinity;
+    for (let i = 0; i < m; i++) {
+      const y = latSign * interior[i][1];
+      if (y > chainMax) chainMax = y;
+    }
+    if (chainMax > wallTop + earTol) {
+      return true;
+    }
+  }
+
+  // Local seam-shoulder ear detection (GDAL/rasterio ears, Bering dips, asymmetric ears, coarse grids, full-amp walls).
+  const startEar = scanSeamShoulder(
+    startPt[0],
+    startLat,
+    interior,
+    true,
+    wallTop,
+    ovSpan,
+    latSign,
+    earTol,
+    tol
+  );
+  const endEar = scanSeamShoulder(
+    endPt[0],
+    endLat,
+    interior,
+    false,
+    wallTop,
+    ovSpan,
+    latSign,
+    earTol,
+    tol
+  );
+
+  const earMinDrop = 0.35;
+  const hasStartEar = startEar.dropFrac >= earMinDrop;
+  const hasEndEar = endEar.dropFrac >= earMinDrop;
+  if (!hasStartEar && !hasEndEar) {
+    return false;
+  }
+
+  const loIdx = hasStartEar ? startEar.troughIdx + 1 : 0;
+  const hiIdx = hasEndEar ? endEar.troughIdx - 1 : m - 1;
+  let midMax = -Infinity;
+  for (let i = loIdx; i <= hiIdx; i++) {
+    const y = latSign * interior[i][1];
+    if (y > midMax) midMax = y;
+  }
+
+  // Two-sided seam ears require strong interior recovery back toward wallTop (handling full-amp /
+  // phase-shifted discrete peaks while rejecting flat-bottomed U-strips); a one-sided ear requires
+  // the interior coastline to overshoot past wallTop.
+  if (hasStartEar && hasEndEar) {
+    const worstTrough =
+      startEar.troughY > endEar.troughY ? startEar.troughY : endEar.troughY;
+    return (
+      midMax - worstTrough >= 0.5 * (wallTop - worstTrough) &&
+      midMax >= wallTop - 0.25 * ovSpan
+    );
+  }
+  return midMax > wallTop + earTol;
+}
+
+// Returns true if any continuous cross-globe coastline chain forms a seam-gridded polar cap.
+function isSeamGriddedPolarCap(
   ring: Position[],
   n: number,
   minX: number,
   maxX: number,
-  minOvLat: number,
-  maxOvLat: number,
+  eqLat: number,
+  wallTop: number,
+  ovSpan: number,
   latSpan: number,
+  latSign: 1 | -1,
   tol: number
 ): boolean {
   const westLimit = minX + tol;
@@ -331,15 +491,10 @@ function isSeamSlitPolarCap(
     return false;
   }
 
-  const ovSpan = maxOvLat - minOvLat;
-  const overshootMin = latSpan * 0.02;
-  const baseMargin = ovSpan * 0.1;
-
   let startSide: -1 | 1 = ring[start][0] <= westLimit ? -1 : 1;
+  let startIdx = start;
   let chainHasJump = false;
-  let hasInterior = false;
-  let chainMinLat = Infinity;
-  let chainMaxLat = -Infinity;
+  let interior: Position[] = [];
 
   for (let k = 0; k < n; k++) {
     const currIdx = (start + k) % n;
@@ -355,61 +510,78 @@ function isSeamSlitPolarCap(
       nextLon <= westLimit ? -1 : nextLon >= eastLimit ? 1 : 0;
 
     if (nextSide !== 0) {
-      if (hasInterior && startSide !== nextSide && !chainHasJump) {
-        const northSlit =
-          chainMaxLat - maxOvLat > overshootMin &&
-          chainMinLat - minOvLat < baseMargin;
-        const southSlit =
-          minOvLat - chainMinLat > overshootMin &&
-          maxOvLat - chainMaxLat < baseMargin;
-        if (northSlit || southSlit) {
+      if (interior.length > 0 && startSide !== nextSide && !chainHasJump) {
+        if (
+          isPolarCoastlineChain(
+            ring[startIdx],
+            interior,
+            next,
+            eqLat,
+            wallTop,
+            ovSpan,
+            latSpan,
+            latSign,
+            tol
+          )
+        ) {
           return true;
         }
       }
       startSide = nextSide;
+      startIdx = nextIdx;
       chainHasJump = false;
-      hasInterior = false;
-      chainMinLat = Infinity;
-      chainMaxLat = -Infinity;
+      interior = [];
     } else {
-      hasInterior = true;
-      const nextLat = next[1];
-      if (nextLat < chainMinLat) chainMinLat = nextLat;
-      if (nextLat > chainMaxLat) chainMaxLat = nextLat;
+      interior.push(next);
     }
   }
 
   return false;
 }
 
-// Returns true if an opposing vertical-wall pair covers >= 75% of latSpan without forming a +-180 seam-slit polar cap.
-function hasDominantOpposingPair(
+// Returns true if an opposing vertical-wall pair frames a planar polygon rather than
+// a high-latitude antimeridian-seam gridded polar cap.
+function hasPlanarOpposingPair(
   a: Array<[number, number]> | null,
   b: Array<[number, number]> | null,
   ring: Position[],
   n: number,
   minX: number,
   maxX: number,
+  minY: number,
+  maxY: number,
   latSpan: number,
-  isFullLonSpan: boolean,
   tol: number
 ): boolean {
   const mergeTol = latSpan * 0.01 < tol ? latSpan * 0.01 : tol;
   const ov = opposingOverlapInfo(a, b, mergeTol);
-  if (ov.totalOverlap < 0.75 * latSpan) {
+  if (ov.totalOverlap <= 0) {
     return false;
   }
-  if (!isFullLonSpan) {
+  // Opposing walls far from +-180, or crossing/touching the equator, always frame a planar polygon.
+  if (minX > -160 || maxX < 160 || (minY <= 0 && maxY >= 0)) {
     return true;
   }
-  return !isSeamSlitPolarCap(
+  const isNorth = minY > 0;
+  const eqLat = isNorth ? minY : -maxY;
+  // Tropical and mid-latitude bands/ocean masks with opposing vertical walls always stay planar.
+  if (eqLat < 45) {
+    return true;
+  }
+  const latSign: 1 | -1 = isNorth ? 1 : -1;
+  const wallBot = isNorth ? ov.minOvLat : -ov.maxOvLat;
+  const wallTop = isNorth ? ov.maxOvLat : -ov.minOvLat;
+  const ovSpan = wallTop - wallBot;
+  return !isSeamGriddedPolarCap(
     ring,
     n,
     minX,
     maxX,
-    ov.minOvLat,
-    ov.maxOvLat,
+    eqLat,
+    wallTop,
+    ovSpan,
     latSpan,
+    latSign,
     tol
   );
 }

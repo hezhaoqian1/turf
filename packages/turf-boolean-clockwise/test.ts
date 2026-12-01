@@ -922,7 +922,7 @@ test("isClockwise -- unwrapped [0,360]/[-360,0] rings & explicit RFC 7946 bbox (
     "invalid geometry.bbox falls back to valid feature.bbox"
   );
 
-  // Genuine polar cap with RFC 7946 §5.2 polar bbox remains on spherical polar branch
+  // Genuine polar cap with @turf/bbox-style or RFC 7946 §5.2 polar bbox remains on spherical polar branch
   const northAsymCCW = [
     [0, 80],
     [90, 82],
@@ -930,18 +930,21 @@ test("isClockwise -- unwrapped [0,360]/[-360,0] rings & explicit RFC 7946 bbox (
     [-90, 78],
     [0, 80],
   ];
-  t.equal(
-    isClockwise(lineString(northAsymCCW, {}, { bbox: [-180, 78, 180, 90] })),
-    false,
-    "polar cap with RFC 7946 polar bbox stays CCW"
-  );
-  t.equal(
-    isClockwise(
-      lineString([...northAsymCCW].reverse(), {}, { bbox: [-180, 78, 180, 90] })
-    ),
-    true,
-    "polar cap with RFC 7946 polar bbox stays CW"
-  );
+  for (const [bbLabel, bb] of [
+    ["@turf/bbox coordinate bbox", [-90, 78, 180, 82]],
+    ["RFC 7946 polar bbox", [-180, 78, 180, 90]],
+  ] as Array<[string, [number, number, number, number]]>) {
+    t.equal(
+      isClockwise(lineString(northAsymCCW, {}, { bbox: bb })),
+      false,
+      `polar cap with ${bbLabel} stays CCW`
+    );
+    t.equal(
+      isClockwise(lineString([...northAsymCCW].reverse(), {}, { bbox: bb })),
+      true,
+      `polar cap with ${bbLabel} stays CW`
+    );
+  }
 
   t.end();
 });
@@ -1569,36 +1572,34 @@ test("isClockwise -- bowed world masks, perturbation continuity, & RFC 7946 non-
     t.equal(isClockwise([...bandS].reverse()), true, `bandS CW eps=${eps}`);
     t.equal(isClockwise(world6), false, `world6 CCW eps=${eps}`);
     t.equal(isClockwise([...world6].reverse()), true, `world6 CW eps=${eps}`);
-    if (eps <= 2) {
-      const rect240S = [
-        [-120, -20],
-        [0, -20 - eps],
-        [120, -20],
-        [120, -10],
-        [-120, -10],
-        [-120, -20],
-      ];
-      const rect240N = [
-        [-120, 10],
-        [120, 10],
-        [120, 20],
-        [0, 20 + eps],
-        [-120, 20],
-        [-120, 10],
-      ];
-      t.equal(isClockwise(rect240S), false, `rect240S CCW eps=${eps}`);
-      t.equal(
-        isClockwise([...rect240S].reverse()),
-        true,
-        `rect240S CW eps=${eps}`
-      );
-      t.equal(isClockwise(rect240N), false, `rect240N CCW eps=${eps}`);
-      t.equal(
-        isClockwise([...rect240N].reverse()),
-        true,
-        `rect240N CW eps=${eps}`
-      );
-    }
+    const rect240S = [
+      [-120, -20],
+      [0, -20 - eps],
+      [120, -20],
+      [120, -10],
+      [-120, -10],
+      [-120, -20],
+    ];
+    const rect240N = [
+      [-120, 10],
+      [120, 10],
+      [120, 20],
+      [0, 20 + eps],
+      [-120, 20],
+      [-120, 10],
+    ];
+    t.equal(isClockwise(rect240S), false, `rect240S CCW eps=${eps}`);
+    t.equal(
+      isClockwise([...rect240S].reverse()),
+      true,
+      `rect240S CW eps=${eps}`
+    );
+    t.equal(isClockwise(rect240N), false, `rect240N CCW eps=${eps}`);
+    t.equal(
+      isClockwise([...rect240N].reverse()),
+      true,
+      `rect240N CW eps=${eps}`
+    );
   }
 
   // Full inward & outward sweeps on tinyBand (0.01 deg) and rect240_1deg (1 deg): zero 15% or 1e-9 cliff
@@ -1730,21 +1731,7 @@ test("isClockwise -- bowed world masks, perturbation continuity, & RFC 7946 non-
     );
   }
 
-  // 75-2: Explicit RFC 7946 §5.2 non-AM bbox takes precedence even when totalShift !== 0
-  const wideTrapCCW = [
-    [-170, 10],
-    [170, 10],
-    [165, 70],
-    [0, 70],
-    [-165, 70],
-    [-170, 10],
-  ];
-  const wideTriCCW = [
-    [-170, 10],
-    [170, 10],
-    [0, 70],
-    [-170, 10],
-  ];
+  // Inland opposing-wall wide5Bowed stays planar purely geometrically (with or without bbox)
   const wide5Bowed = [
     [-170, -60],
     [0, -61],
@@ -1753,28 +1740,8 @@ test("isClockwise -- bowed world masks, perturbation continuity, & RFC 7946 non-
     [-170, 70],
     [-170, -60],
   ];
-  checkRotationsAndReverse(wideTrapCCW, "wideTrapCCW", [-170, 10, 170, 70]);
-  checkRotationsAndReverse(wideTriCCW, "wideTriCCW", [-170, 10, 170, 70]);
-  checkRotationsAndReverse(wide5Bowed, "wide5Bowed", [-170, -61, 170, 70]);
-
-  t.equal(
-    isClockwise(
-      lineString(wideTrapCCW, {}, { bbox: [-170, 10, 0, 170, 70, 1000] })
-    ),
-    false,
-    "wideTrapCCW Feature 6D non-AM bbox stays CCW"
-  );
-  t.equal(
-    isClockwise(
-      lineString(
-        [...wideTriCCW].reverse(),
-        {},
-        { bbox: [-170, 10, 0, 170, 70, 1000] }
-      )
-    ),
-    true,
-    "wideTriCW Feature 6D non-AM bbox stays CW"
-  );
+  checkRotationsAndReverse(wide5Bowed, "wide5Bowed");
+  checkRotationsAndReverse(wide5Bowed, "wide5Bowed_bbox", [-170, -61, 170, 70]);
   t.equal(
     isClockwise(
       lineString(wide5Bowed, {}, { bbox: [-170, -61, -50, 170, 70, 500] })
@@ -1783,7 +1750,7 @@ test("isClockwise -- bowed world masks, perturbation continuity, & RFC 7946 non-
     "wide5Bowed Feature 6D non-AM bbox stays CCW"
   );
 
-  // South polar cap with RFC 7946 §5.2 polar bbox stays polar
+  // South polar cap stays polar with both @turf/bbox coordinate bbox and RFC 7946 polar bbox
   const southAsymCCW = [
     [0, -80],
     [-90, -82],
@@ -1791,21 +1758,880 @@ test("isClockwise -- bowed world masks, perturbation continuity, & RFC 7946 non-
     [90, -78],
     [0, -80],
   ];
-  t.equal(
-    isClockwise(lineString(southAsymCCW, {}, { bbox: [-180, -90, 180, -78] })),
-    false,
-    "South polar cap with RFC 7946 polar bbox stays CCW"
+  for (const [bbLabel, bb] of [
+    ["@turf/bbox coordinate bbox", [-90, -82, 180, -78]],
+    ["RFC 7946 polar bbox", [-180, -90, 180, -78]],
+  ] as Array<[string, [number, number, number, number]]>) {
+    t.equal(
+      isClockwise(lineString(southAsymCCW, {}, { bbox: bb })),
+      false,
+      `South polar cap with ${bbLabel} stays CCW`
+    );
+    t.equal(
+      isClockwise(lineString([...southAsymCCW].reverse(), {}, { bbox: bb })),
+      true,
+      `South polar cap with ${bbLabel} stays CW`
+    );
+  }
+
+  t.end();
+});
+
+test("isClockwise -- zonal bands, ocean masks, GDAL/Bering/monotone gridded polar caps, & @turf/bbox polar compatibility (C84-F1..F3)", (t) => {
+  const checkRotationsAndReverse = (
+    ringCCW: number[][],
+    label: string,
+    bbox?: [number, number, number, number]
+  ) => {
+    const verts = ringCCW.slice(0, -1);
+    for (let r = 0; r < verts.length; r++) {
+      const rot = [...verts.slice(r), ...verts.slice(0, r)];
+      rot.push(rot[0]);
+      const cwRot = [...rot].reverse();
+      if (bbox) {
+        t.equal(
+          isClockwise({ type: "LineString", coordinates: rot, bbox }),
+          false,
+          `${label} CCW bbox rot ${r}`
+        );
+        t.equal(
+          isClockwise({ type: "LineString", coordinates: cwRot, bbox }),
+          true,
+          `${label} CW bbox rot ${r}`
+        );
+      } else {
+        t.equal(isClockwise(rot), false, `${label} CCW rot ${r}`);
+        t.equal(isClockwise(cwRot), true, `${label} CW rot ${r}`);
+      }
+    }
+  };
+  const southMirror = (ringCCW: number[][]): number[][] =>
+    [...ringCCW.map(([x, y]) => [x, -y])].reverse();
+
+  // C84-F1: Zonal bands, narrow bands with tall peninsulas, ocean masks, notched walls, & inland >180 polygons
+  const zonalBandCCW = [
+    [-180, 30],
+    [180, 30],
+    [180, 40],
+    [60, 45],
+    [-60, 42],
+    [-180, 40],
+    [-180, 30],
+  ];
+  checkRotationsAndReverse(zonalBandCCW, "zonalBandCCW");
+  checkRotationsAndReverse(
+    zonalBandCCW,
+    "zonalBandCCW_360bbox",
+    [-180, 30, 180, 45]
   );
-  t.equal(
-    isClockwise(
-      lineString(
-        [...southAsymCCW].reverse(),
-        {},
-        { bbox: [-180, -90, 180, -78] }
-      )
-    ),
-    true,
-    "South polar cap with RFC 7946 polar bbox stays CW"
+  checkRotationsAndReverse(southMirror(zonalBandCCW), "zonalBandSouthCCW");
+  checkRotationsAndReverse(
+    [
+      [-180, 0],
+      [180, 0],
+      [180, 60],
+      [90, 72],
+      [10, 81],
+      [-90, 65],
+      [-180, 60],
+      [-180, 0],
+    ],
+    "nhOceanMask81N"
+  );
+  const narrowBand10_15 = [
+    [-180, 10],
+    [180, 10],
+    [180, 15],
+    [100, 35],
+    [0, 22],
+    [-100, 16],
+    [-180, 15],
+    [-180, 10],
+  ];
+  checkRotationsAndReverse(narrowBand10_15, "narrowBand_10_15_peninsula_35");
+  checkRotationsAndReverse(
+    southMirror(narrowBand10_15),
+    "narrowBand_10_15_peninsula_35_S"
+  );
+  checkRotationsAndReverse(
+    [
+      [-120, 10],
+      [120, 10],
+      [120, 20],
+      [0, 25],
+      [-120, 20],
+      [-120, 10],
+    ],
+    "rect240Peak25"
+  );
+  checkRotationsAndReverse(
+    [
+      [-120, 10],
+      [120, 10],
+      [120, 12],
+      [0, 35],
+      [-120, 12],
+      [-120, 10],
+    ],
+    "rect240TallPeak35"
+  );
+  // Zero 0.75 or 0.25 * latSpan cliff across full peak range
+  for (const peak of [40, 43.333, 43.334, 55, 70, 70.001, 85]) {
+    const r = [
+      [-180, 30],
+      [180, 30],
+      [180, 40],
+      [0, peak],
+      [-180, 40],
+      [-180, 30],
+    ];
+    t.equal(isClockwise(r), false, `zonalBand peak=${peak} CCW`);
+    t.equal(isClockwise([...r].reverse()), true, `zonalBand peak=${peak} CW`);
+  }
+  // Zero notched-wall cliff at BOTH low (10..14N) and polar (70..74N) latitudes
+  for (const baseLat of [10, 70]) {
+    for (const notch of [1.1, 3.001, 3.2, 3.8]) {
+      const mid = baseLat + 2;
+      const h = notch / 2;
+      const r = [
+        [-180, baseLat],
+        [180, baseLat],
+        [180, baseLat + 4],
+        [0, baseLat + 4],
+        [-180, baseLat + 4],
+        [-180, mid + h],
+        [-175, mid + h],
+        [-175, mid - h],
+        [-180, mid - h],
+        [-180, baseLat],
+      ];
+      t.equal(
+        isClockwise(r),
+        false,
+        `notchedWest4deg lat=${baseLat} notch=${notch} CCW`
+      );
+      t.equal(
+        isClockwise([...r].reverse()),
+        true,
+        `notchedWest4deg lat=${baseLat} notch=${notch} CW`
+      );
+    }
+  }
+  // Zero +-175 longitude cliff on wide planar bands
+  for (const hw of [120, 172.5, 174.999, 175, 175.001, 180]) {
+    const r = [
+      [-hw, 10],
+      [hw, 10],
+      [hw, 20],
+      [0, 60],
+      [-hw, 20],
+      [-hw, 10],
+    ];
+    t.equal(isClockwise(r), false, `wideBand hw=${hw} CCW`);
+    t.equal(isClockwise([...r].reverse()), true, `wideBand hw=${hw} CW`);
+  }
+  // Zero minY <= 0 equator cliff on NH ocean masks
+  for (const minY of [-1e-12, 0, 1e-12, 0.01, 5, 10, 30]) {
+    const r = [
+      [-180, minY],
+      [180, minY],
+      [180, minY + 15],
+      [90, minY + 25],
+      [10, Math.min(89, minY + 75)],
+      [-90, minY + 20],
+      [-180, minY + 15],
+      [-180, minY],
+    ];
+    t.equal(isClockwise(r), false, `nhOcean_subdiv minY=${minY} CCW`);
+    t.equal(
+      isClockwise([...r].reverse()),
+      true,
+      `nhOcean_subdiv minY=${minY} CW`
+    );
+  }
+  // Web Mercator pole-clipped caps (coastline on equatorward wall end) stay planar
+  checkRotationsAndReverse(
+    [
+      [-180, 70],
+      [-90, 55],
+      [0, 74],
+      [90, 72],
+      [180, 70],
+      [180, 85.051129],
+      [-180, 85.051129],
+      [-180, 70],
+    ],
+    "wmArctic_85"
+  );
+  checkRotationsAndReverse(
+    [
+      [180, -72],
+      [120, -67],
+      [60, -68],
+      [0, -70],
+      [-60, -64],
+      [-120, -73],
+      [-180, -72],
+      [-180, -85.051129],
+      [180, -85.051129],
+      [180, -72],
+    ],
+    "wmAntarctica_85"
+  );
+
+  // C84-F2: No false positives on ocean masks, tropical bands, shallow-dip bands, or flat U-strips
+  const nhOcean5_60 = [
+    [-180, 5],
+    [180, 5],
+    [180, 60],
+    [155, 50],
+    [85, 20],
+    [10, 75],
+    [-155, 52],
+    [-180, 60],
+    [-180, 5],
+  ];
+  const zonal10_40_twoDips38 = [
+    [-180, 10],
+    [180, 10],
+    [180, 40],
+    [150, 38],
+    [60, 24.999],
+    [0, 45],
+    [-150, 38],
+    [-180, 40],
+    [-180, 10],
+  ];
+  checkRotationsAndReverse(nhOcean5_60, "nhOcean_5_60_dips");
+  checkRotationsAndReverse(southMirror(nhOcean5_60), "nhOcean_5_60_dips_S");
+  checkRotationsAndReverse(zonal10_40_twoDips38, "zonal10_40_twoDips38");
+  checkRotationsAndReverse(
+    southMirror(zonal10_40_twoDips38),
+    "zonal10_40_twoDips38_S"
+  );
+  checkRotationsAndReverse(
+    [
+      [-180, 65],
+      [180, 65],
+      [180, 77],
+      [150, 76],
+      [60, 68],
+      [0, 80],
+      [-150, 76],
+      [-180, 77],
+      [-180, 65],
+    ],
+    "highLat_shallowDips_distantBay"
+  );
+  checkRotationsAndReverse(
+    [
+      [-180, 70],
+      [180, 70],
+      [180, 74],
+      [179, 74],
+      [179, 71],
+      [0, 71],
+      [-179, 71],
+      [-179, 74],
+      [-180, 74],
+      [-180, 70],
+    ],
+    "highLat_flatUStrip_1deg_ears"
+  );
+  checkRotationsAndReverse(
+    [
+      [-180, 10],
+      [180, 10],
+      [180, 20],
+      [60, 10.9],
+      [-60, 20.5],
+      [-180, 20],
+      [-180, 10],
+    ],
+    "tropBandBayAndWave"
+  );
+  checkRotationsAndReverse(
+    [
+      [-180, -20],
+      [-60, -20.5],
+      [60, -10.9],
+      [180, -20],
+      [180, -10],
+      [-180, -10],
+      [-180, -20],
+    ],
+    "tropBandSouthMirror"
+  );
+  checkRotationsAndReverse(
+    [
+      [-180, -70],
+      [180, -70],
+      [180, 65],
+      [10, 72],
+      [-67, -57],
+      [-180, 65],
+      [-180, -70],
+    ],
+    "oceanCapeHorn"
+  );
+  for (const wave of [20.1, 20.204, 20.205, 20.5, 22.0]) {
+    const r = [
+      [-180, 10],
+      [180, 10],
+      [180, 20],
+      [60, 10.9],
+      [-60, wave],
+      [-180, 20],
+      [-180, 10],
+    ];
+    t.equal(isClockwise(r), false, `tropBand wave=${wave} CCW`);
+    t.equal(isClockwise([...r].reverse()), true, `tropBand wave=${wave} CW`);
+  }
+  for (const bayLat of [12.0, 11.0, 10.999, 10.5, 10.1]) {
+    const r = [
+      [-180, 10],
+      [180, 10],
+      [180, 20],
+      [60, bayLat],
+      [-60, 20.5],
+      [-180, 20],
+      [-180, 10],
+    ];
+    t.equal(isClockwise(r), false, `tropBand bay=${bayLat} CCW`);
+    t.equal(isClockwise([...r].reverse()), true, `tropBand bay=${bayLat} CW`);
+  }
+
+  // C84-F2: No false negatives on GDAL/rasterio ears, asymmetric Bering, full-amp, coarse, cell-center, & monotone polar caps
+  const makeGriddedPolarGrid = (
+    baseLat: number,
+    amp: number,
+    step: number,
+    north: boolean,
+    lonStep: number,
+    seamLon: number,
+    phiDeg = 0
+  ): number[][] => {
+    const pts: number[][] = [];
+    const phi = (phiDeg * Math.PI) / 180;
+    if (north) {
+      const low = baseLat - amp;
+      pts.push([-seamLon, low], [-seamLon, low + step]);
+      for (let lon = -180 + lonStep; lon < 180; lon += lonStep) {
+        if (Math.abs(lon) >= seamLon) continue;
+        pts.push([
+          lon,
+          Math.round(
+            (baseLat + amp * Math.cos((lon * Math.PI) / 180 - phi)) * 10000
+          ) / 10000,
+        ]);
+      }
+      pts.push([seamLon, low + step], [seamLon, low], [-seamLon, low]);
+    } else {
+      const hi = baseLat + amp;
+      pts.push([seamLon, hi], [seamLon, hi - step]);
+      for (let lon = 180 - lonStep; lon > -180; lon -= lonStep) {
+        if (Math.abs(lon) >= seamLon) continue;
+        pts.push([
+          lon,
+          Math.round(
+            (baseLat - amp * Math.cos((lon * Math.PI) / 180 - phi)) * 10000
+          ) / 10000,
+        ]);
+      }
+      pts.push([-seamLon, hi - step], [-seamLon, hi], [seamLon, hi]);
+    }
+    return pts;
+  };
+
+  for (const inset of [0, 5e-10, 6e-10, 1e-9, 1e-6, 0.125, 0.5, 2.5, 7.5]) {
+    const r = makeGriddedPolarGrid(70.3, 0.3, 0.5, true, 10, 180 - inset);
+    t.equal(
+      isClockwise(r),
+      false,
+      `ultraFlatGriddedN inset=${inset} stays polar CCW`
+    );
+    t.equal(
+      isClockwise([...r].reverse()),
+      true,
+      `ultraFlatGriddedN inset=${inset} reversed stays polar CW`
+    );
+  }
+
+  const gdalEarN = [
+    [-180, 70],
+    [-180, 74],
+    [-179, 74],
+    [-179, 71],
+    [-120, 71],
+    [-120, 73],
+    [-60, 73],
+    [-60, 76],
+    [60, 76],
+    [60, 73],
+    [120, 73],
+    [120, 71],
+    [179, 71],
+    [179, 74],
+    [180, 74],
+    [180, 70],
+    [-180, 70],
+  ];
+  const asymBeringFlat = [
+    [-180, 70],
+    [-180, 74],
+    [-150, 71],
+    [-90, 73],
+    [0, 76],
+    [90, 75],
+    [150, 74],
+    [180, 74],
+    [180, 70],
+    [-180, 70],
+  ];
+  const asymBeringRise = [
+    [-180, 70],
+    [-180, 74],
+    [-150, 71],
+    [-90, 73],
+    [0, 76],
+    [90, 75],
+    [150, 74.5],
+    [180, 74],
+    [180, 70],
+    [-180, 70],
+  ];
+  checkRotationsAndReverse(gdalEarN, "gdal_polygonized_arctic_ear_1deg");
+  checkRotationsAndReverse(
+    southMirror(gdalEarN),
+    "gdal_polygonized_antarctic_ear_1deg"
+  );
+  checkRotationsAndReverse(asymBeringFlat, "asymmetric_bering_eastFlat74");
+  checkRotationsAndReverse(
+    southMirror(asymBeringFlat),
+    "asymmetric_bering_eastFlat74_S"
+  );
+  checkRotationsAndReverse(asymBeringRise, "asymmetric_bering_eastRise74.5");
+  checkRotationsAndReverse(
+    [
+      [-180, 70],
+      [-180, 74],
+      [-179, 73.5],
+      [-178, 73.6],
+      [-177, 71.0],
+      [-90, 73],
+      [0, 76],
+      [90, 73],
+      [177, 71.0],
+      [178, 73.6],
+      [179, 73.5],
+      [180, 74],
+      [180, 70],
+      [-180, 70],
+    ],
+    "noisySeamEarArctic"
+  );
+
+  // Monotone polar caps: gridded180 (step=0.5..5.0), arctic_1deg_seaice_78_80 (50%), dupWallPolar (50% intact!)
+  for (const step of [0.5, 2.5, 3.0, 4.0, 5.0]) {
+    const r = [
+      [-180, 70],
+      [-180, 70 + step],
+      [-90, 75],
+      [0, 80],
+      [90, 75],
+      [180, 70 + step],
+      [180, 70],
+      [-180, 70],
+    ];
+    t.equal(isClockwise(r), false, `gridded180 step=${step} stays polar CCW`);
+    t.equal(
+      isClockwise([...r].reverse()),
+      true,
+      `gridded180 step=${step} reversed stays polar CW`
+    );
+  }
+  checkRotationsAndReverse(
+    [
+      [-180, 78],
+      [-180, 79],
+      [-120, 79.5],
+      [0, 80],
+      [120, 79.5],
+      [180, 79],
+      [180, 78],
+      [-180, 78],
+    ],
+    "arctic_1deg_seaice_78_80"
+  );
+  checkRotationsAndReverse(
+    [
+      [-180, 70],
+      [-180, 70.5],
+      [-180, 70],
+      [-180, 70.5],
+      [-90, 70.7],
+      [0, 71.0],
+      [90, 70.7],
+      [180, 70.5],
+      [180, 70],
+      [180, 70.5],
+      [180, 70],
+      [-180, 70],
+    ],
+    "dupWallPolar_50pct"
+  );
+
+  for (const [label, ring] of [
+    [
+      "coarseGriddedN_179.5",
+      makeGriddedPolarGrid(73.0, 3.0, 5.0, true, 10, 179.5),
+    ],
+    [
+      "coarseGriddedS_179.5",
+      makeGriddedPolarGrid(-73.0, 3.0, 5.0, false, 10, 179.5),
+    ],
+    [
+      "coarse_15deg_172.5",
+      makeGriddedPolarGrid(73.0, 3.0, 5.0, true, 15, 172.5),
+    ],
+    [
+      "coarse_15deg_174.999",
+      makeGriddedPolarGrid(73.0, 3.0, 5.0, true, 15, 174.999),
+    ],
+    [
+      "coarse_15deg_S_172.5",
+      makeGriddedPolarGrid(-73.0, 3.0, 5.0, false, 15, 172.5),
+    ],
+    ["gridded45deg", makeGriddedPolarGrid(73.0, 3.0, 5.0, true, 45, 180)],
+    ["gridded60deg", makeGriddedPolarGrid(73.0, 3.0, 5.0, true, 60, 180)],
+    ["highStep_5.89", makeGriddedPolarGrid(73.0, 3.0, 5.89, true, 10, 180)],
+    ["highStep_5.95", makeGriddedPolarGrid(73.0, 3.0, 5.95, true, 10, 180)],
+    ["highStepS_5.9", makeGriddedPolarGrid(-73.0, 3.0, 5.9, false, 10, 180)],
+    [
+      "step_equals_full_amp_N",
+      makeGriddedPolarGrid(73.0, 3.0, 6.0, true, 10, 180),
+    ],
+    [
+      "step_equals_full_amp_phase7",
+      makeGriddedPolarGrid(73.0, 3.0, 6.0, true, 15, 180, 7.5),
+    ],
+    [
+      "step_equals_full_amp_S",
+      makeGriddedPolarGrid(-73.0, 3.0, 6.0, false, 10, 180),
+    ],
+    [
+      "beringArctic_dip71",
+      [
+        [-180, 70],
+        [-180, 74],
+        [-150, 71],
+        [-90, 73],
+        [0, 75],
+        [90, 73],
+        [150, 71],
+        [180, 74],
+        [180, 70],
+        [-180, 70],
+      ],
+    ],
+    [
+      "beringArctic_dip72_exactMid",
+      [
+        [-180, 70],
+        [-180, 74],
+        [-150, 72],
+        [-90, 73],
+        [0, 75],
+        [90, 73],
+        [150, 72],
+        [180, 74],
+        [180, 70],
+        [-180, 70],
+      ],
+    ],
+  ] as Array<[string, number[][]]>) {
+    t.equal(isClockwise(ring), false, `${label} stays polar CCW`);
+    t.equal(
+      isClockwise([...ring].reverse()),
+      true,
+      `${label} reversed stays polar CW`
+    );
+  }
+
+  // C84-F3: Coordinate [minX,minY,maxX,maxY] bboxes (@turf/bbox/GDAL/PostGIS) never flip polar caps
+  const polarCircleN: number[][] = [];
+  for (let i = 0; i < 100; i++) {
+    const lon = -180 + i * 3.6;
+    polarCircleN.push([lon, 75 + 2 * Math.sin((lon * Math.PI) / 90)]);
+  }
+  polarCircleN.push(polarCircleN[0]);
+  const coordBBox = (ring: number[][]): [number, number, number, number] => {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const [x, y] of ring) {
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+    return [minX, minY, maxX, maxY];
+  };
+  const gridded1795 = [
+    [-179.5, 70],
+    [-179.5, 70.5],
+    [-90, 75],
+    [0, 80],
+    [90, 75],
+    [179.5, 70.5],
+    [179.5, 70],
+    [-179.5, 70],
+  ];
+  const makeGeodesicCircle = (
+    lon0Deg: number,
+    lat0Deg: number,
+    radiusDeg: number,
+    steps: number
+  ): number[][] => {
+    const rad = Math.PI / 180;
+    const deg = 180 / Math.PI;
+    const phi0 = lat0Deg * rad;
+    const lam0 = lon0Deg * rad;
+    const d = radiusDeg * rad;
+    const ring: number[][] = [];
+    for (let i = 0; i < steps; i++) {
+      const brng = (-2 * Math.PI * i) / steps;
+      const sinLat =
+        Math.sin(phi0) * Math.cos(d) +
+        Math.cos(phi0) * Math.sin(d) * Math.cos(brng);
+      const lat = Math.asin(Math.max(-1, Math.min(1, sinLat)));
+      const lon =
+        lam0 +
+        Math.atan2(
+          Math.sin(brng) * Math.sin(d) * Math.cos(phi0),
+          Math.cos(d) - Math.sin(phi0) * sinLat
+        );
+      const lonDeg = ((((lon * deg + 180) % 360) + 360) % 360) - 180;
+      ring.push([lonDeg, lat * deg]);
+    }
+    ring.push([...ring[0]]);
+    return ring;
+  };
+  for (const [label, ring] of [
+    ["polarCircleN", polarCircleN],
+    ["gridded1795", gridded1795],
+    ["geodesicArctic_lon0", makeGeodesicCircle(0, 84, 10, 64)],
+    ["geodesicArctic_lon90", makeGeodesicCircle(90, 84, 10, 64)],
+    ["geodesicArctic_lon180", makeGeodesicCircle(180, 84, 10, 64)],
+    ["geodesicArctic_lon-90", makeGeodesicCircle(-90, 84, 10, 64)],
+    ["geodesicAntarctic_lon0", makeGeodesicCircle(0, -84, 10, 64)],
+    ["geodesicAntarctic_lon180", makeGeodesicCircle(180, -84, 10, 64)],
+  ] as Array<[string, number[][]]>) {
+    const bb = coordBBox(ring);
+    t.equal(
+      isClockwise({ type: "LineString", coordinates: ring, bbox: bb }),
+      false,
+      `${label} with coordinate bbox stays polar CCW`
+    );
+    t.equal(
+      isClockwise({
+        type: "LineString",
+        coordinates: [...ring].reverse(),
+        bbox: bb,
+      }),
+      true,
+      `${label} reversed with coordinate bbox stays polar CW`
+    );
+  }
+
+  t.end();
+});
+
+test("isClockwise -- R3 seam-shoulder continuity, reprojection bow, & asymmetric seam walls (R2-1)", (t) => {
+  const southMirror = (ringCCW: number[][]): number[][] =>
+    [...ringCCW.map(([x, y]) => [x, -y])].reverse();
+
+  const checkRotationsAndReverse = (ringCCW: number[][], label: string) => {
+    const verts = ringCCW.slice(0, -1);
+    for (let r = 0; r < verts.length; r++) {
+      const rot = [...verts.slice(r), ...verts.slice(0, r)];
+      rot.push(rot[0]);
+      const cwRot = [...rot].reverse();
+      t.equal(isClockwise(rot), false, `${label} CCW rot ${r}`);
+      t.equal(isClockwise(cwRot), true, `${label} CW rot ${r}`);
+    }
+  };
+
+  // Continuous eps sweep on GDAL polygonized ear (eliminates -1e-9 IEEE-754 pinhole & +eps reprojection cliff)
+  const epsList = [
+    -1e-4, -1e-8, -2e-9, -1e-9, -5e-10, 0, 5e-10, 1e-9, 2e-9, 1e-8, 1e-4, 0.02,
+  ];
+  for (const eps of epsList) {
+    const gdalEarN = [
+      [-180, 70],
+      [-180, 74],
+      [-179, 74 + eps],
+      [-179, 71],
+      [-120, 71],
+      [-120, 73],
+      [-60, 73],
+      [-60, 76],
+      [60, 76],
+      [60, 73],
+      [120, 73],
+      [120, 71],
+      [179, 71],
+      [179, 74 + eps],
+      [180, 74],
+      [180, 70],
+      [-180, 70],
+    ];
+    const gdalEarS = southMirror(gdalEarN);
+    t.equal(isClockwise(gdalEarN), false, `gdalEarN CCW eps=${eps}`);
+    t.equal(
+      isClockwise([...gdalEarN].reverse()),
+      true,
+      `gdalEarN CW eps=${eps}`
+    );
+    t.equal(isClockwise(gdalEarS), false, `gdalEarS CCW eps=${eps}`);
+    t.equal(
+      isClockwise([...gdalEarS].reverse()),
+      true,
+      `gdalEarS CW eps=${eps}`
+    );
+
+    const beringStepN = [
+      [-180, 70],
+      [-180, 74],
+      [-179, 74 + eps],
+      [-150, 71],
+      [-90, 73],
+      [0, 75],
+      [90, 73],
+      [150, 71],
+      [179, 74 + eps],
+      [180, 74],
+      [180, 70],
+      [-180, 70],
+    ];
+    const beringStepS = southMirror(beringStepN);
+    t.equal(isClockwise(beringStepN), false, `beringStepN CCW eps=${eps}`);
+    t.equal(
+      isClockwise([...beringStepN].reverse()),
+      true,
+      `beringStepN CW eps=${eps}`
+    );
+    t.equal(isClockwise(beringStepS), false, `beringStepS CCW eps=${eps}`);
+    t.equal(
+      isClockwise([...beringStepS].reverse()),
+      true,
+      `beringStepS CW eps=${eps}`
+    );
+  }
+
+  // Reprojected Polar Stereographic (EPSG:3413 -> WGS84) ear with +0.02 deg bow across top
+  const reprojPolarStereo = [
+    [-180, 70],
+    [-180, 74],
+    [-178, 74.02],
+    [-176, 74.01],
+    [-176, 71],
+    [-90, 73],
+    [0, 75.5],
+    [90, 73],
+    [176, 71],
+    [176, 74.01],
+    [178, 74.02],
+    [180, 74],
+    [180, 70],
+    [-180, 70],
+  ];
+  checkRotationsAndReverse(reprojPolarStereo, "reprojPolarStereo_N");
+  checkRotationsAndReverse(
+    southMirror(reprojPolarStereo),
+    "reprojPolarStereo_S"
+  );
+
+  // Asymmetric seam walls (west [70, 74], east [70, 75]) with 2-step GDAL staircases & smooth Bering descents
+  const gdal2StepAsym = [
+    [-179.5, 70],
+    [-179.5, 74],
+    [-150, 74.5],
+    [-90, 75.5],
+    [0, 76],
+    [90, 75.5],
+    [177.5, 71],
+    [177.5, 74.5],
+    [178.5, 74.5],
+    [178.5, 75],
+    [179.5, 75],
+    [179.5, 70],
+    [-179.5, 70],
+  ];
+  const gdal2StepAsymBothFullAmp = [
+    [-179.5, 70],
+    [-179.5, 74],
+    [-178.5, 74],
+    [-178.5, 71],
+    [-90, 73],
+    [0, 74],
+    [90, 73],
+    [177.5, 71],
+    [177.5, 74.5],
+    [178.5, 74.5],
+    [178.5, 75],
+    [179.5, 75],
+    [179.5, 70],
+    [-179.5, 70],
+  ];
+  const smoothAsymBering = [
+    [-179.5, 70],
+    [-179.5, 74],
+    [-150, 74.5],
+    [-90, 75.5],
+    [0, 76],
+    [90, 75.5],
+    [170, 71],
+    [177.5, 73.5],
+    [178.5, 74.3],
+    [179.5, 75],
+    [179.5, 70],
+    [-179.5, 70],
+  ];
+  checkRotationsAndReverse(gdal2StepAsym, "gdal2StepAsym_N");
+  checkRotationsAndReverse(southMirror(gdal2StepAsym), "gdal2StepAsym_S");
+  checkRotationsAndReverse(
+    gdal2StepAsymBothFullAmp,
+    "gdal2StepAsymBothFullAmp_N"
+  );
+  checkRotationsAndReverse(
+    southMirror(gdal2StepAsymBothFullAmp),
+    "gdal2StepAsymBothFullAmp_S"
+  );
+  checkRotationsAndReverse(smoothAsymBering, "smoothAsymBering_N");
+  checkRotationsAndReverse(southMirror(smoothAsymBering), "smoothAsymBering_S");
+
+  // Control: high-latitude planar band rising strictly above attachLat + leadTol right next to the seam stays planar
+  const planarHighLatSeamPeninsula = [
+    [-180, 65],
+    [180, 65],
+    [180, 77],
+    [170, 79],
+    [140, 71],
+    [0, 79],
+    [-140, 71],
+    [-170, 79],
+    [-180, 77],
+    [-180, 65],
+  ];
+  checkRotationsAndReverse(
+    planarHighLatSeamPeninsula,
+    "planarHighLatSeamPeninsula_N"
+  );
+  checkRotationsAndReverse(
+    southMirror(planarHighLatSeamPeninsula),
+    "planarHighLatSeamPeninsula_S"
   );
 
   t.end();
