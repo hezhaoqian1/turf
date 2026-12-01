@@ -1,10 +1,16 @@
 import { Polygon, Feature, GeoJsonProperties, Point, Position } from "geojson";
 import {
-  coordinatesEqual,
+  ExactDyadic,
+  FloatArea2Estimate,
+  classifyMidpointInRingExact,
+  classifyPointInRingExact,
+  compareExactDyadic,
+  pointInRingExact,
   ringSignedArea,
-  ringSignedAreaExactSign,
+  ringSignedArea2Exact,
+  ringSignedArea2Float,
 } from "./util.js";
-import { multiPoint, polygon, point } from "@turf/helpers";
+import { multiPoint, polygon } from "@turf/helpers";
 import { envelope } from "@turf/envelope";
 import { booleanPointInPolygon } from "@turf/boolean-point-in-polygon";
 import { Edge } from "./Edge.js";
@@ -24,14 +30,37 @@ function bboxContains(outer: BBox2D, inner: BBox2D): boolean {
   );
 }
 
+function safeMidpoint(a: number, b: number): number {
+  const diff = b - a;
+  return Number.isFinite(diff) ? a + diff * 0.5 : a * 0.5 + b * 0.5;
+}
+
+function compareSpans(
+  loA: number,
+  hiA: number,
+  loB: number,
+  hiB: number
+): number {
+  const dA = hiA - loA;
+  const dB = hiB - loB;
+  if (dA !== dB) {
+    return dA > dB ? 1 : -1;
+  }
+  if (!Number.isFinite(dA)) {
+    const hA = hiA * 0.5 - loA * 0.5;
+    const hB = hiB * 0.5 - loB * 0.5;
+    return hA > hB ? 1 : hA < hB ? -1 : 0;
+  }
+  return 0;
+}
+
 function tryScanlineSlab(
   ring: Position[],
-  outerPoly: Feature<Polygon, GeoJsonProperties>,
   lo: number,
   hi: number,
   swapXY: boolean
 ): Position | undefined {
-  const mid = lo + (hi - lo) / 2;
+  const mid = safeMidpoint(lo, hi);
   if (!(mid > lo && mid < hi)) return undefined;
   const axis = swapXY ? 0 : 1;
   const cross = swapXY ? 1 : 0;
@@ -42,40 +71,45 @@ function tryScanlineSlab(
     const aA = a[axis];
     const bA = b[axis];
     if ((aA < mid && bA > mid) || (bA < mid && aA > mid)) {
-      const t = (mid - aA) / (bA - aA);
-      xs.push(a[cross] + t * (b[cross] - a[cross]));
+      const denom = bA - aA;
+      const t =
+        Number.isFinite(denom) && denom !== 0
+          ? (mid - aA) / denom
+          : (mid * 0.5 - aA * 0.5) / (bA * 0.5 - aA * 0.5);
+      const aC = a[cross];
+      const bC = b[cross];
+      const dC = bC - aC;
+      const x = Number.isFinite(dC) ? aC + t * dC : (1 - t) * aC + t * bC;
+      if (Number.isFinite(x)) {
+        xs.push(x);
+      }
     }
   }
   if (xs.length < 2) return undefined;
   xs.sort((a, b) => a - b);
 
   let bestIdx = -1;
-  let bestWidth = -1;
   for (let k = 0; k + 1 < xs.length; k += 2) {
-    const w = xs[k + 1] - xs[k];
-    if (w > bestWidth) {
-      bestWidth = w;
+    if (xs[k + 1] <= xs[k]) continue;
+    if (
+      bestIdx < 0 ||
+      compareSpans(xs[k], xs[k + 1], xs[bestIdx], xs[bestIdx + 1]) > 0
+    ) {
       bestIdx = k;
     }
   }
-  if (bestIdx >= 0 && bestWidth > 0) {
-    const c = xs[bestIdx] + bestWidth / 2;
+  if (bestIdx >= 0) {
+    const c = safeMidpoint(xs[bestIdx], xs[bestIdx + 1]);
     const cand: Position = swapXY ? [mid, c] : [c, mid];
-    if (
-      booleanPointInPolygon(point(cand), outerPoly, { ignoreBoundary: true })
-    ) {
+    if (pointInRingExact(cand, ring, true)) {
       return cand;
     }
   }
   for (let k = 0; k + 1 < xs.length; k += 2) {
-    if (k === bestIdx) continue;
-    const w = xs[k + 1] - xs[k];
-    if (w <= 0) continue;
-    const c = xs[k] + w / 2;
+    if (k === bestIdx || xs[k + 1] <= xs[k]) continue;
+    const c = safeMidpoint(xs[k], xs[k + 1]);
     const cand: Position = swapXY ? [mid, c] : [c, mid];
-    if (
-      booleanPointInPolygon(point(cand), outerPoly, { ignoreBoundary: true })
-    ) {
+    if (pointInRingExact(cand, ring, true)) {
       return cand;
     }
   }
@@ -84,7 +118,6 @@ function tryScanlineSlab(
 
 function findScanlineInteriorPoint(
   ring: Position[],
-  outerPoly: Feature<Polygon, GeoJsonProperties>,
   swapXY: boolean
 ): Position | undefined {
   const n = ring.length - 1;
@@ -105,73 +138,24 @@ function findScanlineInteriorPoint(
   if (uniq.length < 2) return undefined;
 
   let bestJ = 0;
-  let bestSpan = -1;
-  for (let j = 0; j < uniq.length - 1; j++) {
-    const span = uniq[j + 1] - uniq[j];
-    if (span > bestSpan) {
-      bestSpan = span;
+  for (let j = 1; j < uniq.length - 1; j++) {
+    if (compareSpans(uniq[j], uniq[j + 1], uniq[bestJ], uniq[bestJ + 1]) > 0) {
       bestJ = j;
     }
   }
 
-  const first = tryScanlineSlab(
-    ring,
-    outerPoly,
-    uniq[bestJ],
-    uniq[bestJ + 1],
-    swapXY
-  );
+  const first = tryScanlineSlab(ring, uniq[bestJ], uniq[bestJ + 1], swapXY);
   if (first) return first;
 
-  const slabs: Array<{ lo: number; hi: number; span: number }> = [];
+  const slabs: Array<{ lo: number; hi: number }> = [];
   for (let j = 0; j < uniq.length - 1; j++) {
     if (j === bestJ) continue;
-    slabs.push({ lo: uniq[j], hi: uniq[j + 1], span: uniq[j + 1] - uniq[j] });
+    slabs.push({ lo: uniq[j], hi: uniq[j + 1] });
   }
-  slabs.sort((a, b) => b.span - a.span);
+  slabs.sort((a, b) => compareSpans(b.lo, b.hi, a.lo, a.hi));
   for (let j = 0; j < slabs.length; j++) {
-    const pt = tryScanlineSlab(
-      ring,
-      outerPoly,
-      slabs[j].lo,
-      slabs[j].hi,
-      swapXY
-    );
+    const pt = tryScanlineSlab(ring, slabs[j].lo, slabs[j].hi, swapXY);
     if (pt) return pt;
-  }
-  return undefined;
-}
-
-function findFallbackTestPoint(
-  testEdgeRing: EdgeRing,
-  shell: EdgeRing
-): Position | undefined {
-  // Prefer midpoint of longest edge of testEdgeRing
-  let bestMid: Position | undefined;
-  let bestLenSq = -1;
-  for (let i = 0; i < testEdgeRing.length; i++) {
-    const edge = testEdgeRing.get(i);
-    const a = edge.from.coordinates;
-    const b = edge.to.coordinates;
-    const dx = b[0] - a[0];
-    const dy = b[1] - a[1];
-    const lenSq = dx * dx + dy * dy;
-    if (lenSq > bestLenSq) {
-      const mx = a[0] + dx / 2;
-      const my = a[1] + dy / 2;
-      if ((mx !== a[0] || my !== a[1]) && (mx !== b[0] || my !== b[1])) {
-        bestLenSq = lenSq;
-        bestMid = [mx, my];
-      }
-    }
-  }
-  if (bestMid) return bestMid;
-
-  for (let i = 0; i < testEdgeRing.length; i++) {
-    const pt = testEdgeRing.get(i).from.coordinates;
-    if (!shell.some((edge) => coordinatesEqual(pt, edge.from.coordinates))) {
-      return pt;
-    }
   }
   return undefined;
 }
@@ -190,8 +174,12 @@ class EdgeRing {
   private outerPolygon?: Feature<Polygon, GeoJsonProperties>;
   private envelope?: Feature<Polygon, GeoJsonProperties>;
   private bbox?: BBox2D;
+  private ringView?: Position[];
   private cachedSignedArea?: number;
+  private cachedArea2Est?: FloatArea2Estimate;
+  private cachedExactSignedArea2?: ExactDyadic;
   private cachedSignedAreaSign?: -1 | 0 | 1;
+  private cachedInteriorPoint?: Position | null;
 
   constructor() {
     this.edges = [];
@@ -200,8 +188,12 @@ class EdgeRing {
     this.outerPolygon = undefined;
     this.envelope = undefined; //< Caches Envelope representation
     this.bbox = undefined;
+    this.ringView = undefined;
     this.cachedSignedArea = undefined;
+    this.cachedArea2Est = undefined;
+    this.cachedExactSignedArea2 = undefined;
     this.cachedSignedAreaSign = undefined;
+    this.cachedInteriorPoint = undefined;
   }
 
   /**
@@ -216,8 +208,12 @@ class EdgeRing {
     this.outerPolygon = undefined;
     this.envelope = undefined;
     this.bbox = undefined;
+    this.ringView = undefined;
     this.cachedSignedArea = undefined;
+    this.cachedArea2Est = undefined;
+    this.cachedExactSignedArea2 = undefined;
     this.cachedSignedAreaSign = undefined;
+    this.cachedInteriorPoint = undefined;
   }
 
   // Attaches an interior hole EdgeRing to this shell EdgeRing.
@@ -289,6 +285,35 @@ class EdgeRing {
     return (this.cachedSignedArea = ringSignedArea(coords));
   }
 
+  private getArea2Estimate(): FloatArea2Estimate {
+    if (this.cachedArea2Est !== undefined) return this.cachedArea2Est;
+    if (this.edges.length < 3) {
+      return (this.cachedArea2Est = {
+        signedArea2: 0,
+        errBound: 0,
+        reliable: true,
+      });
+    }
+    const coords = this.edges.map((edge) => edge.from.coordinates);
+    return (this.cachedArea2Est = ringSignedArea2Float(coords));
+  }
+
+  private getExactSignedArea2(): ExactDyadic {
+    if (this.cachedExactSignedArea2 !== undefined) {
+      return this.cachedExactSignedArea2;
+    }
+    if (this.edges.length < 3) {
+      return (this.cachedExactSignedArea2 = { num: 0n, exp: 0 });
+    }
+    const coords = this.edges.map((edge) => edge.from.coordinates);
+    return (this.cachedExactSignedArea2 = ringSignedArea2Exact(coords));
+  }
+
+  private getExactAbsArea2(): ExactDyadic {
+    const exact = this.getExactSignedArea2();
+    return exact.num < 0n ? { num: -exact.num, exp: exact.exp } : exact;
+  }
+
   private getSignedAreaSign(): -1 | 0 | 1 {
     if (this.cachedSignedAreaSign !== undefined) {
       return this.cachedSignedAreaSign;
@@ -296,8 +321,37 @@ class EdgeRing {
     if (this.edges.length < 3) {
       return (this.cachedSignedAreaSign = 0);
     }
-    const coords = this.edges.map((edge) => edge.from.coordinates);
-    return (this.cachedSignedAreaSign = ringSignedAreaExactSign(coords));
+    const est = this.getArea2Estimate();
+    if (est.reliable && Math.abs(est.signedArea2) > est.errBound) {
+      return (this.cachedSignedAreaSign = est.signedArea2 > 0 ? 1 : -1);
+    }
+    const exact = this.getExactSignedArea2();
+    return (this.cachedSignedAreaSign =
+      exact.num > 0n ? 1 : exact.num < 0n ? -1 : 0);
+  }
+
+  private static compareAbsArea(a: EdgeRing, b: EdgeRing): -1 | 0 | 1 {
+    const estA = a.getArea2Estimate();
+    const estB = b.getArea2Estimate();
+    if (estA.reliable && estB.reliable) {
+      const absA = Math.abs(estA.signedArea2);
+      const absB = Math.abs(estB.signedArea2);
+      const margin = 2 * (estA.errBound + estB.errBound);
+      if (absA - absB > margin) return 1;
+      if (absB - absA > margin) return -1;
+    }
+    return compareExactDyadic(a.getExactAbsArea2(), b.getExactAbsArea2());
+  }
+
+  private getRingView(): Position[] {
+    if (this.ringView) return this.ringView;
+    if (this.edges.length === 0) return (this.ringView = []);
+    const coords = new Array<Position>(this.edges.length + 1);
+    for (let i = 0; i < this.edges.length; i++) {
+      coords[i] = this.edges[i].from.coordinates;
+    }
+    coords[this.edges.length] = this.edges[0].from.coordinates;
+    return (this.ringView = coords);
   }
 
   private getRingCoordinates(): Position[] {
@@ -328,13 +382,58 @@ class EdgeRing {
   }
 
   private getInteriorPoint(): Position | undefined {
-    if (this.edges.length < 3) return undefined;
-    const outerPoly = this.getOuterPolygon();
-    const ring = outerPoly.geometry.coordinates[0];
-    return (
-      findScanlineInteriorPoint(ring, outerPoly, false) ??
-      findScanlineInteriorPoint(ring, outerPoly, true)
-    );
+    if (this.cachedInteriorPoint !== undefined) {
+      return this.cachedInteriorPoint ?? undefined;
+    }
+    if (this.edges.length < 3) {
+      this.cachedInteriorPoint = null;
+      return undefined;
+    }
+    const ring = this.getRingView();
+    const pt =
+      findScanlineInteriorPoint(ring, false) ??
+      findScanlineInteriorPoint(ring, true);
+    this.cachedInteriorPoint = pt ?? null;
+    return pt;
+  }
+
+  private static isRingContainedInShell(
+    testEdgeRing: EdgeRing,
+    testInteriorPt: Position | undefined,
+    shell: EdgeRing
+  ): boolean {
+    const shellRing = shell.getRingView();
+    if (testInteriorPt) {
+      return classifyPointInRingExact(testInteriorPt, shellRing) > 0;
+    }
+
+    // Fallback when scanline found no float64 interior point (e.g. thin sliver):
+    // First classify actual vertices of testEdgeRing against shell.
+    for (let i = 0; i < testEdgeRing.edges.length; i++) {
+      const cls = classifyPointInRingExact(
+        testEdgeRing.edges[i].from.coordinates,
+        shellRing
+      );
+      if (cls !== 0) {
+        return cls > 0;
+      }
+    }
+
+    // All vertices lie on shell's boundary (e.g. inscribed thin hole):
+    // Classify exact dyadic edge midpoints of testEdgeRing against shell.
+    for (let i = 0; i < testEdgeRing.edges.length; i++) {
+      const edge = testEdgeRing.edges[i];
+      const cls = classifyMidpointInRingExact(
+        edge.from.coordinates,
+        edge.to.coordinates,
+        shellRing
+      );
+      if (cls !== 0) {
+        return cls > 0;
+      }
+    }
+
+    return false;
   }
 
   /**
@@ -422,11 +521,9 @@ class EdgeRing {
     shellList: EdgeRing[]
   ): EdgeRing | undefined {
     const testBBox = testEdgeRing.getBBox();
-    const testAbsArea = Math.abs(testEdgeRing.signedArea());
     const interiorPt = testEdgeRing.getInteriorPoint();
 
     let minShell: EdgeRing | undefined;
-    let minShellAbsArea = Infinity;
 
     for (let i = 0; i < shellList.length; i++) {
       const shell = shellList[i];
@@ -446,35 +543,21 @@ class EdgeRing {
         continue;
       }
 
-      const shellAbsArea = Math.abs(shell.signedArea());
-      if (shellAbsArea <= testAbsArea) {
+      if (EdgeRing.compareAbsArea(shell, testEdgeRing) <= 0) {
         continue;
       }
-      if (minShell && shellAbsArea > minShellAbsArea) {
+      const cmpMin = minShell ? EdgeRing.compareAbsArea(shell, minShell) : -1;
+      if (cmpMin > 0) {
         continue;
       }
 
-      const testPt = interiorPt ?? findFallbackTestPoint(testEdgeRing, shell);
-      if (!testPt) continue;
-
-      if (
-        booleanPointInPolygon(point(testPt), shell.getOuterPolygon(), {
-          ignoreBoundary: true,
-        })
-      ) {
-        if (!minShell || shellAbsArea < minShellAbsArea) {
+      if (EdgeRing.isRingContainedInShell(testEdgeRing, interiorPt, shell)) {
+        if (!minShell || cmpMin < 0) {
           minShell = shell;
-          minShellAbsArea = shellAbsArea;
-        } else if (shellAbsArea === minShellAbsArea) {
+        } else {
           const shellPt = shell.getInteriorPoint();
-          if (
-            shellPt &&
-            booleanPointInPolygon(point(shellPt), minShell.getOuterPolygon(), {
-              ignoreBoundary: true,
-            })
-          ) {
+          if (EdgeRing.isRingContainedInShell(shell, shellPt, minShell)) {
             minShell = shell;
-            minShellAbsArea = shellAbsArea;
           }
         }
       }

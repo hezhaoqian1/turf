@@ -7,6 +7,17 @@ const F64_VIEW = new DataView(F64_BUF);
 
 type Dyadic = [bigint, number];
 
+export interface ExactDyadic {
+  num: bigint;
+  exp: number;
+}
+
+export interface FloatArea2Estimate {
+  signedArea2: number;
+  errBound: number;
+  reliable: boolean;
+}
+
 function isSafeFloatCoord(x: number): boolean {
   const ax = Math.abs(x);
   return ax === 0 || (ax >= 1e-120 && ax <= 1e120);
@@ -28,10 +39,39 @@ function scaleDyadic(m: bigint, e: number, minE: number): bigint {
   return m === 0n ? 0n : m << BigInt(e - minE);
 }
 
-function orient2dBigSign(p1: number[], p2: number[], q: number[]): -1 | 0 | 1 {
+function compareDyadic(a: Dyadic, b: Dyadic): -1 | 0 | 1 {
+  const am = a[0];
+  const bm = b[0];
+  if (am === 0n) return bm === 0n ? 0 : bm > 0n ? -1 : 1;
+  if (bm === 0n) return am > 0n ? 1 : -1;
+  if (am < 0n && bm > 0n) return -1;
+  if (am > 0n && bm < 0n) return 1;
+  const diff = a[1] - b[1];
+  const lhs = diff > 0 ? am << BigInt(diff) : am;
+  const rhs = diff < 0 ? bm << BigInt(-diff) : bm;
+  return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
+}
+
+function midpointDyadic(a: number, b: number): Dyadic {
+  const [am, ae] = floatToDyadic(a);
+  const [bm, be] = floatToDyadic(b);
+  if (am === 0n && bm === 0n) return [0n, 0];
+  if (am === 0n) return [bm, be - 1];
+  if (bm === 0n) return [am, ae - 1];
+  const minE = ae < be ? ae : be;
+  const sum = scaleDyadic(am, ae, minE) + scaleDyadic(bm, be, minE);
+  return sum === 0n ? [0n, 0] : [sum, minE - 1];
+}
+
+function orient2dDyadicSign(
+  p1: number[],
+  p2: number[],
+  qx: Dyadic,
+  qy: Dyadic
+): -1 | 0 | 1 {
   const [x1m, x1e] = floatToDyadic(p1[0]);
   const [x2m, x2e] = floatToDyadic(p2[0]);
-  const [x3m, x3e] = floatToDyadic(q[0]);
+  const [x3m, x3e] = qx;
   let minEx = Infinity;
   if (x1m !== 0n && x1e < minEx) minEx = x1e;
   if (x2m !== 0n && x2e < minEx) minEx = x2e;
@@ -40,7 +80,7 @@ function orient2dBigSign(p1: number[], p2: number[], q: number[]): -1 | 0 | 1 {
 
   const [y1m, y1e] = floatToDyadic(p1[1]);
   const [y2m, y2e] = floatToDyadic(p2[1]);
-  const [y3m, y3e] = floatToDyadic(q[1]);
+  const [y3m, y3e] = qy;
   let minEy = Infinity;
   if (y1m !== 0n && y1e < minEy) minEy = y1e;
   if (y2m !== 0n && y2e < minEy) minEy = y2e;
@@ -56,6 +96,10 @@ function orient2dBigSign(p1: number[], p2: number[], q: number[]): -1 | 0 | 1 {
 
   const det = (bx - ax) * (cy - by) - (cx - bx) * (by - ay);
   return det > 0n ? 1 : det < 0n ? -1 : 0;
+}
+
+function orient2dBigSign(p1: number[], p2: number[], q: number[]): -1 | 0 | 1 {
+  return orient2dDyadicSign(p1, p2, floatToDyadic(q[0]), floatToDyadic(q[1]));
 }
 
 /**
@@ -123,43 +167,46 @@ export function ringSignedArea(coords: number[][]): number {
   return sum / 2;
 }
 
-// Computes the exact sign of the signed 2D area of an open vertex sequence (1 = CCW, -1 = CW, 0 = zero area).
-export function ringSignedAreaExactSign(coords: number[][]): -1 | 0 | 1 {
+// Computes origin-shifted float64 2x signed area and a conservative rounding error bound.
+export function ringSignedArea2Float(coords: number[][]): FloatArea2Estimate {
   const n = coords.length;
-  if (n < 3) return 0;
+  if (n < 3) {
+    return { signedArea2: 0, errBound: 0, reliable: true };
+  }
 
-  let allSafe = true;
   for (let i = 0; i < n; i++) {
     if (!isSafeFloatCoord(coords[i][0]) || !isSafeFloatCoord(coords[i][1])) {
-      allSafe = false;
-      break;
+      return { signedArea2: 0, errBound: Infinity, reliable: false };
     }
   }
 
-  if (allSafe) {
-    const x0 = coords[0][0];
-    const y0 = coords[0][1];
-    const absX0 = Math.abs(x0);
-    const absY0 = Math.abs(y0);
-    let sum = 0;
-    let errScale = 0;
-    for (let i = 1; i < n - 1; i++) {
-      const a = coords[i];
-      const b = coords[i + 1];
-      const ax = a[0] - x0;
-      const ay = a[1] - y0;
-      const bx = b[0] - x0;
-      const by = b[1] - y0;
-      sum += ax * by - bx * ay;
-      errScale +=
-        (Math.abs(a[0]) + absX0) * (Math.abs(b[1]) + absY0) +
-        (Math.abs(b[0]) + absX0) * (Math.abs(a[1]) + absY0);
-    }
-    const err = Math.max(16, 4 * n) * Number.EPSILON * errScale;
-    if (Math.abs(sum) > err) {
-      return sum > 0 ? 1 : -1;
-    }
+  const x0 = coords[0][0];
+  const y0 = coords[0][1];
+  const absX0 = Math.abs(x0);
+  const absY0 = Math.abs(y0);
+  let sum = 0;
+  let errScale = 0;
+  for (let i = 1; i < n - 1; i++) {
+    const a = coords[i];
+    const b = coords[i + 1];
+    const ax = a[0] - x0;
+    const ay = a[1] - y0;
+    const bx = b[0] - x0;
+    const by = b[1] - y0;
+    sum += ax * by - bx * ay;
+    errScale +=
+      (Math.abs(a[0]) + absX0) * (Math.abs(b[1]) + absY0) +
+      (Math.abs(b[0]) + absX0) * (Math.abs(a[1]) + absY0);
   }
+  const errBound = Math.max(16, 4 * n) * Number.EPSILON * errScale;
+  const reliable = Number.isFinite(sum) && Number.isFinite(errBound);
+  return { signedArea2: sum, errBound, reliable };
+}
+
+// Computes exact 2x signed area of an open vertex sequence as num * 2^exp.
+export function ringSignedArea2Exact(coords: number[][]): ExactDyadic {
+  const n = coords.length;
+  if (n < 3) return { num: 0n, exp: 0 };
 
   const dxList = new Array<Dyadic>(n);
   const dyList = new Array<Dyadic>(n);
@@ -173,7 +220,9 @@ export function ringSignedAreaExactSign(coords: number[][]): -1 | 0 | 1 {
     if (dx[0] !== 0n && dx[1] < minEx) minEx = dx[1];
     if (dy[0] !== 0n && dy[1] < minEy) minEy = dy[1];
   }
-  if (minEx === Infinity || minEy === Infinity) return 0;
+  if (minEx === Infinity || minEy === Infinity) {
+    return { num: 0n, exp: 0 };
+  }
 
   const x0 = scaleDyadic(dxList[0][0], dxList[0][1], minEx);
   const y0 = scaleDyadic(dyList[0][0], dyList[0][1], minEy);
@@ -185,7 +234,148 @@ export function ringSignedAreaExactSign(coords: number[][]): -1 | 0 | 1 {
     const by = scaleDyadic(dyList[i + 1][0], dyList[i + 1][1], minEy) - y0;
     sum += ax * by - bx * ay;
   }
-  return sum > 0n ? 1 : sum < 0n ? -1 : 0;
+  return sum === 0n ? { num: 0n, exp: 0 } : { num: sum, exp: minEx + minEy };
+}
+
+// Computes exact 2x unsigned area of an open vertex sequence as num * 2^exp (num >= 0n).
+export function ringAbsArea2Exact(coords: number[][]): ExactDyadic {
+  const signed = ringSignedArea2Exact(coords);
+  return signed.num < 0n ? { num: -signed.num, exp: signed.exp } : signed;
+}
+
+// Compares two exact dyadic numbers a.num * 2^a.exp and b.num * 2^b.exp.
+export function compareExactDyadic(a: ExactDyadic, b: ExactDyadic): -1 | 0 | 1 {
+  return compareDyadic([a.num, a.exp], [b.num, b.exp]);
+}
+
+// Computes the exact sign of the signed 2D area of an open vertex sequence (1 = CCW, -1 = CW, 0 = zero area).
+export function ringSignedAreaExactSign(coords: number[][]): -1 | 0 | 1 {
+  const est = ringSignedArea2Float(coords);
+  if (est.reliable && Math.abs(est.signedArea2) > est.errBound) {
+    return est.signedArea2 > 0 ? 1 : -1;
+  }
+  const exact = ringSignedArea2Exact(coords);
+  return exact.num > 0n ? 1 : exact.num < 0n ? -1 : 0;
+}
+
+// Classifies a point relative to a closed 2D ring: 1 = strictly inside, 0 = on boundary, -1 = strictly outside.
+export function classifyPointInRingExact(
+  pt: number[],
+  ring: number[][]
+): -1 | 0 | 1 {
+  const len = ring.length;
+  if (len < 4) return -1;
+  const px = pt[0];
+  const py = pt[1];
+  let winding = 0;
+
+  for (let i = 0; i < len - 1; i++) {
+    const a = ring[i];
+    const b = ring[i + 1];
+    const ax = a[0];
+    const ay = a[1];
+    const bx = b[0];
+    const by = b[1];
+
+    const minY = ay < by ? ay : by;
+    const maxY = ay > by ? ay : by;
+    if (py < minY || py > maxY) continue;
+
+    const maxX = ax > bx ? ax : bx;
+    if (px > maxX) continue;
+
+    const minX = ax < bx ? ax : bx;
+    if (px < minX) {
+      if (ay <= py && by > py) {
+        winding++;
+      } else if (by <= py && ay > py) {
+        winding--;
+      }
+      continue;
+    }
+
+    // Point is within the axis-aligned bounding box of segment [a, b].
+    if (
+      ax === bx ||
+      ay === by ||
+      (px === ax && py === ay) ||
+      (px === bx && py === by)
+    ) {
+      return 0;
+    }
+    const o = orientationIndex(a, b, pt);
+    if (o === 0) return 0;
+    if (ay <= py && by > py) {
+      if (o > 0) winding++;
+    } else if (by <= py && ay > py) {
+      if (o < 0) winding--;
+    }
+  }
+
+  return winding !== 0 ? 1 : -1;
+}
+
+// Exact point-in-ring predicate using winding number and exact orientation tests.
+export function pointInRingExact(
+  pt: number[],
+  ring: number[][],
+  ignoreBoundary = false
+): boolean {
+  const cls = classifyPointInRingExact(pt, ring);
+  return ignoreBoundary ? cls > 0 : cls >= 0;
+}
+
+// Classifies the exact dyadic midpoint of (p, q) relative to a closed 2D ring.
+export function classifyMidpointInRingExact(
+  p: number[],
+  q: number[],
+  ring: number[][]
+): -1 | 0 | 1 {
+  const len = ring.length;
+  if (len < 4) return -1;
+  const qx = midpointDyadic(p[0], q[0]);
+  const qy = midpointDyadic(p[1], q[1]);
+  let winding = 0;
+
+  for (let i = 0; i < len - 1; i++) {
+    const a = ring[i];
+    const b = ring[i + 1];
+    const ayD = floatToDyadic(a[1]);
+    const byD = floatToDyadic(b[1]);
+    const cmpAy = compareDyadic(ayD, qy);
+    const cmpBy = compareDyadic(byD, qy);
+
+    if ((cmpAy > 0 && cmpBy > 0) || (cmpAy < 0 && cmpBy < 0)) continue;
+
+    const axD = floatToDyadic(a[0]);
+    const bxD = floatToDyadic(b[0]);
+    const cmpAx = compareDyadic(axD, qx);
+    const cmpBx = compareDyadic(bxD, qx);
+
+    if (cmpAx < 0 && cmpBx < 0) continue;
+
+    if (cmpAx > 0 && cmpBx > 0) {
+      if (cmpAy <= 0 && cmpBy > 0) {
+        winding++;
+      } else if (cmpBy <= 0 && cmpAy > 0) {
+        winding--;
+      }
+      continue;
+    }
+
+    if (a[0] === b[0] || a[1] === b[1]) {
+      return 0;
+    }
+    const o = orient2dDyadicSign(a, b, qx, qy);
+    if (o === 0) return 0;
+    if (cmpAy <= 0 && cmpBy > 0) {
+      if (o > 0) winding++;
+    } else if (cmpBy <= 0 && cmpAy > 0) {
+      if (o < 0) winding--;
+    }
+  }
+
+  return winding !== 0 ? 1 : -1;
 }
 
 /**

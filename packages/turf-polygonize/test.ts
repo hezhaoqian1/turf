@@ -922,3 +922,181 @@ test("turf-polygonize -- nested GeometryCollection, DAG reuse, cycles, and deep 
 
   t.end();
 });
+
+test("turf-polygonize -- exact area and point-in-ring for pinched, nested, thin, and extreme-scale holes", (t) => {
+  // Defect 1a: WGS84 1-vertex-pinch hole whose float64 signedArea rounds equal to shell
+  const wgsShell: Position[] = [
+    [0, 1],
+    [180, 90],
+    [100, 0],
+    [0, 1],
+  ];
+  const wgsHole: Position[] = [
+    [1e-16, 1],
+    [100, 1e-16],
+    [180, 90],
+    [1e-16, 1],
+  ];
+  const wgsPinch = polygonize(
+    featureCollection([lineString(wgsShell), lineString(wgsHole)])
+  );
+  t.equal(wgsPinch.features.length, 2, "WGS84 1-vertex-pinch yields 2 polys");
+  t.deepEqual(
+    wgsPinch.features.map((f) => f.geometry.coordinates.length).sort(),
+    [1, 2],
+    "WGS84 1-vertex-pinch attaches hole despite equal float64 signedArea"
+  );
+
+  // Defect 1b: Nested 3-level A > B > C with float64-indistinguishable A & B areas
+  const wgsOuterA: Position[] = [
+    [-1e-16, 1],
+    [180, 90],
+    [100, -1e-16],
+    [-1e-16, 1],
+  ];
+  const wgsInnerC: Position[] = [
+    [80, 30],
+    [110, 30],
+    [110, 40],
+    [80, 30],
+  ];
+  const wgsNested = polygonize(
+    featureCollection([
+      lineString(wgsOuterA),
+      lineString(wgsShell),
+      lineString(wgsInnerC),
+    ])
+  );
+  t.equal(
+    wgsNested.features.length,
+    3,
+    "nested 3-level WGS84 pinch yields 3 polys"
+  );
+  t.deepEqual(
+    wgsNested.features.map((f) => f.geometry.coordinates.length).sort(),
+    [1, 2, 2],
+    "nested 3-level WGS84 pinch attaches B to A and C to B"
+  );
+
+  // Defect 1c: Extreme scales where float64 area and point-in-polygon overflow/underflow
+  const large = polygonize(
+    featureCollection([
+      lineString(squareCoords(0, 0, 1e160, 1e160)),
+      lineString(squareCoords(2e159, 2e159, 8e159, 8e159)),
+    ])
+  );
+  t.equal(large.features.length, 2, "1e160 concentric squares yield 2 polys");
+  t.deepEqual(
+    large.features.map((f) => f.geometry.coordinates.length).sort(),
+    [1, 2],
+    "1e160 concentric squares attach hole without float64 overflow"
+  );
+
+  const tinyScale = polygonize(
+    featureCollection([
+      lineString(squareCoords(0, 0, 1e-170, 1e-170)),
+      lineString(squareCoords(2e-171, 2e-171, 8e-171, 8e-171)),
+    ])
+  );
+  t.equal(
+    tinyScale.features.length,
+    2,
+    "1e-170 concentric squares yield 2 polys"
+  );
+  t.deepEqual(
+    tinyScale.features.map((f) => f.geometry.coordinates.length).sort(),
+    [1, 2],
+    "1e-170 concentric squares attach hole without float64 underflow"
+  );
+
+  const extremeRange = polygonize(
+    featureCollection([
+      lineString(squareCoords(-1e308, -1e308, 1e308, 1e308)),
+      lineString(squareCoords(-9e307, -9e307, 9e307, 9e307)),
+    ])
+  );
+  t.equal(
+    extremeRange.features.length,
+    2,
+    "+/-1e308 concentric squares yield 2 polys"
+  );
+  t.deepEqual(
+    extremeRange.features.map((f) => f.geometry.coordinates.length).sort(),
+    [1, 2],
+    "+/-1e308 concentric squares attach hole without midpoint overflow"
+  );
+
+  // Defect 3a: Thin diagonal hole whose longest-edge float64 midpoint rounds onto shell boundary
+  const diagShell: Position[] = [
+    [0, 0],
+    [0, 7],
+    [3, 7],
+    [0, 0],
+  ];
+  const thinHole: Position[] = [
+    [1, 7 / 3],
+    [2, 14 / 3],
+    [1, 7 / 3 + 2 * Number.EPSILON],
+    [1, 7 / 3],
+  ];
+  const thinDiag = polygonize(
+    featureCollection([lineString(diagShell), lineString(thinHole)])
+  );
+  t.equal(
+    thinDiag.features.length,
+    2,
+    "thin diagonal hole at [0,0]..[3,7] yields 2 polys"
+  );
+  t.deepEqual(
+    thinDiag.features.map((f) => f.geometry.coordinates.length).sort(),
+    [1, 2],
+    "thin diagonal hole is attached to containing shell"
+  );
+
+  // Defect 3b: Thin hole sharing all 3 vertices with shell (exact dyadic midpoint fallback)
+  const inscribedShell = buildManualRing([
+    [1, 7 / 3 + 2 * Number.EPSILON],
+    [0, 5],
+    [2, 14 / 3],
+    [3, 2],
+    [1, 7 / 3],
+    [0.5, 2],
+    [0.5, 3],
+    [1, 7 / 3 + 2 * Number.EPSILON],
+  ]);
+  const thinManualHole = buildManualRing(thinHole);
+  t.equal(
+    EdgeRing.findEdgeRingContaining(thinManualHole, [inscribedShell]),
+    inscribedShell,
+    "thin hole sharing all vertices with shell resolves via exact dyadic midpoint"
+  );
+
+  // Thin hole sharing all 3 vertices with concave bay is excluded from concave shell
+  const giantBox = buildManualRing([
+    [-1, -1],
+    [-1, 10],
+    [10, 10],
+    [10, -1],
+    [-1, -1],
+  ]);
+  const concaveBayShell = buildManualRing([
+    [0, 0],
+    [0, 7],
+    [3, 7],
+    [2, 14 / 3],
+    [1, 7 / 3 + 2 * Number.EPSILON],
+    [1, 7 / 3],
+    [3, 0],
+    [0, 0],
+  ]);
+  t.equal(
+    EdgeRing.findEdgeRingContaining(thinManualHole, [
+      concaveBayShell,
+      giantBox,
+    ]),
+    giantBox,
+    "thin hole in concave bay sharing all vertices is assigned to outer box, not concave shell"
+  );
+
+  t.end();
+});
