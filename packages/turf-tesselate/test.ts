@@ -3594,3 +3594,514 @@ test("tesselate", function (t) {
 
   t.end();
 });
+
+test("tesselate -- input and ring validation", function (t) {
+  const tesselateUntyped = tesselate as (
+    input: unknown
+  ) => ReturnType<typeof tesselate>;
+  const sq = (x0 = 0, y0 = 0, x1 = 10, y1 = 10) => [
+    [x0, y0],
+    [x1, y0],
+    [x1, y1],
+    [x0, y1],
+    [x0, y0],
+  ];
+  const polyFeat = (coordinates: unknown) => ({
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates,
+    },
+  });
+  const mpFeat = (coordinates: unknown) => ({
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "MultiPolygon",
+      coordinates,
+    },
+  });
+
+  const assertNonTypeError = (fn: () => void, pattern: RegExp, msg: string) => {
+    let caught: unknown;
+    try {
+      fn();
+    } catch (err) {
+      caught = err;
+    }
+    t.ok(caught instanceof Error, msg + " (throws Error)");
+    if (caught instanceof Error) {
+      t.notEqual(caught.name, "TypeError", msg + " (not TypeError)");
+      t.ok(pattern.test(caught.message), msg + " (" + caught.message + ")");
+    }
+  };
+
+  for (const badInput of [
+    null,
+    undefined,
+    42,
+    "Polygon",
+    [],
+    {},
+    { type: "Polygon", coordinates: [sq()] },
+    { type: "Feature", properties: {}, geometry: null },
+    {
+      type: "NotFeature",
+      properties: {},
+      geometry: { type: "Polygon", coordinates: [sq()] },
+    },
+  ]) {
+    assertNonTypeError(
+      () => tesselateUntyped(badInput),
+      /^input must be a Polygon or MultiPolygon$/,
+      "rejects invalid input: " + JSON.stringify(badInput)
+    );
+  }
+
+  assertNonTypeError(
+    () => tesselateUntyped(polyFeat(null)),
+    /coordinates must be an Array/i,
+    "rejects Polygon with null coordinates"
+  );
+  assertNonTypeError(
+    () => tesselateUntyped(mpFeat(null)),
+    /coordinates must be an Array/i,
+    "rejects MultiPolygon with null coordinates"
+  );
+
+  // Valid RFC 7946 empty Polygon and MultiPolygon
+  t.deepEqual(
+    tesselateUntyped(polyFeat([])),
+    { type: "FeatureCollection", features: [] },
+    "empty Polygon([]) returns empty FeatureCollection"
+  );
+  t.deepEqual(
+    tesselateUntyped(mpFeat([])),
+    { type: "FeatureCollection", features: [] },
+    "empty MultiPolygon([]) returns empty FeatureCollection"
+  );
+  t.equal(
+    tesselateUntyped(mpFeat([[], [sq()]])).features.length,
+    2,
+    "MultiPolygon with empty sub-polygon and valid polygon triangulates valid member"
+  );
+
+  // Empty / short outer and hole rings
+  for (const [label, feat] of [
+    ["single empty ring [[]]", polyFeat([[]])],
+    ["empty hole [sq, []]", polyFeat([sq(), []])],
+    ["empty hole before valid hole", polyFeat([sq(), [], sq(2, 2, 4, 4)])],
+    ["MultiPolygon empty hole", mpFeat([[sq(), []]])],
+    ["1-point hole", polyFeat([sq(), [[5, 5]]])],
+    [
+      "2-point hole",
+      polyFeat([
+        sq(),
+        [
+          [5, 5],
+          [6, 6],
+        ],
+      ]),
+    ],
+    [
+      "3-point hole",
+      polyFeat([
+        sq(),
+        [
+          [5, 5],
+          [6, 5],
+          [5, 5],
+        ],
+      ]),
+    ],
+  ] as const) {
+    assertNonTypeError(
+      () => tesselateUntyped(feat),
+      /Each LinearRing of a Polygon must have 4 or more Positions\./,
+      "rejects " + label
+    );
+  }
+
+  // Unclosed outer and hole rings (including Z mismatch)
+  for (const [label, feat] of [
+    [
+      "unclosed outer ring",
+      polyFeat([
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+        ],
+      ]),
+    ],
+    [
+      "unclosed hole ring",
+      polyFeat([
+        sq(),
+        [
+          [2, 2],
+          [4, 2],
+          [4, 4],
+          [2, 4],
+        ],
+      ]),
+    ],
+    [
+      "mismatched Z closing vertex",
+      polyFeat([
+        [
+          [0, 0, 10],
+          [10, 0, 10],
+          [10, 10, 10],
+          [0, 10, 10],
+          [0, 0, 20],
+        ],
+      ]),
+    ],
+    [
+      "mismatched 2D/3D closing vertex",
+      polyFeat([
+        [
+          [0, 0, 10],
+          [10, 0, 10],
+          [10, 10, 10],
+          [0, 10, 10],
+          [0, 0],
+        ],
+      ]),
+    ],
+  ] as const) {
+    assertNonTypeError(
+      () => tesselateUntyped(feat),
+      /First and last Position are not equivalent\./,
+      "rejects " + label
+    );
+  }
+
+  // Sparse arrays rejected densely
+  const sparsePolyCoords: unknown[] = [];
+  sparsePolyCoords[1] = sq();
+  assertNonTypeError(
+    () => tesselateUntyped(polyFeat(sparsePolyCoords)),
+    /LinearRing/i,
+    "rejects sparse Polygon coordinates"
+  );
+
+  const sparseMpCoords: unknown[] = [];
+  sparseMpCoords[1] = [sq()];
+  assertNonTypeError(
+    () => tesselateUntyped(mpFeat(sparseMpCoords)),
+    /MultiPolygon/i,
+    "rejects sparse MultiPolygon coordinates"
+  );
+
+  const sparseRing: unknown[] = sq();
+  delete sparseRing[2];
+  assertNonTypeError(
+    () => tesselateUntyped(polyFeat([sparseRing])),
+    /Position/i,
+    "rejects sparse ring"
+  );
+
+  const sparsePos: unknown[] = [0, 0];
+  sparsePos.length = 3;
+  assertNonTypeError(
+    () =>
+      tesselateUntyped(
+        polyFeat([[sparsePos, [10, 0], [10, 10], [0, 10], sparsePos]])
+      ),
+    /finite numbers/i,
+    "rejects sparse position"
+  );
+
+  // Mixed 2D/3D starting and ending with 3D + zero elevation preserved
+  const mixed3dStart = tesselateUntyped(
+    polyFeat([
+      [
+        [1, 1, 0],
+        [1, 2],
+        [2, 2, 75],
+        [2, 1],
+        [1, 1, 0],
+      ],
+    ])
+  );
+  t.equal(mixed3dStart.features.length, 2, "mixed 2D/3D starting with z=0 ok");
+  const hasZeroZ = mixed3dStart.features.some((f) =>
+    f.geometry.coordinates[0].some(
+      (p) => p.length === 3 && p[0] === 1 && p[1] === 1 && p[2] === 0
+    )
+  );
+  t.ok(hasZeroZ, "zero elevation z=0 preserved");
+
+  t.end();
+});
+
+test("tesselate -- finite coordinate validation", function (t) {
+  const tesselateUntyped = tesselate as (
+    input: unknown
+  ) => ReturnType<typeof tesselate>;
+  const sq = [
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+  ];
+  const polyFeat = (coordinates: unknown) => ({
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates,
+    },
+  });
+
+  const invalidCases: Array<[string, unknown]> = [
+    [
+      "Infinity in X",
+      polyFeat([
+        [
+          [0, 0],
+          [10, 0],
+          [Infinity, 10],
+          [0, 10],
+          [0, 0],
+        ],
+      ]),
+    ],
+    [
+      "-Infinity in Y",
+      polyFeat([
+        [
+          [0, 0],
+          [10, -Infinity],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+      ]),
+    ],
+    [
+      "NaN in X",
+      polyFeat([
+        [
+          [NaN, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [NaN, 0],
+        ],
+      ]),
+    ],
+    [
+      "NaN in Y",
+      polyFeat([
+        [
+          [0, 0],
+          [10, NaN],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+      ]),
+    ],
+    [
+      "NaN in Z",
+      polyFeat([
+        [
+          [0, 0, NaN],
+          [10, 0, 5],
+          [10, 10, 5],
+          [0, 10, 5],
+          [0, 0, NaN],
+        ],
+      ]),
+    ],
+    [
+      "Infinity in Z",
+      polyFeat([
+        [
+          [0, 0, Infinity],
+          [10, 0, 5],
+          [10, 10, 5],
+          [0, 10, 5],
+          [0, 0, Infinity],
+        ],
+      ]),
+    ],
+    [
+      "NaN in 4th coordinate",
+      polyFeat([
+        [
+          [0, 0, 5, NaN],
+          [10, 0, 5, 1],
+          [10, 10, 5, 1],
+          [0, 10, 5, 1],
+          [0, 0, 5, NaN],
+        ],
+      ]),
+    ],
+    [
+      "Infinity in hole ring",
+      polyFeat([
+        sq,
+        [
+          [2, 2],
+          [Infinity, 2],
+          [4, 4],
+          [2, 4],
+          [2, 2],
+        ],
+      ]),
+    ],
+    [
+      "string coordinate",
+      polyFeat([
+        [
+          [0, 0],
+          ["10", 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+      ]),
+    ],
+    [
+      "null coordinate",
+      polyFeat([
+        [
+          [0, 0],
+          [10, null],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+      ]),
+    ],
+    [
+      "1-element position",
+      polyFeat([[[0, 0], [10], [10, 10], [0, 10], [0, 0]]]),
+    ],
+  ];
+
+  for (const [label, feat] of invalidCases) {
+    t.throws(
+      () => tesselateUntyped(feat),
+      /finite numbers/i,
+      "rejects " + label + " with finite-coordinate error"
+    );
+  }
+
+  t.end();
+});
+
+test("tesselate -- output position isolation and input immutability", function (t) {
+  const deepFreeze = <T>(obj: T): T => {
+    if (obj && typeof obj === "object") {
+      Object.freeze(obj);
+      for (const value of Object.values(obj)) {
+        deepFreeze(value);
+      }
+    }
+    return obj;
+  };
+
+  const holedPoly = deepFreeze({
+    type: "Feature" as const,
+    properties: {},
+    geometry: {
+      type: "Polygon" as const,
+      coordinates: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [2, 2],
+          [2, 8],
+          [8, 8],
+          [8, 2],
+          [2, 2],
+        ],
+      ],
+    },
+  });
+
+  const mp = deepFreeze({
+    type: "Feature" as const,
+    properties: {},
+    geometry: {
+      type: "MultiPolygon" as const,
+      coordinates: [
+        holedPoly.geometry.coordinates,
+        [
+          [
+            [20, 0, 5],
+            [30, 0],
+            [30, 10, 15],
+            [20, 10],
+            [20, 0, 5],
+          ],
+        ],
+      ],
+    },
+  });
+
+  const inputPositions = new Set<unknown>();
+  for (const polyCoords of mp.geometry.coordinates) {
+    for (const ring of polyCoords) {
+      for (const pos of ring) {
+        inputPositions.add(pos);
+      }
+    }
+  }
+
+  const out = tesselate(mp);
+  t.equal(
+    out.features.length,
+    10,
+    "emits all triangles for frozen MultiPolygon"
+  );
+
+  const outputPositions = new Set<unknown>();
+  for (const feature of out.features) {
+    const ring = feature.geometry.coordinates[0];
+    t.equal(ring.length, 4, "triangle ring has 4 positions");
+    t.notEqual(
+      ring[0],
+      ring[3],
+      "closing position is not aliased to opening position"
+    );
+    t.deepEqual(ring[0], ring[3], "closing position equals opening position");
+    for (const pos of ring) {
+      t.equal(
+        inputPositions.has(pos),
+        false,
+        "output position does not alias input position"
+      );
+      t.equal(
+        outputPositions.has(pos),
+        false,
+        "output position is not shared across vertices or triangles"
+      );
+      outputPositions.add(pos);
+    }
+  }
+
+  const firstRing = out.features[0].geometry.coordinates[0];
+  const closingCopy = firstRing[3].slice();
+  firstRing[0][0] = 9999;
+  t.deepEqual(
+    firstRing[3],
+    closingCopy,
+    "mutating triangle opening vertex does not mutate closing vertex"
+  );
+
+  t.end();
+});
