@@ -2556,3 +2556,529 @@ test("turf-unkink-polygon -- Round-6 crossing-order tightening, near-parallel ex
 
   t.end();
 });
+
+test("turf-unkink-polygon -- Post-Merge Audit Findings 77-1..77-4 regressions", (t) => {
+  const isCleanAuditOut = (out: FeatureCollection<Polygon>): boolean =>
+    out.features.length > 0 &&
+    out.features.every(
+      (f) =>
+        !hasExactProperCrossing(f.geometry.coordinates) &&
+        polygonPlanarArea(f.geometry) > 0 &&
+        f.geometry.coordinates.every(
+          (r) =>
+            r.length >= 4 &&
+            r[0][0] === r[r.length - 1][0] &&
+            r[0][1] === r[r.length - 1][1] &&
+            !hasRepeatedRingVertex(r) &&
+            Math.abs(ringSignedArea(r)) > 0
+        )
+    );
+
+  // Finding 77-1: Original input vertices of thin interior slots/frames must never
+  // collapse under snapTol in planarArrangeFallback across WebMercator, WGS84, and Planar.
+  const wmOx = 13627665.0;
+  const wmOy = 4548000.0;
+  const wmObliqueOuter: Position[] = [
+    [wmOx, wmOy],
+    [wmOx + 500, wmOy],
+    [wmOx + 500, wmOy + 499.5],
+    [wmOx + 500.5, wmOy + 500.2],
+    [wmOx + 499.8, wmOy + 500.1],
+    [wmOx + 500.4, wmOy + 499.6],
+    [wmOx, wmOy + 500],
+    [wmOx, wmOy],
+  ];
+  const wmNoSlotArea = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: { type: "Polygon", coordinates: [wmObliqueOuter] },
+  }).features.reduce((acc, f) => acc + polygonPlanarArea(f.geometry), 0);
+
+  const wmSlotCases: { name: string; slot: Position[] }[] = [
+    {
+      name: "77-1 WebMercator 500m + 10um horizontal centered slot",
+      slot: [
+        [wmOx + 50, wmOy + 250],
+        [wmOx + 50, wmOy + 250 + 1e-5],
+        [wmOx + 450, wmOy + 250 + 1e-5],
+        [wmOx + 450, wmOy + 250],
+        [wmOx + 50, wmOy + 250],
+      ],
+    },
+    {
+      name: "77-1 WebMercator 500m + 10um vertical centered slot",
+      slot: [
+        [wmOx + 250, wmOy + 50],
+        [wmOx + 250, wmOy + 450],
+        [wmOx + 250 + 1e-5, wmOy + 450],
+        [wmOx + 250 + 1e-5, wmOy + 50],
+        [wmOx + 250, wmOy + 50],
+      ],
+    },
+    {
+      name: "77-1 WebMercator 500m + 10um off-center slot",
+      slot: [
+        [wmOx + 50, wmOy + 100],
+        [wmOx + 50, wmOy + 100 + 1e-5],
+        [wmOx + 450, wmOy + 100 + 1e-5],
+        [wmOx + 450, wmOy + 100],
+        [wmOx + 50, wmOy + 100],
+      ],
+    },
+  ];
+  for (const tc of wmSlotCases) {
+    const out = unkinkPolygon({
+      type: "Feature",
+      properties: {},
+      geometry: { type: "Polygon", coordinates: [wmObliqueOuter, tc.slot] },
+    });
+    const totalArea = out.features.reduce(
+      (acc, f) => acc + polygonPlanarArea(f.geometry),
+      0
+    );
+    const slotArea = Math.abs(ringSignedArea(tc.slot));
+    t.equals(out.features.length, 3, `${tc.name}: emits 3 faces`);
+    t.true(
+      out.features.some((f) => f.geometry.coordinates.length === 2),
+      `${tc.name}: preserves interior 10um slot hole`
+    );
+    t.true(
+      isCleanAuditOut(out) &&
+        Math.abs(totalArea - (wmNoSlotArea - slotArea)) < 1e-5,
+      `${tc.name}: preserves exact net area (no building deletion or dropped hole)`
+    );
+  }
+
+  // 77-1 WGS84 San Francisco 1deg parcel + oblique corner bowtie + 1e-10deg slot
+  const gx = -122.4194;
+  const gy = 37.7749;
+  const wgsOuter: Position[] = [
+    [gx, gy],
+    [gx + 1.0, gy],
+    [gx + 1.0, gy + 0.9999],
+    [gx + 1.0001, gy + 1.00004],
+    [gx + 0.99996, gy + 1.00002],
+    [gx + 1.00008, gy + 0.99992],
+    [gx, gy + 1.0],
+    [gx, gy],
+  ];
+  const wgsSlot: Position[] = [
+    [gx + 0.1, gy + 0.5],
+    [gx + 0.1, gy + 0.5 + 1e-10],
+    [gx + 0.9, gy + 0.5 + 1e-10],
+    [gx + 0.9, gy + 0.5],
+    [gx + 0.1, gy + 0.5],
+  ];
+  const wgsNoSlotArea = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: { type: "Polygon", coordinates: [wgsOuter] },
+  }).features.reduce((acc, f) => acc + polygonPlanarArea(f.geometry), 0);
+  const wgsOut = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: { type: "Polygon", coordinates: [wgsOuter, wgsSlot] },
+  });
+  const wgsArea = wgsOut.features.reduce(
+    (acc, f) => acc + polygonPlanarArea(f.geometry),
+    0
+  );
+  t.equals(
+    wgsOut.features.length,
+    3,
+    "77-1 WGS84 1deg parcel + 1e-10deg slot emits 3 faces"
+  );
+  t.true(
+    wgsOut.features.some((f) => f.geometry.coordinates.length === 2),
+    "77-1 WGS84 1deg parcel preserves 1e-10deg slot hole"
+  );
+  t.true(
+    isCleanAuditOut(wgsOut) &&
+      Math.abs(wgsArea - (wgsNoSlotArea - Math.abs(ringSignedArea(wgsSlot)))) <
+        1e-12,
+    "77-1 WGS84 1deg parcel preserves exact net area"
+  );
+
+  // 77-1 Planar 100x100 thin frame (gap=1e-12) + triple crossing
+  const tfSpan = 100;
+  const tfGap = 1e-12;
+  const tfOuter: Position[] = [
+    [0, 0],
+    [tfSpan, 0],
+    [tfSpan, tfSpan],
+    [0, tfSpan],
+    [0, 0],
+  ];
+  const tfHole: Position[] = [
+    [tfGap, tfGap],
+    [tfGap, tfSpan - tfGap],
+    [tfSpan - tfGap, tfSpan - tfGap],
+    [tfSpan - tfGap, tfGap],
+    [tfGap, tfGap],
+  ];
+  const tfTriple: Position[] = [
+    [150, 0],
+    [210, 60],
+    [150, 60],
+    [210, 0],
+    [180, 70],
+    [180, -10],
+    [150, 0],
+  ];
+  const tfOut = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: { type: "Polygon", coordinates: [tfOuter, tfHole, tfTriple] },
+  });
+  t.equals(
+    tfOut.features.length,
+    7,
+    "77-1 Planar 100x100 1e-12 thin frame + triple emits 7 faces"
+  );
+  t.true(
+    tfOut.features.some((f) => f.geometry.coordinates.length === 2) &&
+      isCleanAuditOut(tfOut),
+    "77-1 Planar 100x100 1e-12 thin frame preserves holed frame cleanly"
+  );
+
+  // Finding 77-2: Single-ring pinched CW hole and 0-width slit CW hole (standalone & + bowtie)
+  const f2Cases: {
+    name: string;
+    ring: Position[];
+    expectedCount: number;
+    expectedArea: number;
+  }[] = [
+    {
+      name: "77-2 standalone single-ring pinched CW hole",
+      ring: [
+        [0, 0],
+        [5, 0],
+        [3, 4],
+        [7, 4],
+        [5, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+      expectedCount: 1,
+      expectedArea: 92,
+    },
+    {
+      name: "77-2 standalone single-ring 0-width slit CW hole",
+      ring: [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 5],
+        [2, 5],
+        [2, 8],
+        [8, 8],
+        [8, 2],
+        [2, 2],
+        [2, 5],
+        [0, 5],
+        [0, 0],
+      ],
+      expectedCount: 1,
+      expectedArea: 64,
+    },
+    {
+      name: "77-2 single-ring 0-width slit CW hole + simple corner bowtie",
+      ring: [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [11.5, 9],
+        [11.5, 11],
+        [9, 9],
+        [0, 10],
+        [0, 5],
+        [2, 5],
+        [2, 8],
+        [8, 8],
+        [8, 2],
+        [2, 2],
+        [2, 5],
+        [0, 5],
+        [0, 0],
+      ],
+      expectedCount: 3,
+      expectedArea: 60 + 61 / 220,
+    },
+    {
+      name: "77-2 single-ring pinched CW hole + simple corner bowtie",
+      ring: [
+        [0, 0],
+        [5, 0],
+        [3, 4],
+        [7, 4],
+        [5, 0],
+        [10, 0],
+        [10, 10],
+        [11.5, 9],
+        [11.5, 11],
+        [9, 9],
+        [0, 10],
+        [0, 0],
+      ],
+      expectedCount: 3,
+      expectedArea: 88 + 61 / 220,
+    },
+  ];
+  for (const tc of f2Cases) {
+    const out = unkinkPolygon({
+      type: "Feature",
+      properties: {},
+      geometry: { type: "Polygon", coordinates: [tc.ring] },
+    });
+    const totalArea = out.features.reduce(
+      (acc, f) => acc + polygonPlanarArea(f.geometry),
+      0
+    );
+    t.equals(
+      out.features.length,
+      tc.expectedCount,
+      `${tc.name}: emits ${tc.expectedCount} feature(s)`
+    );
+    t.true(
+      out.features.some((f) => f.geometry.coordinates.length === 2),
+      `${tc.name}: carves interior hole rather than promoting CW hole`
+    );
+    t.true(
+      isCleanAuditOut(out) && Math.abs(totalArea - tc.expectedArea) < 1e-9,
+      `${tc.name}: preserves exact net area`
+    );
+  }
+
+  // Finding 77-3: Standalone cross-ring shared-edge CW notch & cross-ring T-junction protruding hole
+  const f3Cases: {
+    name: string;
+    rings: Position[][];
+    expectedCount: number;
+    expectedArea: number;
+  }[] = [
+    {
+      name: "77-3 standalone shared-edge CW notch",
+      rings: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [2, 0],
+          [2, 4],
+          [8, 4],
+          [8, 0],
+          [2, 0],
+        ],
+      ],
+      expectedCount: 1,
+      expectedArea: 76,
+    },
+    {
+      name: "77-3 standalone exact shared-bottom-edge CW triangle notch",
+      rings: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [0, 0],
+          [5, 5],
+          [10, 0],
+          [0, 0],
+        ],
+      ],
+      expectedCount: 1,
+      expectedArea: 75,
+    },
+    {
+      name: "77-3 standalone cross-ring T-junction protruding hole",
+      rings: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [5, 0],
+          [10, 5],
+          [15, 0],
+          [5, -5],
+          [5, 0],
+        ],
+      ],
+      expectedCount: 2,
+      expectedArea: 125,
+    },
+    {
+      name: "77-3 standalone shared-vertex diagonal protruding hole",
+      rings: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [0, 0],
+          [10, 10],
+          [15, 0],
+          [0, -5],
+          [0, 0],
+        ],
+      ],
+      expectedCount: 2,
+      expectedArea: 112.5,
+    },
+  ];
+  for (const tc of f3Cases) {
+    const out = unkinkPolygon({
+      type: "Feature",
+      properties: {},
+      geometry: { type: "Polygon", coordinates: tc.rings },
+    });
+    const totalArea = out.features.reduce(
+      (acc, f) => acc + polygonPlanarArea(f.geometry),
+      0
+    );
+    t.equals(
+      out.features.length,
+      tc.expectedCount,
+      `${tc.name}: emits ${tc.expectedCount} disjoint feature(s)`
+    );
+    t.true(
+      isCleanAuditOut(out) && Math.abs(totalArea - tc.expectedArea) < 1e-9,
+      `${tc.name}: preserves exact planar area ${tc.expectedArea}`
+    );
+  }
+
+  // Finding 77-4: Mixed-sign figure-8 outer ring with RFC 7946 CW holes in both lobes
+  // (plus nested CCW island inside the CW-lobe hole)
+  const fig8Outer: Position[] = [
+    [0, 0],
+    [10, 0],
+    [12, 10],
+    [22, 10],
+    [22, 0],
+    [12, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+  ];
+  const fig8HoleLeft: Position[] = [
+    [2, 2],
+    [2, 8],
+    [8, 8],
+    [8, 2],
+    [2, 2],
+  ];
+  const fig8HoleRight: Position[] = [
+    [14, 2],
+    [14, 8],
+    [20, 8],
+    [20, 2],
+    [14, 2],
+  ];
+  const fig8IslandRight: Position[] = [
+    [15, 3],
+    [19, 3],
+    [19, 7],
+    [15, 7],
+    [15, 3],
+  ];
+  const scWm = (r: Position[]): Position[] =>
+    r.map((p) => [wmOx + p[0] * 0.1, wmOy + p[1] * 0.1]);
+
+  const f4WmOut = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [scWm(fig8Outer), scWm(fig8HoleLeft), scWm(fig8HoleRight)],
+    },
+  });
+  const f4WmArea = f4WmOut.features.reduce(
+    (acc, f) => acc + polygonPlanarArea(f.geometry),
+    0
+  );
+  t.equals(
+    f4WmOut.features.length,
+    2,
+    "77-4 WebMercator figure-8 with CW holes in both lobes emits 2 holed polygons (no solid plug)"
+  );
+  t.true(
+    f4WmOut.features.every((f) => f.geometry.coordinates.length === 2) &&
+      isCleanAuditOut(f4WmOut) &&
+      Math.abs(f4WmArea - 1.38) < 1e-6,
+    "77-4 WebMercator figure-8 preserves both CW holes with exact area 1.38"
+  );
+
+  const fig8TouchLeft: Position[] = [
+    [5, 0],
+    [4, 2],
+    [6, 2],
+    [5, 0],
+  ];
+  const f4PlanarOut = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [fig8Outer, fig8TouchLeft, fig8HoleRight],
+    },
+  });
+  const f4PlanarArea = f4PlanarOut.features.reduce(
+    (acc, f) => acc + polygonPlanarArea(f.geometry),
+    0
+  );
+  t.equals(
+    f4PlanarOut.features.length,
+    2,
+    "77-4 Planar figure-8 + touching hole + CW-lobe hole emits 2 holed polygons"
+  );
+  t.true(
+    f4PlanarOut.features.every((f) => f.geometry.coordinates.length === 2) &&
+      isCleanAuditOut(f4PlanarOut) &&
+      Math.abs(f4PlanarArea - 172) < 1e-9,
+    "77-4 Planar figure-8 preserves exact area 172"
+  );
+
+  const f4IslandOut = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [fig8Outer, fig8TouchLeft, fig8HoleRight, fig8IslandRight],
+    },
+  });
+  const f4IslandArea = f4IslandOut.features.reduce(
+    (acc, f) => acc + polygonPlanarArea(f.geometry),
+    0
+  );
+  t.equals(
+    f4IslandOut.features.length,
+    3,
+    "77-4 Planar figure-8 + CW-lobe hole + nested CCW island emits 3 polygons"
+  );
+  t.true(
+    f4IslandOut.features.filter((f) => f.geometry.coordinates.length === 2)
+      .length === 2 &&
+      isCleanAuditOut(f4IslandOut) &&
+      Math.abs(f4IslandArea - 188) < 1e-9,
+    "77-4 Planar figure-8 preserves CW-lobe hole AND nested CCW island (exact area 188)"
+  );
+
+  t.end();
+});

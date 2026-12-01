@@ -117,6 +117,13 @@ export function simplepolygon(
     return featureCollection([]);
   }
 
+  // If decomposing a pinched/slit ring produced nested sub-cycles (e.g. a single-ring
+  // pinched CW hole or 0-width slit to a hole), route directly to general planar DCEL
+  // extraction so interior holes are carved rather than promoted to solid polygons.
+  if (hadRingDecomp && numRings > 1 && hasNestedWorkingRings(workingRings)) {
+    return planarArrangeFallback(workingRings, clonedRings);
+  }
+
   const workingFeature: Feature<Polygon> = {
     type: "Feature",
     properties: {},
@@ -162,11 +169,13 @@ export function simplepolygon(
   const numSelfIsect = selfIsectsData.length;
 
   // If no self-intersections are found, verify decomposed rings did not lose a
-  // near-endpoint crossing or contact before returning the working rings directly.
+  // near-endpoint crossing or contact, and verify multi-ring inputs do not have
+  // cross-ring collinear wall overlaps or straddling T-junction/vertex contacts.
   if (numSelfIsect === 0) {
     if (
-      hadRingDecomp &&
-      hasMissedCrossingOrContact(workingRings, new Map<string, unknown>())
+      (hadRingDecomp &&
+        hasMissedCrossingOrContact(workingRings, new Map<string, unknown>())) ||
+      (numRings > 1 && hasCrossRingCollinearOrStraddlingContact(workingRings))
     ) {
       return planarArrangeFallback(workingRings, clonedRings);
     }
@@ -996,6 +1005,234 @@ function decomposePinchedRing(ring: Position[]): Position[][] {
   return cycles;
 }
 
+function isPointOnRingBoundary(
+  px: number,
+  py: number,
+  ring: Position[]
+): boolean {
+  for (let i = 0; i < ring.length - 1; i++) {
+    const ax = ring[i][0];
+    const ay = ring[i][1];
+    const bx = ring[i + 1][0];
+    const by = ring[i + 1][1];
+    if ((px === ax && py === ay) || (px === bx && py === by)) {
+      return true;
+    }
+    if (
+      px >= (ax < bx ? ax : bx) &&
+      px <= (ax > bx ? ax : bx) &&
+      py >= (ay < by ? ay : by) &&
+      py <= (ay > by ? ay : by) &&
+      orient2dIsZero(ax, ay, bx, by, px, py)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasPositiveCollinearOverlap(
+  a0: Position,
+  a1: Position,
+  b0: Position,
+  b1: Position
+): boolean {
+  if (a0[0] !== a1[0]) {
+    const aMin = a0[0] < a1[0] ? a0[0] : a1[0];
+    const aMax = a0[0] > a1[0] ? a0[0] : a1[0];
+    const bMin = b0[0] < b1[0] ? b0[0] : b1[0];
+    const bMax = b0[0] > b1[0] ? b0[0] : b1[0];
+    return (aMax < bMax ? aMax : bMax) > (aMin > bMin ? aMin : bMin);
+  }
+  const aMin = a0[1] < a1[1] ? a0[1] : a1[1];
+  const aMax = a0[1] > a1[1] ? a0[1] : a1[1];
+  const bMin = b0[1] < b1[1] ? b0[1] : b1[1];
+  const bMax = b0[1] > b1[1] ? b0[1] : b1[1];
+  return (aMax < bMax ? aMax : bMax) > (aMin > bMin ? aMin : bMin);
+}
+
+function ringStraddlesRing(ringA: Position[], ringB: Position[]): boolean {
+  let hasInside = false;
+  let hasOutside = false;
+  const checkPt = (px: number, py: number): boolean => {
+    if (isPointOnRingBoundary(px, py, ringB)) return false;
+    if (pointWindingNumber(px, py, ringB) !== 0) {
+      hasInside = true;
+    } else {
+      hasOutside = true;
+    }
+    return hasInside && hasOutside;
+  };
+  const m = ringA.length - 1;
+  for (let i = 0; i < m; i++) {
+    const p = ringA[i];
+    if (checkPt(p[0], p[1])) return true;
+    const q = ringA[i + 1];
+    const mx = safeMidpoint(p[0], q[0]);
+    const my = safeMidpoint(p[1], q[1]);
+    if (isPointOnRingBoundary(mx, my, ringB)) {
+      if (checkPt(safeMidpoint(p[0], mx), safeMidpoint(p[1], my))) return true;
+      if (checkPt(safeMidpoint(mx, q[0]), safeMidpoint(my, q[1]))) return true;
+    } else if (checkPt(mx, my)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasNestedWorkingRings(rings: Position[][]): boolean {
+  const n = rings.length;
+  if (n < 2) return false;
+  const boxes = new Array<{
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+    idx: number;
+  }>(n);
+  for (let i = 0; i < n; i++) {
+    const bb = ringBBox(rings[i]);
+    boxes[i] = {
+      minX: bb.minX,
+      minY: bb.minY,
+      maxX: bb.maxX,
+      maxY: bb.maxY,
+      idx: i,
+    };
+  }
+  const tree =
+    n > 8
+      ? new rbush<{
+          minX: number;
+          minY: number;
+          maxX: number;
+          maxY: number;
+          idx: number;
+        }>()
+      : null;
+  if (tree !== null) {
+    tree.load(boxes);
+  }
+
+  for (let a = 0; a < n; a++) {
+    const ringA = rings[a];
+    const pt = findInteriorPointOfSingleRing(ringA);
+    const probePts: Position[] = [];
+    if (pt !== null) {
+      probePts.push(pt);
+    } else {
+      for (let v = 0; v < ringA.length - 1; v++) {
+        probePts.push(ringA[v]);
+      }
+    }
+    for (let pIdx = 0; pIdx < probePts.length; pIdx++) {
+      const p = probePts[pIdx];
+      const candidates =
+        tree !== null
+          ? tree.search({
+              minX: p[0],
+              minY: p[1],
+              maxX: p[0],
+              maxY: p[1],
+            })
+          : boxes;
+      for (let c = 0; c < candidates.length; c++) {
+        const cand = candidates[c];
+        const b = cand.idx;
+        if (b === a) continue;
+        if (
+          p[0] < cand.minX ||
+          p[0] > cand.maxX ||
+          p[1] < cand.minY ||
+          p[1] > cand.maxY
+        ) {
+          continue;
+        }
+        if (
+          !isPointOnRingBoundary(p[0], p[1], rings[b]) &&
+          pointWindingNumber(p[0], p[1], rings[b]) !== 0
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function hasCrossRingCollinearOrStraddlingContact(
+  rings: Position[][]
+): boolean {
+  const items: RingEdgeBox[] = [];
+  for (let r = 0; r < rings.length; r++) {
+    const ring = rings[r];
+    for (let e = 0; e < ring.length - 1; e++) {
+      const a = ring[e];
+      const b = ring[e + 1];
+      items.push({
+        minX: a[0] < b[0] ? a[0] : b[0],
+        minY: a[1] < b[1] ? a[1] : b[1],
+        maxX: a[0] > b[0] ? a[0] : b[0],
+        maxY: a[1] > b[1] ? a[1] : b[1],
+        ring: r,
+        edge: e,
+      });
+    }
+  }
+  const tree = new rbush<RingEdgeBox>();
+  tree.load(items);
+  const checkedStraddlePairs = new Set<string>();
+
+  for (let i = 0; i < items.length; i++) {
+    const itA = items[i];
+    const rA = itA.ring;
+    const eA = itA.edge;
+    const a0 = rings[rA][eA];
+    const a1 = rings[rA][eA + 1];
+    const hits = tree.search(itA);
+    for (let h = 0; h < hits.length; h++) {
+      const itB = hits[h];
+      const rB = itB.ring;
+      if (rB <= rA) continue;
+      const eB = itB.edge;
+      const b0 = rings[rB][eB];
+      const b1 = rings[rB][eB + 1];
+
+      if (
+        orient2dIsZero(a0[0], a0[1], a1[0], a1[1], b0[0], b0[1]) &&
+        orient2dIsZero(a0[0], a0[1], a1[0], a1[1], b1[0], b1[1]) &&
+        hasPositiveCollinearOverlap(a0, a1, b0, b1)
+      ) {
+        return true;
+      }
+
+      const touches =
+        sameXY(a0, b0) ||
+        sameXY(a0, b1) ||
+        sameXY(a1, b0) ||
+        sameXY(a1, b1) ||
+        isPointStrictlyOnSegment(b0, a0, a1) ||
+        isPointStrictlyOnSegment(b1, a0, a1) ||
+        isPointStrictlyOnSegment(a0, b0, b1) ||
+        isPointStrictlyOnSegment(a1, b0, b1);
+
+      if (touches) {
+        const pairKey = `${rA}:${rB}`;
+        if (!checkedStraddlePairs.has(pairKey)) {
+          checkedStraddlePairs.add(pairKey);
+          if (
+            ringStraddlesRing(rings[rA], rings[rB]) ||
+            ringStraddlesRing(rings[rB], rings[rA])
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function computeExactCrossingParams(
   a0: Position,
   a1: Position,
@@ -1369,19 +1606,24 @@ function planarArrangeFallback(
   workingRings: Position[][],
   origRings: Position[][]
 ): FeatureCollection<Polygon> {
-  // Build initial list of undirected segments from workingRings
+  // Build initial list of undirected segments from workingRings and record exact
+  // original input vertex coordinates so they never collapse onto each other.
+  const origVertKeys = new Set<string>();
   let segments: [Position, Position][] = [];
   for (let r = 0; r < workingRings.length; r++) {
     const ring = workingRings[r];
     for (let e = 0; e < ring.length - 1; e++) {
-      if (!sameXY(ring[e], ring[e + 1])) {
-        segments.push([clonePos(ring[e]), clonePos(ring[e + 1])]);
+      const a = ring[e];
+      const b = ring[e + 1];
+      origVertKeys.add(coordKey2D(a[0], a[1]));
+      if (!sameXY(a, b)) {
+        segments.push([clonePos(a), clonePos(b)]);
       }
     }
   }
 
-  // Compute adaptive snap tolerance to merge 1-ULP near-concurrent crossing vertices
-  // without collapsing real geometry features (prevents quantized-angle micro-edges in DCEL).
+  // Compute adaptive snap tolerance strictly for merging 1-ULP near-concurrent
+  // computed crossing vertices without collapsing original geometry features.
   let minX = Infinity;
   let maxX = -Infinity;
   let minY = Infinity;
@@ -1404,7 +1646,7 @@ function planarArrangeFallback(
     if (ba > maxAbs) maxAbs = ba;
   }
   const span = Math.max(maxX - minX, maxY - minY, 1e-12);
-  const snapTol = Math.min(span * 1e-7, Math.max(maxAbs * 1e-12, 1e-14));
+  const snapTol = Math.min(span * 1e-7, Math.max(maxAbs * 1e-13, 1e-14));
 
   // Iteratively split segments at all crossings, T-junctions, and collinear overlaps
   const verts: Position[] = [];
@@ -1520,8 +1762,11 @@ function planarArrangeFallback(
       }
     }
 
-    // Rebuild snap-merged vertex table and elementary undirected segments
+    // Rebuild vertex table and elementary undirected segments.
+    // Original input vertices merge strictly by exact coordinate equality;
+    // only computed crossing vertices may snap within snapTol.
     verts.length = 0;
+    const exactVertMap = new Map<string, number>();
     const vertTree = new rbush<{
       minX: number;
       minY: number;
@@ -1534,9 +1779,50 @@ function planarArrangeFallback(
     undirectedEdges = [];
     let mergedVert = false;
 
+    const registerExactVert = (px: number, py: number, key: string): number => {
+      const existing = exactVertMap.get(key);
+      if (existing !== undefined) return existing;
+      const id = verts.length;
+      verts.push([px, py]);
+      exactVertMap.set(key, id);
+      vertTree.insert({ minX: px, minY: py, maxX: px, maxY: py, id });
+      return id;
+    };
+
+    for (let i = 0; i < edges.length; i++) {
+      const edge = edges[i];
+      const sx = edge.start[0] === 0 ? 0 : edge.start[0];
+      const sy = edge.start[1] === 0 ? 0 : edge.start[1];
+      const sk = coordKey2D(sx, sy);
+      if (origVertKeys.has(sk)) {
+        registerExactVert(sx, sy, sk);
+      }
+      const ex = edge.end[0] === 0 ? 0 : edge.end[0];
+      const ey = edge.end[1] === 0 ? 0 : edge.end[1];
+      const ek = coordKey2D(ex, ey);
+      if (origVertKeys.has(ek)) {
+        registerExactVert(ex, ey, ek);
+      }
+      for (let s = 0; s < edge.splits.length; s++) {
+        const sc = edge.splits[s].coord;
+        const cx = sc[0] === 0 ? 0 : sc[0];
+        const cy = sc[1] === 0 ? 0 : sc[1];
+        const ck = coordKey2D(cx, cy);
+        if (origVertKeys.has(ck)) {
+          registerExactVert(cx, cy, ck);
+        }
+      }
+    }
+
     const getVertId = (p: Position): number => {
       const px = p[0] === 0 ? 0 : p[0];
       const py = p[1] === 0 ? 0 : p[1];
+      const key = coordKey2D(px, py);
+      const exact = exactVertMap.get(key);
+      if (exact !== undefined) return exact;
+      if (origVertKeys.has(key)) {
+        return registerExactVert(px, py, key);
+      }
       const near = vertTree.search({
         minX: px - snapTol,
         minY: py - snapTol,
@@ -1563,10 +1849,7 @@ function planarArrangeFallback(
           return bestId;
         }
       }
-      const id = verts.length;
-      verts.push([px, py]);
-      vertTree.insert({ minX: px, minY: py, maxX: px, maxY: py, id });
-      return id;
+      return registerExactVert(px, py, key);
     };
 
     for (let i = 0; i < edges.length; i++) {
@@ -1894,15 +2177,149 @@ function planarArrangeFallback(
   }
 
   // Emit every disjoint face with non-zero winding number on origRings,
-  // sampling a point strictly inside (face.outer \ union(face.holes))
+  // sampling a point strictly inside (face.outer \ union(face.holes)).
+  // When origRings[0] itself twists into both positive and negative lobes
+  // (e.g. a figure-8 outer ring) and all top-level interior rings inside it
+  // share one hole winding sign (standard RFC 7946 CW or uniform CCW), orient
+  // origRings[0]'s contribution oppositely so holes in both lobes are carved.
+  const facePts: (Position | null)[] = new Array(faces.length);
+  const faceWn0: number[] = new Array(faces.length);
+  let hasPosOuter = false;
+  let hasNegOuter = false;
+  for (let i = 0; i < faces.length; i++) {
+    const pt = interiorPointOfFace(faces[i].outer, faces[i].holes);
+    facePts[i] = pt;
+    if (pt !== null) {
+      const wn0 = pointWindingNumber(pt[0], pt[1], origRings[0]);
+      faceWn0[i] = wn0;
+      if (wn0 > 0) hasPosOuter = true;
+      else if (wn0 < 0) hasNegOuter = true;
+    } else {
+      faceWn0[i] = 0;
+    }
+  }
+
+  let outerSign = 0;
+  let faceWns: number[][] | null = null;
+  if (hasPosOuter && hasNegOuter && origRings.length > 1) {
+    const numOrig = origRings.length;
+    faceWns = new Array(faces.length);
+    const hasInsideOuter = new Uint8Array(numOrig);
+    const hasOutsideOuter = new Uint8Array(numOrig);
+    const ringHasPosWn = new Uint8Array(numOrig);
+    const ringHasNegWn = new Uint8Array(numOrig);
+    const repFace = new Int32Array(numOrig);
+    repFace.fill(-1);
+
+    for (let i = 0; i < faces.length; i++) {
+      const pt = facePts[i];
+      if (pt === null) {
+        faceWns[i] = [];
+        continue;
+      }
+      const row = new Array<number>(numOrig);
+      const wn0 = faceWn0[i];
+      row[0] = wn0;
+      for (let r = 1; r < numOrig; r++) {
+        const wnr = pointWindingNumber(pt[0], pt[1], origRings[r]);
+        row[r] = wnr;
+        if (wnr !== 0) {
+          if (wn0 !== 0) {
+            hasInsideOuter[r] = 1;
+            if (repFace[r] === -1) repFace[r] = i;
+          } else {
+            hasOutsideOuter[r] = 1;
+          }
+          if (wnr > 0) ringHasPosWn[r] = 1;
+          else ringHasNegWn[r] = 1;
+        }
+      }
+      faceWns[i] = row;
+    }
+
+    const contained: number[] = [];
+    const ringAbsAreas = new Float64Array(numOrig);
+    for (let r = 1; r < numOrig; r++) {
+      if (hasInsideOuter[r] && !hasOutsideOuter[r]) {
+        contained.push(r);
+        ringAbsAreas[r] = Math.abs(signedAreaOfRing(origRings[r]));
+      }
+    }
+
+    let hasCwTopHole = false;
+    let hasCcwTopHole = false;
+    let hasMixedTopHole = false;
+    for (let ci = 0; ci < contained.length; ci++) {
+      const r = contained[ci];
+      const rf = repFace[r];
+      let enclosedByOther = false;
+      for (let cj = 0; cj < contained.length; cj++) {
+        const r2 = contained[cj];
+        if (r2 === r) continue;
+        if (
+          ringAbsAreas[r2] < ringAbsAreas[r] ||
+          (ringAbsAreas[r2] === ringAbsAreas[r] && r2 > r)
+        ) {
+          continue;
+        }
+        if (faceWns[rf][r2] === 0) continue;
+        let coversAll = true;
+        for (let i = 0; i < faces.length; i++) {
+          if (
+            facePts[i] !== null &&
+            faceWns[i][r] !== 0 &&
+            faceWns[i][r2] === 0
+          ) {
+            coversAll = false;
+            break;
+          }
+        }
+        if (coversAll) {
+          enclosedByOther = true;
+          break;
+        }
+      }
+      if (!enclosedByOther) {
+        if (ringHasNegWn[r] && !ringHasPosWn[r]) {
+          hasCwTopHole = true;
+        } else if (ringHasPosWn[r] && !ringHasNegWn[r]) {
+          hasCcwTopHole = true;
+        } else {
+          hasMixedTopHole = true;
+        }
+      }
+    }
+
+    if (!hasMixedTopHole) {
+      if (hasCwTopHole && !hasCcwTopHole) {
+        outerSign = 1;
+      } else if (hasCcwTopHole && !hasCwTopHole) {
+        outerSign = -1;
+      }
+    }
+  }
+
   const outputFeatureArray: Feature<Polygon, SimplePolygonProps>[] = [];
   for (let i = 0; i < faces.length; i++) {
     const face = faces[i];
-    const pt = interiorPointOfFace(face.outer, face.holes);
+    const pt = facePts[i];
     if (pt === null) continue;
-    let wn = 0;
-    for (let r = 0; r < origRings.length; r++) {
-      wn += pointWindingNumber(pt[0], pt[1], origRings[r]);
+    const rawWn0 = faceWn0[i];
+    let wn =
+      outerSign === 1
+        ? Math.abs(rawWn0)
+        : outerSign === -1
+          ? -Math.abs(rawWn0)
+          : rawWn0;
+    if (faceWns !== null) {
+      const row = faceWns[i];
+      for (let r = 1; r < origRings.length; r++) {
+        wn += row[r];
+      }
+    } else {
+      for (let r = 1; r < origRings.length; r++) {
+        wn += pointWindingNumber(pt[0], pt[1], origRings[r]);
+      }
     }
     if (wn === 0) continue;
 
@@ -1995,7 +2412,8 @@ function pointWindingNumber(px: number, py: number, ring: Position[]): number {
 function scanRingsAtY(
   rings: Position[][],
   ym: number,
-  xs: number[]
+  xs: number[],
+  validate?: (pt: Position) => boolean
 ): Position | null {
   xs.length = 0;
   for (let r = 0; r < rings.length; r++) {
@@ -2013,7 +2431,7 @@ function scanRingsAtY(
   xs.sort(function (a, b) {
     return a - b;
   });
-  let bestHalfW = 0;
+  let bestHalfW = -1;
   let bestX = 0;
   let found = false;
   for (let i = 0; i + 1 < xs.length; i += 2) {
@@ -2023,7 +2441,7 @@ function scanRingsAtY(
       const mid = safeMidpoint(xLo, xHi);
       if (mid > xLo && mid < xHi) {
         const halfW = 0.5 * xHi - 0.5 * xLo;
-        if (halfW > bestHalfW) {
+        if (halfW > bestHalfW && (!validate || validate([mid, ym]))) {
           bestHalfW = halfW;
           bestX = mid;
           found = true;
@@ -2034,7 +2452,10 @@ function scanRingsAtY(
   return found ? [bestX, ym] : null;
 }
 
-function interiorPointByStrips(rings: Position[][]): Position | null {
+function interiorPointByStrips(
+  rings: Position[][],
+  validate?: (pt: Position) => boolean
+): Position | null {
   const ys: number[] = [];
   for (let r = 0; r < rings.length; r++) {
     const ring = rings[r];
@@ -2070,7 +2491,7 @@ function interiorPointByStrips(rings: Position[][]): Position | null {
   const xs: number[] = [];
   for (let s = 0; s < strips.length; s++) {
     const ym = safeMidpoint(strips[s].y0, strips[s].y1);
-    const pt = scanRingsAtY(rings, ym, xs);
+    const pt = scanRingsAtY(rings, ym, xs, validate);
     if (pt !== null) return pt;
   }
   return null;
@@ -2120,15 +2541,29 @@ function findInteriorPointOfSingleRing(ring: Position[]): Position | null {
   }
 
   const single = [ring];
+  const isInside = (pt: Position): boolean =>
+    pointWindingNumber(pt[0], pt[1], ring) !== 0;
   if (ym !== null && ym > minY && ym < maxY) {
-    const pt = scanRingsAtY(single, ym, []);
+    const pt = scanRingsAtY(single, ym, [], isInside);
     if (pt !== null) return pt;
   }
-  return interiorPointByStrips(single);
+  return interiorPointByStrips(single, isInside);
 }
 
 function interiorPointOfRing(ring: Position[]): Position {
   return findInteriorPointOfSingleRing(ring) ?? ring[0];
+}
+
+function isStrictFaceInterior(
+  pt: Position,
+  outer: Position[],
+  holes: Position[][]
+): boolean {
+  if (pointWindingNumber(pt[0], pt[1], outer) === 0) return false;
+  for (let h = 0; h < holes.length; h++) {
+    if (pointWindingNumber(pt[0], pt[1], holes[h]) !== 0) return false;
+  }
+  return true;
 }
 
 function interiorPointOfFace(
@@ -2138,7 +2573,9 @@ function interiorPointOfFace(
   if (holes.length === 0) {
     return findInteriorPointOfSingleRing(outer);
   }
-  return interiorPointByStrips([outer, ...holes]);
+  return interiorPointByStrips([outer, ...holes], function (pt) {
+    return isStrictFaceInterior(pt, outer, holes);
+  });
 }
 
 // Function to determine if three consecutive points of a simple, non-self-intersecting ring make up a convex vertex, assuming the ring is right- or lefthanded
