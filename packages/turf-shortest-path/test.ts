@@ -9,6 +9,7 @@ import { featureCollection, point } from "@turf/helpers";
 import { getCoord } from "@turf/invariant";
 import { featureEach } from "@turf/meta";
 import { shortestPath } from "./index.js";
+import { Graph, astar } from "./lib/javascript-astar.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -507,6 +508,442 @@ test("turf-shortest-path -- admissible diagonal heuristic optimality (SHP-5)", (
   t.ok(
     km < 1730,
     `diagonal heuristic finds shorter path (${km.toFixed(2)} km < 1730 km vs 1738.95 km Manhattan)`
+  );
+
+  t.end();
+});
+
+function segmentCrossesRectInterior(
+  a: number[],
+  b: number[],
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number
+): boolean {
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  let t0 = 0;
+  let t1 = 1;
+  const checks: [number, number][] = [
+    [-dx, a[0] - minX],
+    [dx, maxX - a[0]],
+    [-dy, a[1] - minY],
+    [dy, maxY - a[1]],
+  ];
+  for (const [p, q] of checks) {
+    if (p === 0) {
+      if (q <= 0) return false;
+    } else {
+      const r = q / p;
+      if (p < 0) {
+        if (r > t1) return false;
+        if (r > t0) t0 = r;
+      } else {
+        if (r < t0) return false;
+        if (r < t1) t1 = r;
+      }
+    }
+  }
+  return t1 - t0 > 1e-12;
+}
+
+function pathCrossesRectInterior(
+  coords: number[][],
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number
+): boolean {
+  for (let i = 0; i < coords.length - 1; i++) {
+    if (
+      segmentCrossesRectInterior(
+        coords[i],
+        coords[i + 1],
+        minX,
+        minY,
+        maxX,
+        maxY
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+test("turf-shortest-path -- wide longitude spans and antimeridian safety (SHP-6)", (t) => {
+  // Repro 1A: 300-degree span across prime meridian
+  const obs1a = makePolygonFeature([
+    [
+      [-10, -5],
+      [10, -5],
+      [10, 5],
+      [-10, 5],
+      [-10, -5],
+    ],
+  ]);
+  const path1a = shortestPath([-150, 0], [150, 0], {
+    obstacles: obs1a,
+    resolution: 100,
+  });
+  const coords1a = path1a.geometry.coordinates;
+  t.notOk(
+    pathCrossesRectInterior(coords1a, -9.5, -4.5, 9.5, 4.5),
+    "300-deg span routes around central obstacle without piercing obstacle core"
+  );
+  const detourPts1a = coords1a.filter(
+    (c) => Math.abs(c[0]) <= 10 && Math.abs(c[1]) >= 5
+  );
+  t.ok(
+    detourPts1a.length >= 2,
+    `300-deg span routes along obstacle exterior at ~100km resolution (${detourPts1a.length} exterior waypoints)`
+  );
+  // Taller 300-deg obstacle where wrapped cellWidth on HEAD slices deep through core
+  const obs1aTall = makePolygonFeature([
+    [
+      [-10, -20],
+      [10, -20],
+      [10, 20],
+      [-10, 20],
+      [-10, -20],
+    ],
+  ]);
+  const path1aTall = shortestPath([-150, 0], [150, 0], {
+    obstacles: obs1aTall,
+    resolution: 100,
+  });
+  t.notOk(
+    pathCrossesRectInterior(path1aTall.geometry.coordinates, -9, -18, 9, 18),
+    "300-deg tall obstacle routes around without wrapped-width core piercing"
+  );
+
+  // Repro 1B: 313-degree high-latitude span where spherical snapping wraps across +/-180
+  const obs1b = makePolygonFeature([
+    [
+      [-5, 84],
+      [5, 84],
+      [5, 86],
+      [-5, 86],
+      [-5, 84],
+    ],
+  ]);
+  const path1b = shortestPath(
+    [-156.52173913043478, 85],
+    [156.52173913043478, 85],
+    {
+      obstacles: obs1b,
+      resolution: 50,
+    }
+  );
+  const coords1b = path1b.geometry.coordinates;
+  t.ok(
+    coords1b.length > 3 && coords1b[1][0] < 0,
+    "313-deg high-lat span does not snap start across +/-180"
+  );
+  t.notOk(
+    pathCrossesRectInterior(coords1b, -5, 84.3, 5, 85.7),
+    "313-deg high-lat span routes around obstacle without slicing through its middle"
+  );
+
+  // Repro 1C: 313-degree polar-touching span (scaled width === 360 deg)
+  const obs1c = makePolygonFeature([
+    [
+      [-5, 84],
+      [5, 84],
+      [5, 89.95],
+      [-5, 89.95],
+      [-5, 84],
+    ],
+  ]);
+  let path1c: ReturnType<typeof shortestPath> | undefined;
+  t.doesNotThrow(() => {
+    path1c = shortestPath([-156.52173913043478, 85], [156.52173913043478, 85], {
+      obstacles: obs1c,
+      resolution: 50,
+    });
+  }, "polar 360-deg scaled span does not throw false zero-width error");
+  t.ok(
+    path1c !== undefined &&
+      !pathCrossesRectInterior(path1c.geometry.coordinates, -5, 84, 5, 89.95),
+    "polar 360-deg scaled span routes around obstacle without piercing interior"
+  );
+
+  // Repro 1D: exact 360-degree equatorial span [-180, 0] -> [180, 0]
+  let path1d: ReturnType<typeof shortestPath> | undefined;
+  t.doesNotThrow(() => {
+    path1d = shortestPath([-180, 0], [180, 0], {
+      obstacles: obs1a,
+      resolution: 100,
+    });
+  }, "360-deg equatorial span does not throw false zero-width error");
+  t.ok(
+    path1d !== undefined &&
+      path1d.geometry.coordinates.every((c) => c[0] >= -180 && c[0] <= 180),
+    "360-deg equatorial span keeps all longitudes within [-180, 180]"
+  );
+  t.ok(
+    path1d !== undefined &&
+      !pathCrossesRectInterior(path1d.geometry.coordinates, -10, -5, 10, 5),
+    "360-deg equatorial span routes around obstacle without piercing interior"
+  );
+
+  // Narrow box touching antimeridian [-179, -160]
+  const obsAnti = makePolygonFeature([
+    [
+      [-172, -3],
+      [-168, -3],
+      [-168, 3],
+      [-172, 3],
+      [-172, -3],
+    ],
+  ]);
+  const pathAnti = shortestPath([-179, 0], [-160, 0], {
+    obstacles: obsAnti,
+    resolution: 50,
+  });
+  t.ok(
+    pathAnti.geometry.coordinates.every((c) => c[0] >= -180 && c[0] <= -150),
+    "near-antimeridian box does not wrap across +/-180"
+  );
+  t.notOk(
+    pathCrossesRectInterior(pathAnti.geometry.coordinates, -172, -3, -168, 3),
+    "near-antimeridian box routes around obstacle without inflated wrapped cellWidth"
+  );
+
+  t.end();
+});
+
+test("turf-shortest-path -- enclosed holes, thin walls, pinch-points, connectors (SHP-7)", (t) => {
+  // Repro 2A: trapped inside small enclosed donut hole at coarse resolution
+  const coarseDonut = makePolygonFeature([
+    [
+      [-0.8, -0.8],
+      [0.8, -0.8],
+      [0.8, 0.8],
+      [-0.8, 0.8],
+      [-0.8, -0.8],
+    ],
+    [
+      [-0.5, -0.5],
+      [-0.5, 0.5],
+      [0.5, 0.5],
+      [0.5, -0.5],
+      [-0.5, -0.5],
+    ],
+  ]);
+  t.throws(
+    () =>
+      shortestPath([0, 0], [5, 0], {
+        obstacles: coarseDonut,
+        resolution: 100,
+      }),
+    /no (unobstructed )?path found/,
+    "throws when start is trapped inside a coarse-grid enclosed polygon hole"
+  );
+  t.throws(
+    () =>
+      shortestPath([5, 0], [0, 0], {
+        obstacles: coarseDonut,
+        resolution: 100,
+      }),
+    /no (unobstructed )?path found/,
+    "throws when end is trapped inside a coarse-grid enclosed polygon hole"
+  );
+
+  // Multi-polygon thin-walled closed room (no GeoJSON interior rings)
+  const closedRoom = featureCollection([
+    makePolygonFeature([
+      [
+        [-0.8, 0.5],
+        [0.8, 0.5],
+        [0.8, 0.8],
+        [-0.8, 0.8],
+        [-0.8, 0.5],
+      ],
+    ]),
+    makePolygonFeature([
+      [
+        [-0.8, -0.8],
+        [0.8, -0.8],
+        [0.8, -0.5],
+        [-0.8, -0.5],
+        [-0.8, -0.8],
+      ],
+    ]),
+    makePolygonFeature([
+      [
+        [-0.8, -0.8],
+        [-0.5, -0.8],
+        [-0.5, 0.8],
+        [-0.8, 0.8],
+        [-0.8, -0.8],
+      ],
+    ]),
+    makePolygonFeature([
+      [
+        [0.5, -0.8],
+        [0.8, -0.8],
+        [0.8, 0.8],
+        [0.5, 0.8],
+        [0.5, -0.8],
+      ],
+    ]),
+  ]);
+  t.throws(
+    () =>
+      shortestPath([0, 0], [5, 0], {
+        obstacles: closedRoom,
+        resolution: 100,
+      }),
+    /no (unobstructed )?path found/,
+    "throws when start is enclosed by multi-polygon thin walls"
+  );
+
+  // Thin vertical wall narrower than cell width
+  const thinWall = makePolygonFeature([
+    [
+      [0.4, -2],
+      [0.6, -2],
+      [0.6, 2],
+      [0.4, 2],
+      [0.4, -2],
+    ],
+  ]);
+  const thinWallPath = shortestPath([0, 0], [1, 0], {
+    obstacles: thinWall,
+    resolution: 100,
+  });
+  t.notOk(
+    pathCrossesRectInterior(thinWallPath.geometry.coordinates, 0.4, -2, 0.6, 2),
+    "routes around thin wall narrower than cell width instead of tunneling through"
+  );
+
+  // Endpoint close to thin wall: fallback picks unobstructed neighbor on start side
+  const closeWall = makePolygonFeature([
+    [
+      [0.05, -2],
+      [0.15, -2],
+      [0.15, 2],
+      [0.05, 2],
+      [0.05, -2],
+    ],
+  ]);
+  const closeWallPath = shortestPath([0, 0], [1, 0], {
+    obstacles: closeWall,
+    resolution: 100,
+  });
+  t.notOk(
+    pathCrossesRectInterior(
+      closeWallPath.geometry.coordinates,
+      0.05,
+      -2,
+      0.15,
+      2
+    ),
+    "endpoint adjacent to thin wall uses unobstructed connector and routes around wall"
+  );
+
+  // Repro 2B: diagonal pinch-point between two touching obstacle corners
+  const pinchObstacles = featureCollection([
+    makePolygonFeature([
+      [
+        [0, 0],
+        [2, 0],
+        [2, 2],
+        [0, 2],
+        [0, 0],
+      ],
+    ]),
+    makePolygonFeature([
+      [
+        [-2, -2],
+        [0, -2],
+        [0, 0],
+        [-2, 0],
+        [-2, -2],
+      ],
+    ]),
+  ]);
+  const pinchPath = shortestPath([-1, 1], [1, -1], {
+    obstacles: pinchObstacles,
+    resolution: 150,
+  });
+  const pinchCoords = pinchPath.geometry.coordinates;
+  t.ok(
+    pinchCoords.length > 3 &&
+      pinchCoords.some((c) => Math.abs(c[0]) > 1.5 || Math.abs(c[1]) > 1.5),
+    "does not squeeze diagonally through touching obstacle pinch-point at (0,0)"
+  );
+
+  // Direct Graph pinch-point check
+  const pinchGraph = new Graph(
+    [
+      [1, 0],
+      [0, 1],
+    ],
+    { diagonal: true }
+  );
+  const pinchSearch = astar.search(
+    pinchGraph,
+    pinchGraph.grid[0][0],
+    pinchGraph.grid[1][1]
+  );
+  t.equal(
+    pinchSearch.length,
+    0,
+    "Graph.neighbors disallows diagonal move when both cardinal neighbors are walls"
+  );
+
+  t.end();
+});
+
+test("turf-shortest-path -- admissible diagonal heuristic matches exact step cost (SHP-8)", (t) => {
+  const unitGraph = new Graph(
+    [
+      [1, 1],
+      [1, 1],
+    ],
+    { diagonal: true }
+  );
+  const diagCost = unitGraph.grid[1][1].getCost(unitGraph.grid[0][0]);
+
+  for (const n of [1, 100, 700, 10000]) {
+    const h = astar.heuristics.diagonal({ x: 0, y: 0 }, { x: n, y: n });
+    const exactCost = n * diagCost;
+    t.ok(
+      h <= exactCost + 1e-12 && h <= exactCost,
+      `diagonal heuristic is admissible for ${n} diagonal steps (${h} <= ${exactCost})`
+    );
+  }
+
+  // Verify A* matches exact Dijkstra optimal cost on an obstacle maze
+  const size = 40;
+  const grid: number[][] = Array.from({ length: size }, () =>
+    Array(size).fill(1)
+  );
+  for (let i = 5; i < 35; i++) {
+    grid[i][15] = 0;
+    grid[39 - i][25] = 0;
+  }
+  const gAstar = new Graph(grid, { diagonal: true });
+  const pathAstar = astar.search(
+    gAstar,
+    gAstar.grid[2][2],
+    gAstar.grid[37][37]
+  );
+  const gDijkstra = new Graph(grid, { diagonal: true });
+  const pathDijkstra = astar.search(
+    gDijkstra,
+    gDijkstra.grid[2][2],
+    gDijkstra.grid[37][37],
+    { heuristic: () => 0 }
+  );
+  const costAstar = pathAstar[pathAstar.length - 1].g;
+  const costDijkstra = pathDijkstra[pathDijkstra.length - 1].g;
+  t.ok(
+    Math.abs(costAstar - costDijkstra) <= 1e-9,
+    `A* cost (${costAstar.toFixed(6)}) matches Dijkstra optimal cost (${costDijkstra.toFixed(6)})`
   );
 
   t.end();

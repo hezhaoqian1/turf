@@ -98,11 +98,27 @@ export var astar = {
 
         if (!beenVisited || gScore < neighbor.g) {
           // Found an optimal (so far) path to this node.  Take score for node to see how good it is.
+          var isDiag =
+            neighbor.x !== currentNode.x && neighbor.y !== currentNode.y;
           neighbor.visited = true;
           neighbor.parent = currentNode;
           neighbor.h = neighbor.h || heuristic(neighbor, end);
+          neighbor.gCard = currentNode.gCard + (isDiag ? 0 : neighbor.weight);
+          neighbor.gDiag = currentNode.gDiag + (isDiag ? neighbor.weight : 0);
           neighbor.g = gScore;
-          neighbor.f = neighbor.g + neighbor.h;
+          if (!options.heuristic && graph.diagonal) {
+            var d1 = Math.abs(end.x - neighbor.x);
+            var d2 = Math.abs(end.y - neighbor.y);
+            var hDiag = Math.min(d1, d2);
+            neighbor.hDiag = hDiag;
+            neighbor.f =
+              neighbor.gCard +
+              Math.abs(d1 - d2) +
+              (neighbor.gDiag + hDiag) * Math.SQRT2;
+          } else {
+            neighbor.hDiag = neighbor.h;
+            neighbor.f = neighbor.g + neighbor.h;
+          }
           graph.markDirty(neighbor);
           if (closest) {
             // If the neighbour is closer than the current closestNode or if it's equally close but has
@@ -147,17 +163,18 @@ export var astar = {
       pos0: { x: number; y: number },
       pos1: { x: number; y: number }
     ) {
-      var D = 1;
-      var D2 = Math.sqrt(2);
       var d1 = Math.abs(pos1.x - pos0.x);
       var d2 = Math.abs(pos1.y - pos0.y);
-      return D * (d1 + d2) + (D2 - 2 * D) * Math.min(d1, d2);
+      return Math.abs(d1 - d2) + Math.SQRT2 * Math.min(d1, d2);
     },
   },
   cleanNode: function (node: GridNode) {
     node.f = 0;
     node.g = 0;
+    node.gCard = 0;
+    node.gDiag = 0;
     node.h = 0;
+    node.hDiag = 0;
     node.visited = false;
     node.closed = false;
     node.parent = undefined;
@@ -179,6 +196,7 @@ export class Graph {
   diagonal: boolean;
   grid: GridNode[][] = [];
   dirtyNodes: GridNode[] = [];
+  blockedEdges?: Map<GridNode, Set<GridNode>>;
 
   constructor(gridIn: number[][], options: { diagonal?: boolean } = {}) {
     this.diagonal = !!options.diagonal;
@@ -212,51 +230,98 @@ export class Graph {
     this.dirtyNodes.push(node);
   }
 
+  blockEdge(a: GridNode, b: GridNode) {
+    if (!this.blockedEdges) {
+      this.blockedEdges = new Map();
+    }
+    let fromA = this.blockedEdges.get(a);
+    if (!fromA) {
+      fromA = new Set();
+      this.blockedEdges.set(a, fromA);
+    }
+    fromA.add(b);
+    let fromB = this.blockedEdges.get(b);
+    if (!fromB) {
+      fromB = new Set();
+      this.blockedEdges.set(b, fromB);
+    }
+    fromB.add(a);
+  }
+
+  isEdgeBlocked(from: GridNode, to: GridNode) {
+    return this.blockedEdges?.get(from)?.has(to) ?? false;
+  }
+
   neighbors(node: GridNode) {
-    var ret = [],
+    var ret: GridNode[] = [],
       x = node.x,
       y = node.y,
       grid = this.grid;
 
+    var west = grid[x - 1] && grid[x - 1][y];
+    var east = grid[x + 1] && grid[x + 1][y];
+    var south = grid[x] && grid[x][y - 1];
+    var north = grid[x] && grid[x][y + 1];
+
     // West
-    if (grid[x - 1] && grid[x - 1][y]) {
-      ret.push(grid[x - 1][y]);
+    if (west && !this.isEdgeBlocked(node, west)) {
+      ret.push(west);
     }
 
     // East
-    if (grid[x + 1] && grid[x + 1][y]) {
-      ret.push(grid[x + 1][y]);
+    if (east && !this.isEdgeBlocked(node, east)) {
+      ret.push(east);
     }
 
     // South
-    if (grid[x] && grid[x][y - 1]) {
-      ret.push(grid[x][y - 1]);
+    if (south && !this.isEdgeBlocked(node, south)) {
+      ret.push(south);
     }
 
     // North
-    if (grid[x] && grid[x][y + 1]) {
-      ret.push(grid[x][y + 1]);
+    if (north && !this.isEdgeBlocked(node, north)) {
+      ret.push(north);
     }
 
     if (this.diagonal) {
       // Southwest
-      if (grid[x - 1] && grid[x - 1][y - 1]) {
-        ret.push(grid[x - 1][y - 1]);
+      var sw = grid[x - 1] && grid[x - 1][y - 1];
+      if (
+        sw &&
+        !(west && west.isWall() && south && south.isWall()) &&
+        !this.isEdgeBlocked(node, sw)
+      ) {
+        ret.push(sw);
       }
 
       // Southeast
-      if (grid[x + 1] && grid[x + 1][y - 1]) {
-        ret.push(grid[x + 1][y - 1]);
+      var se = grid[x + 1] && grid[x + 1][y - 1];
+      if (
+        se &&
+        !(east && east.isWall() && south && south.isWall()) &&
+        !this.isEdgeBlocked(node, se)
+      ) {
+        ret.push(se);
       }
 
       // Northwest
-      if (grid[x - 1] && grid[x - 1][y + 1]) {
-        ret.push(grid[x - 1][y + 1]);
+      var nw = grid[x - 1] && grid[x - 1][y + 1];
+      if (
+        nw &&
+        !(west && west.isWall() && north && north.isWall()) &&
+        !this.isEdgeBlocked(node, nw)
+      ) {
+        ret.push(nw);
       }
 
       // Northeast
-      if (grid[x + 1] && grid[x + 1][y + 1]) {
-        ret.push(grid[x + 1][y + 1]);
+      var ne = grid[x + 1] && grid[x + 1][y + 1];
+      if (
+        ne &&
+        !(east && east.isWall() && north && north.isWall()) &&
+        !this.isEdgeBlocked(node, ne)
+      ) {
+        ret.push(ne);
       }
     }
 
@@ -290,7 +355,10 @@ export class GridNode {
   visited: boolean = false;
   parent?: GridNode;
   h: number = 0;
+  hDiag: number = 0;
   g: number = 0;
+  gCard: number = 0;
+  gDiag: number = 0;
   f: number = 0;
   closed: boolean = false;
   heapIndex: number = -1;
@@ -311,7 +379,7 @@ export class GridNode {
       fromNeighbor.x !== this.x &&
       fromNeighbor.y !== this.y
     ) {
-      return this.weight * 1.41421;
+      return this.weight * Math.SQRT2;
     }
     return this.weight;
   }
@@ -321,12 +389,21 @@ export class GridNode {
   }
 }
 
-class BinaryHeap<T extends { heapIndex: number }> {
+class BinaryHeap<T extends { heapIndex: number; hDiag: number }> {
   content: T[] = [];
   scoreFunction: (o: T) => number;
 
   constructor(scoreFunction: (o: T) => number) {
     this.scoreFunction = scoreFunction;
+  }
+
+  isLess(a: T, b: T) {
+    var scoreA = this.scoreFunction(a);
+    var scoreB = this.scoreFunction(b);
+    if (scoreA === scoreB) {
+      return a.hDiag < b.hDiag;
+    }
+    return scoreA < scoreB;
   }
 
   push(element: T) {
@@ -371,7 +448,7 @@ class BinaryHeap<T extends { heapIndex: number }> {
       this.content[i] = end;
       end.heapIndex = i;
 
-      if (this.scoreFunction(end) < this.scoreFunction(node)) {
+      if (this.isLess(end, node)) {
         this.sinkDown(i);
       } else {
         this.bubbleUp(i);
@@ -399,7 +476,7 @@ class BinaryHeap<T extends { heapIndex: number }> {
       var parentN = ((n + 1) >> 1) - 1,
         parent = this.content[parentN];
       // Swap the elements if the parent is greater.
-      if (this.scoreFunction(element) < this.scoreFunction(parent)) {
+      if (this.isLess(element, parent)) {
         this.content[parentN] = element;
         element.heapIndex = parentN;
         this.content[n] = parent;
@@ -414,35 +491,30 @@ class BinaryHeap<T extends { heapIndex: number }> {
   }
 
   bubbleUp(n: number) {
-    // Look up the target element and its score.
+    // Look up the target element.
     var length = this.content.length,
-      element = this.content[n],
-      elemScore = this.scoreFunction(element);
+      element = this.content[n];
 
     while (true) {
       // Compute the indices of the child elements.
       var child2N = (n + 1) << 1,
         child1N = child2N - 1;
       // This is used to store the new position of the element, if any.
-      var swap = null,
-        child1Score;
+      var swap: number | null = null;
       // If the first child exists (is inside the array)...
       if (child1N < length) {
-        // Look it up and compute its score.
+        // Look it up and compare it against our element.
         var child1 = this.content[child1N];
-        child1Score = this.scoreFunction(child1);
-
-        // If the score is less than our element's, we need to swap.
-        if (child1Score < elemScore) {
+        if (this.isLess(child1, element)) {
           swap = child1N;
         }
       }
 
       // Do the same checks for the other child.
       if (child2N < length) {
-        var child2 = this.content[child2N],
-          child2Score = this.scoreFunction(child2);
-        if (child2Score < (swap === null ? elemScore : child1Score)!) {
+        var child2 = this.content[child2N];
+        var best = swap === null ? element : this.content[swap];
+        if (this.isLess(child2, best)) {
           swap = child2N;
         }
       }

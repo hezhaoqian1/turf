@@ -150,6 +150,10 @@ function shortestPath(
     return lineString([[...startCoord], [...endCoord]]);
   }
 
+  if (isSeparatedByHole(startPoint, endPoint, validObstacles)) {
+    throw new Error("no path found between start and end");
+  }
+
   // define path grid area
   const collection = featureCollection<Geometry>([
     ...validObstacles.features,
@@ -171,18 +175,29 @@ function shortestPath(
   }
 
   const latMargin = 0.075 * (rawNorth - rawSouth);
+  const lonMargin = 0.075 * (rawEast - rawWest);
   const hitsPole =
     rawSouth <= -90 ||
     rawNorth >= 90 ||
     rawSouth - latMargin <= -POLE_LIMIT ||
     rawNorth + latMargin >= POLE_LIMIT;
+  const crossesLonWrap =
+    rawEast - rawWest > 150 ||
+    rawWest - lonMargin <= -180 ||
+    rawEast + lonMargin >= 180;
+  const useLinearBox = hitsPole || crossesLonWrap;
   let box: BBox;
-  if (hitsPole) {
-    const lonMargin = 0.075 * (rawEast - rawWest);
+  if (useLinearBox) {
+    const westBound =
+      rawWest >= -180
+        ? Math.max(-180, rawWest - lonMargin)
+        : rawWest - lonMargin;
+    const eastBound =
+      rawEast <= 180 ? Math.min(180, rawEast + lonMargin) : rawEast + lonMargin;
     box = [
-      rawWest - lonMargin,
+      westBound,
       Math.max(-POLE_LIMIT, rawSouth - latMargin),
-      rawEast + lonMargin,
+      eastBound,
       Math.min(POLE_LIMIT, rawNorth + latMargin),
     ];
   } else {
@@ -196,8 +211,11 @@ function shortestPath(
       : hitsPole && Math.abs(north) < Math.abs(south)
         ? north
         : south;
-  const columnsWithFraction =
-    distance([west, refLat], [east, refLat], options) / resolution;
+  const useUnwrappedWidth = useLinearBox || east - west > 150;
+  const horizontalDistance = useUnwrappedWidth
+    ? (east - west) * distance([0, refLat], [1, refLat], options)
+    : distance([west, refLat], [east, refLat], options);
+  const columnsWithFraction = horizontalDistance / resolution;
   const cellWidth = (east - west) / columnsWithFraction;
 
   const rowsWithFraction =
@@ -252,8 +270,14 @@ function shortestPath(
 
   // loop through points only once to speed up process
   // define matrix grid for A-star algorithm
-  const pointMatrix: string[][] = [];
+  const colXs: number[] = [];
+  const rowYs: number[] = [];
   const matrix: number[][] = [];
+  const cosStartLat = Math.max(
+    Math.cos((startCoord[1] * Math.PI) / 180),
+    1e-12
+  );
+  const cosEndLat = Math.max(Math.cos((endCoord[1] * Math.PI) / 180), 1e-12);
 
   let closestToStart: { x: number; y: number } | undefined;
   let closestToEnd: { x: number; y: number } | undefined;
@@ -262,41 +286,93 @@ function shortestPath(
   let currentY = north - deltaY;
   let r = 0;
   while (currentY >= south) {
-    // var currentY = south + deltaY;
-    const matrixRow = [];
-    const pointMatrixRow = [];
+    rowYs.push(currentY);
+    const matrixRow: number[] = [];
     let currentX = west + deltaX;
     let c = 0;
     while (currentX <= east) {
+      if (r === 0) {
+        colXs.push(currentX);
+      }
       const pt = point([currentX, currentY]);
       const isInsideObstacle = isInside(pt, validObstacles);
       // feed obstacles matrix
       matrixRow.push(isInsideObstacle ? 0 : 1); // with javascript-astar
-      // matrixRow.push(isInsideObstacle ? 1 : 0); // with astar-andrea
-      // map point's coords
-      pointMatrixRow.push(currentX + "|" + currentY);
       // set closest points
-      const distStart = distance(pt, startPoint);
-      // if (distStart < minDistStart) {
-      if (!isInsideObstacle && distStart < minDistStart) {
-        minDistStart = distStart;
-        closestToStart = { x: c, y: r };
-      }
-      const distEnd = distance(pt, endPoint);
-      // if (distEnd < minDistEnd) {
-      if (!isInsideObstacle && distEnd < minDistEnd) {
-        minDistEnd = distEnd;
-        closestToEnd = { x: c, y: r };
+      if (!isInsideObstacle) {
+        let distStart: number;
+        let distEnd: number;
+        if (useUnwrappedWidth) {
+          const dxS = (currentX - startCoord[0]) * cosStartLat;
+          const dyS = currentY - startCoord[1];
+          distStart = dxS * dxS + dyS * dyS;
+          const dxE = (currentX - endCoord[0]) * cosEndLat;
+          const dyE = currentY - endCoord[1];
+          distEnd = dxE * dxE + dyE * dyE;
+        } else {
+          distStart = distance(pt, startPoint);
+          distEnd = distance(pt, endPoint);
+        }
+        if (distStart < minDistStart) {
+          minDistStart = distStart;
+          closestToStart = { x: c, y: r };
+        }
+        if (distEnd < minDistEnd) {
+          minDistEnd = distEnd;
+          closestToEnd = { x: c, y: r };
+        }
       }
       currentX += cellWidth;
       c++;
     }
     matrix.push(matrixRow);
-    pointMatrix.push(pointMatrixRow);
     currentY -= cellHeight;
     r++;
   }
 
+  if (!closestToStart || !closestToEnd) {
+    throw new Error(
+      "no unobstructed path found (grid resolution too coarse or area blocked)"
+    );
+  }
+
+  if (
+    segmentIntrudesObstacle(
+      startCoord,
+      [colXs[closestToStart.x], rowYs[closestToStart.y]],
+      validObstacles
+    )
+  ) {
+    closestToStart = findClosestUnobstructedCell(
+      startCoord,
+      startPoint,
+      matrix,
+      colXs,
+      rowYs,
+      validObstacles,
+      useUnwrappedWidth,
+      cosStartLat
+    );
+  }
+  if (
+    closestToStart &&
+    segmentIntrudesObstacle(
+      [colXs[closestToEnd.x], rowYs[closestToEnd.y]],
+      endCoord,
+      validObstacles
+    )
+  ) {
+    closestToEnd = findClosestUnobstructedCell(
+      endCoord,
+      endPoint,
+      matrix,
+      colXs,
+      rowYs,
+      validObstacles,
+      useUnwrappedWidth,
+      cosEndLat
+    );
+  }
   if (!closestToStart || !closestToEnd) {
     throw new Error(
       "no unobstructed path found (grid resolution too coarse or area blocked)"
@@ -309,7 +385,7 @@ function shortestPath(
   const graph = new Graph(matrix, { diagonal: true });
   const startOnMatrix = graph.grid[closestToStart.y][closestToStart.x];
   const endOnMatrix = graph.grid[closestToEnd.y][closestToEnd.x];
-  const result: GridNode[] = astar.search(graph, startOnMatrix, endOnMatrix);
+  let result: GridNode[] = [];
 
   if (startOnMatrix === endOnMatrix) {
     if (segmentIntrudesObstacle(startCoord, endCoord, validObstacles)) {
@@ -317,26 +393,72 @@ function shortestPath(
         "no unobstructed path found (grid resolution too coarse or area blocked)"
       );
     }
-  } else if (result.length === 0) {
-    throw new Error("no path found between start and end");
+  } else {
+    while (true) {
+      result = astar.search(graph, startOnMatrix, endOnMatrix);
+      if (result.length === 0) {
+        throw new Error("no path found between start and end");
+      }
+      let blockedAny = false;
+      let prev = startOnMatrix;
+      for (let i = 0; i < result.length; i++) {
+        const curr = result[i];
+        const a: Position = [colXs[prev.y], rowYs[prev.x]];
+        const b: Position = [colXs[curr.y], rowYs[curr.x]];
+        if (segmentIntrudesObstacle(a, b, validObstacles)) {
+          const isCardinal = curr.x === prev.x || curr.y === prev.y;
+          if (isCardinal) {
+            graph.blockEdge(prev, curr);
+            blockedAny = true;
+          } else {
+            const n1 = graph.grid[curr.x][prev.y];
+            const n2 = graph.grid[prev.x][curr.y];
+            const w1 = n1.isWall();
+            const w2 = n2.isWall();
+            if (!w1 && !w2) {
+              graph.blockEdge(prev, curr);
+              blockedAny = true;
+            } else if (w1 !== w2) {
+              const freeNb = w1 ? n2 : n1;
+              const wallNb = w1 ? n1 : n2;
+              if (
+                !isCornerGrazeBypassable(
+                  graph,
+                  prev,
+                  curr,
+                  freeNb,
+                  wallNb,
+                  colXs,
+                  rowYs,
+                  validObstacles
+                )
+              ) {
+                graph.blockEdge(prev, curr);
+                blockedAny = true;
+              }
+            }
+          }
+        }
+        prev = curr;
+      }
+      if (!blockedAny) {
+        break;
+      }
+    }
   }
 
   const path: Position[] = [[...startCoord]];
-  result.forEach(function (coord) {
-    const coords = pointMatrix[coord.x][coord.y].split("|");
-    path.push([+coords[0], +coords[1]]); // make sure coords are numbers
-  });
+  if (result.length > 0) {
+    const firstCell: Position = [colXs[result[0].y], rowYs[result[0].x]];
+    if (segmentIntrudesObstacle(startCoord, firstCell, validObstacles)) {
+      path.push([colXs[startOnMatrix.y], rowYs[startOnMatrix.x]]);
+    }
+  }
+  for (let i = 0; i < result.length; i++) {
+    const coord = result[i];
+    path.push([colXs[coord.y], rowYs[coord.x]]);
+  }
   path.push([...endCoord]);
-  // ---------------------------------------
-
-  // astar-andrea ------------------------
-  // var result = aStar(matrix, [closestToStart.x, closestToStart.y], [closestToEnd.x, closestToEnd.y], 'DiagonalFree');
-  // var path = [start.geometry.coordinates];
-  // result.forEach(function (coord) {
-  //     var coords = pointMatrix[coord[1]][coord[0]].split('|');
-  //     path.push([+coords[0], +coords[1]]); // make sure coords are numbers
-  // });
-  // path.push(end.geometry.coordinates);
   // ---------------------------------------
 
   return cleanCoords(lineString(path));
@@ -357,6 +479,186 @@ function isInside(pt: Feature<Point>, polygons: FeatureCollection<Polygon>) {
     }
   }
   return false;
+}
+
+// Checks whether start and end are separated by any enclosed interior hole ring.
+function isSeparatedByHole(
+  startPt: Feature<Point>,
+  endPt: Feature<Point>,
+  polygons: FeatureCollection<Polygon>
+): boolean {
+  for (let i = 0; i < polygons.features.length; i++) {
+    const rings = polygons.features[i].geometry.coordinates;
+    for (let r = 1; r < rings.length; r++) {
+      if (rings[r].length < 4) {
+        continue;
+      }
+      const holePoly: Polygon = {
+        type: "Polygon",
+        coordinates: [rings[r]],
+      };
+      if (
+        booleanPointInPolygon(startPt, holePoly) !==
+        booleanPointInPolygon(endPt, holePoly)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Finds the closest free grid cell near targetCoord whose connector segment does not intrude obstacles.
+function findClosestUnobstructedCell(
+  targetCoord: Position,
+  targetPoint: Feature<Point>,
+  matrix: number[][],
+  colXs: number[],
+  rowYs: number[],
+  polygons: FeatureCollection<Polygon>,
+  useUnwrappedWidth: boolean,
+  cosLat: number
+): { x: number; y: number } | undefined {
+  const rows = matrix.length;
+  const cols = colXs.length;
+  if (rows === 0 || cols === 0) {
+    return undefined;
+  }
+
+  let c0 = 0;
+  let minDx = Infinity;
+  for (let c = 0; c < cols; c++) {
+    const dx = Math.abs(colXs[c] - targetCoord[0]);
+    if (dx < minDx) {
+      minDx = dx;
+      c0 = c;
+    }
+  }
+  let r0 = 0;
+  let minDy = Infinity;
+  for (let r = 0; r < rows; r++) {
+    const dy = Math.abs(rowYs[r] - targetCoord[1]);
+    if (dy < minDy) {
+      minDy = dy;
+      r0 = r;
+    }
+  }
+
+  const maxRad = Math.min(Math.max(rows, cols), 16);
+  let bestCell: { x: number; y: number } | undefined;
+  let bestDist = Infinity;
+  let foundShell = -1;
+
+  for (let rad = 0; rad <= maxRad; rad++) {
+    if (foundShell >= 0 && rad > foundShell + 1) {
+      break;
+    }
+    const candidates: { x: number; y: number; dist: number }[] = [];
+    const rMin = Math.max(0, r0 - rad);
+    const rMax = Math.min(rows - 1, r0 + rad);
+    const cMin = Math.max(0, c0 - rad);
+    const cMax = Math.min(cols - 1, c0 + rad);
+
+    for (let r = rMin; r <= rMax; r++) {
+      for (let c = cMin; c <= cMax; c++) {
+        if (
+          rad > 0 &&
+          r > r0 - rad &&
+          r < r0 + rad &&
+          c > c0 - rad &&
+          c < c0 + rad
+        ) {
+          continue;
+        }
+        if (matrix[r][c] === 0) {
+          continue;
+        }
+        let dist: number;
+        if (useUnwrappedWidth) {
+          const dx = (colXs[c] - targetCoord[0]) * cosLat;
+          const dy = rowYs[r] - targetCoord[1];
+          dist = dx * dx + dy * dy;
+        } else {
+          dist = distance(point([colXs[c], rowYs[r]]), targetPoint);
+        }
+        if (dist < bestDist) {
+          candidates.push({ x: c, y: r, dist });
+        }
+      }
+    }
+
+    candidates.sort((a, b) => a.dist - b.dist);
+    for (let i = 0; i < candidates.length; i++) {
+      const cand = candidates[i];
+      if (cand.dist >= bestDist) {
+        break;
+      }
+      if (
+        !segmentIntrudesObstacle(
+          targetCoord,
+          [colXs[cand.x], rowYs[cand.y]],
+          polygons
+        )
+      ) {
+        bestDist = cand.dist;
+        bestCell = { x: cand.x, y: cand.y };
+        if (foundShell < 0) {
+          foundShell = rad;
+        }
+        break;
+      }
+    }
+  }
+
+  return bestCell;
+}
+
+// Distinguishes a benign single-corner diagonal graze from a thin-wall topological escape.
+function isCornerGrazeBypassable(
+  graph: Graph,
+  aNode: GridNode,
+  bNode: GridNode,
+  freeNb: GridNode,
+  wallNb: GridNode,
+  colXs: number[],
+  rowYs: number[],
+  polygons: FeatureCollection<Polygon>
+): boolean {
+  const aPt: Position = [colXs[aNode.y], rowYs[aNode.x]];
+  const bPt: Position = [colXs[bNode.y], rowYs[bNode.x]];
+  const fPt: Position = [colXs[freeNb.y], rowYs[freeNb.x]];
+
+  const aToFBlocked = segmentIntrudesObstacle(aPt, fPt, polygons);
+  const fToBBlocked = segmentIntrudesObstacle(fPt, bPt, polygons);
+
+  if (!aToFBlocked && !fToBBlocked) {
+    return true;
+  }
+  if (aToFBlocked && fToBBlocked) {
+    return false;
+  }
+
+  const uNode = aToFBlocked ? aNode : freeNb;
+  const vNode = aToFBlocked ? freeNb : bNode;
+  const stepX = uNode.x === vNode.x ? freeNb.x - wallNb.x : 0;
+  const stepY = uNode.y === vNode.y ? freeNb.y - wallNb.y : 0;
+
+  const u2 = graph.grid[uNode.x + stepX]?.[uNode.y + stepY];
+  const v2 = graph.grid[vNode.x + stepX]?.[vNode.y + stepY];
+  if (!u2 || !v2 || u2.isWall() || v2.isWall()) {
+    return false;
+  }
+
+  const uPt: Position = [colXs[uNode.y], rowYs[uNode.x]];
+  const vPt: Position = [colXs[vNode.y], rowYs[vNode.x]];
+  const u2Pt: Position = [colXs[u2.y], rowYs[u2.x]];
+  const v2Pt: Position = [colXs[v2.y], rowYs[v2.x]];
+
+  return (
+    !segmentIntrudesObstacle(uPt, u2Pt, polygons) &&
+    !segmentIntrudesObstacle(u2Pt, v2Pt, polygons) &&
+    !segmentIntrudesObstacle(v2Pt, vPt, polygons)
+  );
 }
 
 // Checks whether the open segment from `a` to `b` intrudes into the interior of any obstacle polygon.
