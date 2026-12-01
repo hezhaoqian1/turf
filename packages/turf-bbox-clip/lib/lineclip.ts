@@ -4,6 +4,8 @@ import { BBox } from "geojson";
 
 export type BBox2D = [number, number, number, number];
 
+const MIN_NORMAL = 2.2250738585072014e-308;
+
 export function normalizeBBox(bbox: BBox): BBox2D {
   if (!Array.isArray(bbox) || (bbox.length !== 4 && bbox.length !== 6)) {
     throw new Error("bbox must be an array of 4 or 6 finite numbers");
@@ -164,11 +166,24 @@ function interpCoord(
   num: number,
   denom: number
 ): number {
-  const val = aVal + ((bVal - aVal) * num) / denom;
-  if (Number.isFinite(val)) {
-    return val;
+  if (aVal === bVal) {
+    return aVal;
+  }
+  const diff = bVal - aVal;
+  const prod = diff * num;
+  if (Number.isFinite(prod) && Math.abs(prod) >= MIN_NORMAL) {
+    const val = aVal + prod / denom;
+    if (Number.isFinite(val)) {
+      return val;
+    }
   }
   const t = num / denom;
+  if (Number.isFinite(diff)) {
+    const byT = aVal + diff * t;
+    if (Number.isFinite(byT)) {
+      return byT;
+    }
+  }
   const linear = aVal * (1 - t) + bVal * t;
   if (Number.isFinite(linear)) {
     return linear;

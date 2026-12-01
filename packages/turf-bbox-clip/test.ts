@@ -881,3 +881,246 @@ test("turf-bbox-clip -- bbox-covering holes with edge vertices, thin frames, and
   );
   t.end();
 });
+
+test("turf-bbox-clip -- exact dyadic ring area for pinched holes, extreme scales, and collinear rings", (t) => {
+  const pinchedOuter = [
+    [0, 1],
+    [180, 90],
+    [100, 0],
+    [0, 1],
+  ];
+  const pinchedHole = [
+    [1e-16, 1],
+    [100, 1e-16],
+    [180, 90],
+    [1e-16, 1],
+  ];
+  const pinchedClipped = bboxClip(
+    feature({ type: "Polygon", coordinates: [pinchedOuter, pinchedHole] }),
+    [-180, -90, 180, 90]
+  );
+  t.deepEqual(
+    pinchedClipped.geometry.coordinates,
+    [pinchedOuter, pinchedHole],
+    "WGS84 valid OGC holed polygon with 1e-16 pinched hole is preserved"
+  );
+
+  const bigOuter = squareRing(0, 0, 1e160, 1e160);
+  const bigHole = squareRingCW(1e158, 1e158, 2e158, 2e158);
+  const bigClipped = bboxClip(
+    feature({ type: "Polygon", coordinates: [bigOuter, bigHole] }),
+    [-1e161, -1e161, 1e161, 1e161]
+  );
+  t.deepEqual(
+    bigClipped.geometry.coordinates,
+    [bigOuter, bigHole],
+    "1e160 valid holed polygon inside bbox is preserved without overflow"
+  );
+
+  const tinyOuter = squareRing(0, 0, 1e-170, 1e-170);
+  const tinyClipped = bboxClip(
+    feature({ type: "Polygon", coordinates: [tinyOuter] }),
+    [-1e-169, -1e-169, 1e-169, 1e-169]
+  );
+  t.deepEqual(
+    tinyClipped.geometry.coordinates,
+    [tinyOuter],
+    "1e-170 valid polygon inside bbox is preserved without underflow"
+  );
+
+  const subnormalOuter = squareRing(0, 0, 1e-315, 1e-315);
+  const subnormalClipped = bboxClip(
+    feature({ type: "Polygon", coordinates: [subnormalOuter] }),
+    [-1e-314, -1e-314, 1e-314, 1e-314]
+  );
+  t.deepEqual(
+    subnormalClipped.geometry.coordinates,
+    [subnormalOuter],
+    "subnormal 1e-315 valid polygon inside bbox is preserved"
+  );
+
+  const collinearHuge = [
+    [0, 0],
+    [1e200, 1e200],
+    [2e200, 2e200],
+    [0, 0],
+  ];
+  t.deepEqual(
+    bboxClip(
+      feature({ type: "Polygon", coordinates: [collinearHuge] }),
+      [0, 0, 2e200, 2e200]
+    ).geometry.coordinates,
+    [],
+    "1e200 collinear zero-area ring is rejected instead of passing via NaN"
+  );
+
+  const diamondHugeOuter = [
+    [1e200, 0],
+    [2e200, 1e200],
+    [1e200, 2e200],
+    [0, 1e200],
+    [1e200, 0],
+  ];
+  const diamondHugeHole = diamondHugeOuter.slice().reverse();
+  t.deepEqual(
+    bboxClip(
+      feature({
+        type: "Polygon",
+        coordinates: [diamondHugeOuter, diamondHugeHole],
+      }),
+      [0, 0, 2e200, 2e200]
+    ).geometry.coordinates,
+    [],
+    "1e200 diamond with identical reversed covering hole returns empty Polygon"
+  );
+
+  const exactCollinearDiag = [
+    [0.4, 0.7],
+    [0.5, 0.5],
+    [0.3, 0.9],
+    [0.4, 0.7],
+  ];
+  t.deepEqual(
+    bboxClip(
+      feature({ type: "Polygon", coordinates: [exactCollinearDiag] }),
+      [0, 0, 1, 1]
+    ).geometry.coordinates,
+    [],
+    "exact-collinear diagonal ring with non-zero float64 shoelace is rejected"
+  );
+
+  const exactPartitionOuter = squareRing(0, 0, 0.7, 0.3);
+  const exactPart1 = squareRingCW(0, 0, 0.1, 0.3);
+  const exactPart2 = squareRingCW(0.1, 0, 0.3, 0.3);
+  const exactPart3 = squareRingCW(0.3, 0, 0.7, 0.3);
+  t.deepEqual(
+    bboxClip(
+      feature({
+        type: "Polygon",
+        coordinates: [exactPartitionOuter, exactPart1, exactPart2, exactPart3],
+      }),
+      [0, 0, 1, 1]
+    ).geometry.coordinates,
+    [],
+    "three contiguous holes whose exact sum equals outer area return empty Polygon"
+  );
+
+  const nearCoverOuter = squareRing(0, 0, 1, 1);
+  const nearCoverHalf1 = squareRingCW(0, 0, 0.3, 1);
+  const nearCoverHalf2 = squareRingCW(0.3 + 1e-16, 0, 1, 1);
+  const nearCoverClipped = bboxClip(
+    feature({
+      type: "Polygon",
+      coordinates: [nearCoverOuter, nearCoverHalf1, nearCoverHalf2],
+    }),
+    [0, 0, 1, 1]
+  );
+  t.equal(
+    nearCoverClipped.geometry.coordinates.length,
+    3,
+    "two holes leaving 1e-16 strip preserve outer and both hole rings"
+  );
+  t.end();
+});
+
+test("turf-bbox-clip -- underflow-safe and subnormal-safe coordinate interpolation", (t) => {
+  const line2dUnderflow = bboxClip(
+    feature({
+      type: "LineString",
+      coordinates: [
+        [0, 0],
+        [1e-200, 2e-200],
+      ],
+    }),
+    [5e-201, 0, 1e-200, 2e-200]
+  );
+  t.deepEqual(
+    line2dUnderflow.geometry,
+    {
+      type: "LineString",
+      coordinates: [
+        [5e-201, 1e-200],
+        [1e-200, 2e-200],
+      ],
+    },
+    "2D line at 1e-200 scale interpolates Y without underflowing to 0"
+  );
+
+  const line3dUnderflow = bboxClip(
+    feature({
+      type: "LineString",
+      coordinates: [
+        [0, 0, 0],
+        [1e-160, 0, 1e-170],
+      ],
+    }),
+    [5e-161, -1, 1e-160, 1]
+  );
+  const coords3d = line3dUnderflow.geometry.coordinates as number[][];
+  t.equal(coords3d.length, 2, "3D line at 1e-160/1e-170 has 2 endpoints");
+  t.ok(
+    Math.abs(coords3d[0][2] - 5e-171) <= 1e-15 * 5e-171,
+    "3D line Z at 1e-170 interpolates accurately without underflowing to 0"
+  );
+
+  const lineSubnormalProd = bboxClip(
+    feature({
+      type: "LineString",
+      coordinates: [
+        [0, 0],
+        [1e-160, 2e-160],
+      ],
+    }),
+    [5e-161, 0, 1e-160, 2e-160]
+  );
+  const coordsSub = lineSubnormalProd.geometry.coordinates as number[][];
+  t.ok(
+    Math.abs(coordsSub[0][1] - 1e-160) <= 1e-15 * 1e-160,
+    "2D line with subnormal diff*num preserves full float64 precision"
+  );
+
+  const tinyPolyClip = bboxClip(
+    feature({
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [2e-200, 0],
+          [2e-200, 2e-200],
+          [0, 0],
+        ],
+      ],
+    }),
+    [1e-200, 0, 2e-200, 2e-200]
+  );
+  t.deepEqual(
+    tinyPolyClip.geometry.coordinates,
+    [
+      [
+        [1e-200, 0],
+        [2e-200, 0],
+        [2e-200, 2e-200],
+        [1e-200, 1e-200],
+        [1e-200, 0],
+      ],
+    ],
+    "1e-200 polygon clip interpolates clipped edge vertices accurately"
+  );
+
+  const tinyTHugeDiff = bboxClip(
+    feature({
+      type: "LineString",
+      coordinates: [
+        [0, 0],
+        [1e200, 1e300],
+      ],
+    }),
+    [1e-200, 0, 1e200, 1e300]
+  );
+  const coordsTinyT = tinyTHugeDiff.geometry.coordinates as number[][];
+  t.ok(
+    Math.abs(coordsTinyT[0][1] - 1e-100) <= 1e-15 * 1e-100,
+    "huge diff with tiny t keeps prod/denom path accurate at 1e-100"
+  );
+  t.end();
+});
