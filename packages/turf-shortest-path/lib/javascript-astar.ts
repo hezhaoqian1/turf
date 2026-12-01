@@ -45,17 +45,26 @@ export var astar = {
     end: GridNode,
     options: {
       closest?: boolean;
+      heuristic?: (
+        pos0: { x: number; y: number },
+        pos1: { x: number; y: number }
+      ) => number;
     } = {}
   ) {
     graph.cleanDirty();
     options = options || {};
-    var heuristic = astar.heuristics.manhattan,
+    var heuristic =
+        options.heuristic ||
+        (graph.diagonal
+          ? astar.heuristics.diagonal
+          : astar.heuristics.manhattan),
       closest = options.closest ?? false;
 
     var openHeap = getHeap(),
       closestNode = start; // set the start node to be the closest if required
 
     start.h = heuristic(start, end);
+    graph.markDirty(start);
 
     openHeap.push(start);
 
@@ -152,6 +161,7 @@ export var astar = {
     node.visited = false;
     node.closed = false;
     node.parent = undefined;
+    node.heapIndex = -1;
   },
 };
 
@@ -283,6 +293,7 @@ export class GridNode {
   g: number = 0;
   f: number = 0;
   closed: boolean = false;
+  heapIndex: number = -1;
 
   constructor(x: number, y: number, weight: number) {
     this.x = x;
@@ -310,7 +321,7 @@ export class GridNode {
   }
 }
 
-class BinaryHeap<T> {
+class BinaryHeap<T extends { heapIndex: number }> {
   content: T[] = [];
   scoreFunction: (o: T) => number;
 
@@ -320,35 +331,45 @@ class BinaryHeap<T> {
 
   push(element: T) {
     // Add the new element to the end of the array.
+    element.heapIndex = this.content.length;
     this.content.push(element);
 
     // Allow it to sink down.
-    this.sinkDown(this.content.length - 1);
+    this.sinkDown(element.heapIndex);
   }
 
   pop() {
     // Store the first element so we can return it later.
     var result = this.content[0];
+    if (result) {
+      result.heapIndex = -1;
+    }
     // Get the element at the end of the array.
     var end = this.content.pop();
     // If there are any elements left, put the end element at the
     // start, and let it bubble up.
     if (this.content.length > 0) {
       this.content[0] = end!;
+      end!.heapIndex = 0;
       this.bubbleUp(0);
     }
     return result;
   }
 
   remove(node: T) {
-    var i = this.content.indexOf(node);
+    var i = node.heapIndex;
+    if (i < 0 || i >= this.content.length || this.content[i] !== node) {
+      return;
+    }
 
     // When it is found, the process seen in 'pop' is repeated
     // to fill up the hole.
     var end = this.content.pop()!;
+    node.heapIndex = -1;
 
-    if (i !== this.content.length - 1) {
+    if (i !== this.content.length) {
       this.content[i] = end;
+      end.heapIndex = i;
 
       if (this.scoreFunction(end) < this.scoreFunction(node)) {
         this.sinkDown(i);
@@ -363,7 +384,9 @@ class BinaryHeap<T> {
   }
 
   rescoreElement(node: T) {
-    this.sinkDown(this.content.indexOf(node));
+    if (node.heapIndex >= 0) {
+      this.sinkDown(node.heapIndex);
+    }
   }
 
   sinkDown(n: number) {
@@ -378,7 +401,9 @@ class BinaryHeap<T> {
       // Swap the elements if the parent is greater.
       if (this.scoreFunction(element) < this.scoreFunction(parent)) {
         this.content[parentN] = element;
+        element.heapIndex = parentN;
         this.content[n] = parent;
+        parent.heapIndex = n;
         // Update 'n' to continue at the new position.
         n = parentN;
         // Found a parent that is less, no need to sink any further.
@@ -424,8 +449,11 @@ class BinaryHeap<T> {
 
       // If the element needs to be moved, swap it, and continue.
       if (swap !== null) {
-        this.content[n] = this.content[swap];
+        var swapped = this.content[swap];
+        this.content[n] = swapped;
+        swapped.heapIndex = n;
         this.content[swap] = element;
+        element.heapIndex = swap;
         n = swap;
         // Otherwise, we are done.
       } else {
