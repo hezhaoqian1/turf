@@ -1,4 +1,4 @@
-import { Feature, FeatureCollection, Polygon } from "geojson";
+import { Feature, FeatureCollection, Polygon, Position } from "geojson";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -9,6 +9,8 @@ import { featureEach } from "@turf/meta";
 import { featureCollection } from "@turf/helpers";
 import { kinks } from "@turf/kinks";
 import { unkinkPolygon } from "./index.js";
+import { simplepolygon } from "./lib/simplepolygon.js";
+import { geojsonPolygonSelfIntersections } from "./lib/geojson-polygon-self-intersections.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -99,3 +101,2458 @@ function colorize(
   });
   return featureCollection(results);
 }
+
+function ringSignedArea(ring: Position[]): number {
+  if (ring.length < 4) return 0;
+  const x0 = ring[0][0];
+  const y0 = ring[0][1];
+  let sum = 0;
+  for (let i = 0; i < ring.length - 1; i++) {
+    const ax = ring[i][0] - x0;
+    const ay = ring[i][1] - y0;
+    const bx = ring[i + 1][0] - x0;
+    const by = ring[i + 1][1] - y0;
+    sum += ax * by - ay * bx;
+  }
+  return 0.5 * sum;
+}
+
+function assertDomainError(
+  t: test.Test,
+  fn: () => void,
+  message: string
+): void {
+  try {
+    fn();
+    t.fail(`${message} (did not throw)`);
+  } catch (err: unknown) {
+    t.true(
+      err instanceof Error && !(err instanceof TypeError),
+      `${message} (got ${err instanceof Error ? err.name : String(err)})`
+    );
+  }
+}
+
+test("unkink-polygon -- UNK-A5 input validation, non-mutation, and properties isolation", (t) => {
+  // Invalid top-level & container inputs throw clean domain Errors (not TypeError)
+  const badInputs: unknown[] = [
+    null,
+    undefined,
+    "invalid",
+    42,
+    [],
+    { type: "Unknown" },
+    { type: "Feature", properties: {} },
+    { type: "FeatureCollection", features: null },
+    { type: "FeatureCollection", features: [null] },
+    { type: "GeometryCollection", geometries: null },
+    { type: "GeometryCollection", geometries: [null] },
+    { type: "Polygon", coordinates: null },
+    { type: "MultiPolygon", coordinates: null },
+    { type: "MultiPolygon", coordinates: [null] },
+  ];
+  for (let i = 0; i < badInputs.length; i++) {
+    assertDomainError(
+      t,
+      () => unkinkPolygon(badInputs[i] as unknown as Feature<Polygon>),
+      `rejects malformed input #${i}`
+    );
+  }
+
+  // Feature with null geometry returns empty FeatureCollection cleanly
+  const nullFeat = {
+    type: "Feature" as const,
+    properties: {},
+    geometry: null,
+  };
+  const nullOut = unkinkPolygon(nullFeat as unknown as Feature<Polygon>);
+  t.deepEquals(
+    nullOut,
+    featureCollection([]),
+    "Feature(null) returns empty FeatureCollection"
+  );
+
+  // FeatureCollection with null geometry skips null feature and unkinks remaining polygons
+  const mixedFc = {
+    type: "FeatureCollection" as const,
+    features: [
+      nullFeat,
+      {
+        type: "Feature" as const,
+        properties: { id: 1 },
+        geometry: {
+          type: "Polygon" as const,
+          coordinates: [
+            [
+              [0, 0],
+              [2, 0],
+              [0, 2],
+              [2, 2],
+              [0, 0],
+            ],
+          ],
+        },
+      },
+    ],
+  };
+  const mixedOut = unkinkPolygon(
+    mixedFc as unknown as FeatureCollection<Polygon>
+  );
+  t.equals(mixedOut.features.length, 2, "FC with Feature(null) unkinks bowtie");
+
+  // Empty ring, degenerate < 3 distinct vertex rings, and non-finite/sparse coordinates throw domain Error
+  const sparsePos: number[] = new Array(2);
+  sparsePos[0] = 10;
+  const badPolys: Feature<Polygon>[] = [
+    {
+      type: "Feature",
+      properties: {},
+      geometry: { type: "Polygon", coordinates: [[]] },
+    },
+    {
+      type: "Feature",
+      properties: {},
+      geometry: {
+        type: "Polygon",
+        coordinates: [
+          [
+            [0, 0],
+            [1, 0],
+            [0, 0],
+          ],
+        ],
+      },
+    },
+    {
+      type: "Feature",
+      properties: {},
+      geometry: {
+        type: "Polygon",
+        coordinates: [
+          [
+            [0, 0],
+            [0, 0],
+            [0, 0],
+            [0, 0],
+          ],
+        ],
+      },
+    },
+    {
+      type: "Feature",
+      properties: {},
+      geometry: {
+        type: "Polygon",
+        coordinates: [
+          [
+            [0, 0],
+            [NaN, 0],
+            [2, 2],
+            [0, 2],
+            [0, 0],
+          ],
+        ],
+      },
+    },
+    {
+      type: "Feature",
+      properties: {},
+      geometry: {
+        type: "Polygon",
+        coordinates: [
+          [
+            [0, 0],
+            [Infinity, 0],
+            [2, 2],
+            [0, 2],
+            [0, 0],
+          ],
+        ],
+      },
+    },
+    {
+      type: "Feature",
+      properties: {},
+      geometry: {
+        type: "Polygon",
+        coordinates: [
+          [
+            [0, 0, -Infinity],
+            [2, 0, 0],
+            [2, 2, 0],
+            [0, 0, -Infinity],
+          ],
+        ],
+      },
+    },
+    {
+      type: "Feature",
+      properties: {},
+      geometry: {
+        type: "Polygon",
+        coordinates: [[[0, 0], sparsePos, [10, 10], [0, 10], [0, 0]]],
+      },
+    },
+  ];
+  for (let i = 0; i < badPolys.length; i++) {
+    assertDomainError(
+      t,
+      () => unkinkPolygon(badPolys[i]),
+      `rejects invalid polygon #${i}`
+    );
+  }
+
+  // Does not mutate caller's unclosed input ring and clones properties per output feature
+  const origProps = { tag: "orig" };
+  const unclosed: Feature<Polygon> = {
+    type: "Feature",
+    properties: origProps,
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [2, 0],
+          [0, 2],
+          [2, 2],
+        ],
+      ],
+    },
+  };
+  const unclosedOut = unkinkPolygon(unclosed);
+  t.equals(
+    unclosed.geometry.coordinates[0].length,
+    4,
+    "unclosed caller ring is not mutated"
+  );
+  t.equals(unclosedOut.features.length, 2, "unclosed bowtie splits into 2");
+  t.notEquals(
+    unclosedOut.features[0].properties,
+    origProps,
+    "output properties do not alias input properties"
+  );
+  t.notEquals(
+    unclosedOut.features[0].properties,
+    unclosedOut.features[1].properties,
+    "sibling output properties do not alias each other"
+  );
+  t.deepEquals(
+    unclosedOut.features[0].properties,
+    { tag: "orig" },
+    "cloned properties preserve values"
+  );
+
+  // 3D closing Z-mismatch does not mutate input or append duplicate XY vertex
+  const poly3d: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0, 10],
+          [10, 0, 10],
+          [10, 10, 10],
+          [0, 10, 10],
+          [0, 0, 99],
+        ],
+      ],
+    },
+  };
+  const out3d = unkinkPolygon(poly3d);
+  t.equals(
+    poly3d.geometry.coordinates[0].length,
+    5,
+    "3D input ring not mutated"
+  );
+  t.equals(
+    poly3d.geometry.coordinates[0][4][2],
+    99,
+    "3D input Z value untouched"
+  );
+  t.equals(out3d.features.length, 1, "3D closing Z-mismatch emits 1 polygon");
+  t.equals(
+    out3d.features[0].geometry.coordinates[0].length,
+    5,
+    "3D closing Z-mismatch does not append duplicate XY vertex"
+  );
+
+  t.end();
+});
+
+test("unkink-polygon -- UNK-A4 simplepolygon queue.sort, determineParents, and windingOfRing", (t) => {
+  // Numeric queue.sort: outer leftmost x=2 must be popped before crossing ring x=10
+  const c1: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [2, 0],
+          [20, 0],
+          [20, 20],
+          [2, 20],
+          [2, 0],
+        ],
+        [
+          [10, 5],
+          [10, 15],
+          [25, 15],
+          [25, 5],
+          [10, 5],
+        ],
+      ],
+    },
+  };
+  const sp1 = simplepolygon(c1);
+  t.equals(sp1.features.length, 2, "C1 splits into 2 polygons");
+  t.deepEquals(
+    sp1.features.map((f) => [
+      f.properties?.parent,
+      f.properties?.winding,
+      f.properties?.netWinding,
+    ]),
+    [
+      [-1, 1, 1],
+      [-1, -1, -1],
+    ],
+    "numeric queue.sort assigns correct parent and netWinding"
+  );
+
+  // determineParents updates parentArea across 4 nested rings [100x100, 50x50, 10x10, 200x200]
+  const c2: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [100, 0],
+          [100, 100],
+          [0, 100],
+          [0, 0],
+        ],
+        [
+          [10, 10],
+          [10, 60],
+          [60, 60],
+          [60, 10],
+          [10, 10],
+        ],
+        [
+          [20, 20],
+          [30, 20],
+          [30, 30],
+          [20, 30],
+          [20, 20],
+        ],
+        [
+          [-50, -50],
+          [150, -50],
+          [150, 150],
+          [-50, 150],
+          [-50, -50],
+        ],
+      ],
+    },
+  };
+  const sp2 = simplepolygon(c2);
+  t.deepEquals(
+    sp2.features.map((f) => f.properties?.parent),
+    [3, 0, 1, -1],
+    "determineParents selects tightest enclosing parent"
+  );
+  t.deepEquals(
+    sp2.features.map((f) => f.properties?.netWinding),
+    [2, 1, 2, 1],
+    "netWinding matches 4-level nesting"
+  );
+
+  // determineParents detects parent even when all child vertices lie on parent boundary
+  const inscribed: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [5, 0],
+          [0, 5],
+          [10, 5],
+          [5, 0],
+        ],
+      ],
+    },
+  };
+  const spIns = simplepolygon(inscribed);
+  t.deepEquals(
+    spIns.features.map((f) => f.properties?.parent),
+    [-1, 0],
+    "interior point check finds parent when child vertices touch parent boundary"
+  );
+
+  // windingOfRing on CW and CCW rings starting at vertical left-edge midpoint
+  const verticalCw: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 5],
+          [0, 10],
+          [10, 10],
+          [10, 0],
+          [0, 0],
+          [0, 5],
+        ],
+      ],
+    },
+  };
+  const verticalCcw: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 5],
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 5],
+        ],
+      ],
+    },
+  };
+  t.equals(
+    simplepolygon(verticalCw).features[0].properties?.winding,
+    -1,
+    "vertical-start CW ring has winding -1"
+  );
+  t.equals(
+    simplepolygon(verticalCcw).features[0].properties?.winding,
+    1,
+    "vertical-start CCW ring has winding +1"
+  );
+
+  t.end();
+});
+
+test("unkink-polygon -- UNK-A3 shared vertices, duplicates, T-junctions, and multi-way crossings", (t) => {
+  // Line 158 fix: shared end0 === end1 does not emit phantom self-intersection
+  const sharedEnd: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [-122.41816673299999, 37.7748993],
+          [-122.418165433, 37.7749],
+          [-122.41816673299999, 37.7748985],
+          [-122.41816673299999, 37.7748993],
+        ],
+        [
+          [-122.418166333, 37.7749011],
+          [-122.418165433, 37.7749],
+          [-122.418166833, 37.7749004],
+          [-122.418166333, 37.7749011],
+        ],
+      ],
+    },
+  };
+  t.equals(
+    geojsonPolygonSelfIntersections(sharedEnd, (...a) => a).length,
+    0,
+    "equalArrays(end0, end1) prevents phantom crossing at shared endpoint"
+  );
+
+  // Consecutive duplicate vertices are stripped cleanly on cloned rings
+  const dupBowtie: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [2, 0],
+          [2, 0],
+          [0, 2],
+          [2, 2],
+          [0, 0],
+        ],
+      ],
+    },
+  };
+  const dupOut = unkinkPolygon(dupBowtie);
+  t.equals(dupOut.features.length, 2, "bowtie with consecutive dup splits");
+  t.equals(
+    dupBowtie.geometry.coordinates[0].length,
+    6,
+    "consecutive dup input ring not mutated"
+  );
+
+  // OGC-valid hole touching outer shell at 1 vertex & two holes touching at 1 vertex
+  const touchOuter: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [0, 0],
+          [2, 6],
+          [6, 2],
+          [0, 0],
+        ],
+      ],
+    },
+  };
+  const spTouchOuter = simplepolygon(touchOuter);
+  t.equals(spTouchOuter.features.length, 2, "hole touching outer succeeds");
+  t.deepEquals(
+    spTouchOuter.features.map((f) => f.properties?.parent),
+    [-1, 0],
+    "hole touching outer gets parent 0"
+  );
+
+  const touchTwoHoles: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [1, 1],
+          [1, 5],
+          [5, 5],
+          [5, 1],
+          [1, 1],
+        ],
+        [
+          [5, 5],
+          [5, 9],
+          [9, 9],
+          [9, 5],
+          [5, 5],
+        ],
+      ],
+    },
+  };
+  const spTwoHoles = simplepolygon(touchTwoHoles);
+  t.equals(spTwoHoles.features.length, 3, "two touching holes succeed");
+  t.deepEquals(
+    spTwoHoles.features.map((f) => f.properties?.parent),
+    [-1, 0, 0],
+    "both touching holes get parent 0"
+  );
+
+  // Outer pinched figure-8, outer T-junction, and outer collinear overlap
+  const fig8: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [4, 0],
+          [2, 2],
+          [4, 4],
+          [0, 4],
+          [2, 2],
+          [0, 0],
+        ],
+      ],
+    },
+  };
+  const fig8Out = unkinkPolygon(fig8);
+  t.equals(fig8Out.features.length, 2, "pinched figure-8 splits into 2");
+  t.true(
+    Math.abs(
+      fig8Out.features.reduce(
+        (acc, f) => acc + Math.abs(ringSignedArea(f.geometry.coordinates[0])),
+        0
+      ) - 8
+    ) < 1e-9,
+    "pinched figure-8 preserves exact area"
+  );
+
+  const tJunc: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [5, 0],
+          [0, 10],
+          [0, 0],
+        ],
+      ],
+    },
+  };
+  const tJuncOut = unkinkPolygon(tJunc);
+  t.equals(tJuncOut.features.length, 2, "outer T-junction splits into 2");
+  t.true(
+    tJuncOut.features.every((f) => kinks(f).features.length === 0),
+    "outer T-junction outputs have no kinks"
+  );
+  t.true(
+    Math.abs(
+      tJuncOut.features.reduce(
+        (acc, f) => acc + Math.abs(ringSignedArea(f.geometry.coordinates[0])),
+        0
+      ) - 50
+    ) < 1e-9,
+    "outer T-junction preserves exact area 50"
+  );
+
+  const colOverlap: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [5, 10],
+          [5, 0],
+          [2, 0],
+          [2, 10],
+          [0, 10],
+          [0, 0],
+        ],
+      ],
+    },
+  };
+  const colOut = unkinkPolygon(colOverlap);
+  t.equals(colOut.features.length, 2, "collinear overlap splits into 2");
+  t.true(
+    Math.abs(
+      colOut.features.reduce(
+        (acc, f) => acc + Math.abs(ringSignedArea(f.geometry.coordinates[0])),
+        0
+      ) - 70
+    ) < 1e-9,
+    "collinear overlap preserves exact area 70"
+  );
+
+  // Triple crossing (3 edges meeting at [3, 3]) & 4-way crossing
+  const triple: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [6, 6],
+          [0, 6],
+          [6, 0],
+          [3, 7],
+          [3, -1],
+          [0, 0],
+        ],
+      ],
+    },
+  };
+  const tripleOut = unkinkPolygon(triple);
+  t.equals(tripleOut.features.length, 6, "triple crossing emits 6 valid faces");
+  t.true(
+    tripleOut.features.every((f) => kinks(f).features.length === 0),
+    "triple crossing outputs have no kinks"
+  );
+  t.true(
+    Math.abs(
+      tripleOut.features.reduce(
+        (acc, f) => acc + Math.abs(ringSignedArea(f.geometry.coordinates[0])),
+        0
+      ) -
+        (18 + 57 / 70)
+    ) < 1e-9,
+    "triple crossing preserves exact non-zero area"
+  );
+
+  const fourWay: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [10, 10],
+          [10, 0],
+          [0, 10],
+          [5, 12],
+          [5, -2],
+          [-2, 5],
+          [12, 5],
+          [0, 0],
+        ],
+      ],
+    },
+  };
+  const fourWayOut = unkinkPolygon(fourWay);
+  t.true(fourWayOut.features.length > 0, "4-way crossing succeeds");
+  t.true(
+    fourWayOut.features.every((f) => kinks(f).features.length === 0),
+    "4-way crossing outputs have no kinks"
+  );
+
+  t.end();
+});
+
+function polygonPlanarArea(geom: Polygon): number {
+  let total = Math.abs(ringSignedArea(geom.coordinates[0]));
+  for (let i = 1; i < geom.coordinates.length; i++) {
+    total -= Math.abs(ringSignedArea(geom.coordinates[i]));
+  }
+  return total;
+}
+
+test("unkink-polygon -- planarArrangeFallback holes, slits, pinched cavities, nested islands, and planar determineParents", (t) => {
+  const b4Shifted: Position[] = [
+    [20, 0],
+    [26, 6],
+    [20, 6],
+    [26, 0],
+    [23, 7],
+    [23, -1],
+    [20, 0],
+  ];
+  const b4Area = 18 + 57 / 70;
+
+  // 1. Realistic GIS building: outer [0,0]..[10,10] with corner bowtie + centered CW courtyard
+  //    + small CW hole touching bottom edge midpoint [5,0] (triggers cross-ring T-junction fallback)
+  const gisBuilding: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [11.5, 9],
+          [11.5, 11],
+          [9, 9],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [2, 2],
+          [2, 8],
+          [8, 8],
+          [8, 2],
+          [2, 2],
+        ],
+        [
+          [5, 0],
+          [4.5, 1],
+          [5.5, 1],
+          [5, 0],
+        ],
+      ],
+    },
+  };
+  const bldgOut = unkinkPolygon(gisBuilding);
+  const bldgArea = bldgOut.features.reduce(
+    (acc, f) => acc + polygonPlanarArea(f.geometry),
+    0
+  );
+  const expectedBldgArea = 59 + 171 / 220; // 59.777272727272724
+  t.equals(bldgOut.features.length, 3, "GIS building emits 3 valid faces");
+  t.true(
+    bldgOut.features.some((f) => f.geometry.coordinates.length === 3),
+    "GIS building preserves both courtyard and touching hole on outer face"
+  );
+  t.true(
+    bldgOut.features.every(
+      (f) => geojsonPolygonSelfIntersections(f, (...a) => a).length === 0
+    ),
+    "GIS building outputs have 0 self-intersections"
+  );
+  t.true(
+    Math.abs(bldgArea - expectedBldgArea) < 1e-9,
+    "GIS building preserves exact area (outer + bowtie - courtyard - touching hole)"
+  );
+
+  // 2. Triple-crossing outer + centered CW hole [2,2]..[8,8] in left lobe
+  const tripleOuter: Position[] = [
+    [0, 0],
+    [10, 0],
+    [16, 6],
+    [10, 6],
+    [16, 0],
+    [13, 7],
+    [13, -1],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+  ];
+  const tripleCenteredHole: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        tripleOuter,
+        [
+          [2, 2],
+          [2, 8],
+          [8, 8],
+          [8, 2],
+          [2, 2],
+        ],
+      ],
+    },
+  };
+  const tripleHoleOut = unkinkPolygon(tripleCenteredHole);
+  const tripleHoleArea = tripleHoleOut.features.reduce(
+    (acc, f) => acc + polygonPlanarArea(f.geometry),
+    0
+  );
+  const tripleNoHoleArea = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: { type: "Polygon", coordinates: [tripleOuter] },
+  }).features.reduce((acc, f) => acc + polygonPlanarArea(f.geometry), 0);
+  t.true(
+    Math.abs(tripleHoleArea - (tripleNoHoleArea - 36)) < 1e-9,
+    "triple-crossing outer preserves left lobe minus centered CW hole (36)"
+  );
+  t.true(
+    tripleHoleOut.features.every((f) => kinks(f).features.length === 0),
+    "triple-crossing with centered CW hole outputs have 0 kinks"
+  );
+
+  // 3. Valid square [0,10]^2 + centered CW hole [2,8]^2 + separate triple-crossing ring
+  const holedPlusTriple: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [2, 2],
+          [2, 8],
+          [8, 8],
+          [8, 2],
+          [2, 2],
+        ],
+        b4Shifted,
+      ],
+    },
+  };
+  const holedPlusTripleOut = unkinkPolygon(holedPlusTriple);
+  const holedPlusTripleArea = holedPlusTripleOut.features.reduce(
+    (acc, f) => acc + polygonPlanarArea(f.geometry),
+    0
+  );
+  t.equals(
+    holedPlusTripleOut.features.length,
+    7,
+    "valid holed square + triple emits 7 faces"
+  );
+  t.true(
+    Math.abs(holedPlusTripleArea - (64 + b4Area)) < 1e-9,
+    "valid holed square + triple preserves exact area 64 + (18 + 57/70)"
+  );
+  t.true(
+    holedPlusTripleOut.features.every((f) => kinks(f).features.length === 0),
+    "valid holed square + triple outputs have 0 kinks"
+  );
+
+  // 4. Single-ring polygon with 0-width collinear slit to centered CW hole + triple crossing
+  const slitTriple: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [10, 0],
+          [16, 6],
+          [10, 6],
+          [16, 0],
+          [13, 7],
+          [13, -1],
+          [10, 10],
+          [0, 10],
+          [0, 5],
+          [2, 5],
+          [2, 8],
+          [8, 8],
+          [8, 2],
+          [2, 2],
+          [2, 5],
+          [0, 5],
+          [0, 0],
+        ],
+      ],
+    },
+  };
+  const slitOut = unkinkPolygon(slitTriple);
+  const slitArea = slitOut.features.reduce(
+    (acc, f) => acc + polygonPlanarArea(f.geometry),
+    0
+  );
+  t.true(
+    Math.abs(slitArea - (tripleNoHoleArea - 36)) < 1e-9,
+    "single-ring 0-width slit to CW hole + triple preserves exact area"
+  );
+  t.true(
+    slitOut.features.every((f) => kinks(f).features.length === 0),
+    "single-ring slit to CW hole + triple outputs have 0 kinks"
+  );
+
+  // 5. Single-ring pinched CW hole touching outer boundary + triple crossing (hole NOT filled in)
+  const pinchedTriple: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [5, 0],
+          [3, 4],
+          [7, 4],
+          [5, 0],
+          [10, 0],
+          [16, 6],
+          [10, 6],
+          [16, 0],
+          [13, 7],
+          [13, -1],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+      ],
+    },
+  };
+  const pinchedOut = unkinkPolygon(pinchedTriple);
+  const pinchedArea = pinchedOut.features.reduce(
+    (acc, f) => acc + polygonPlanarArea(f.geometry),
+    0
+  );
+  t.true(
+    Math.abs(pinchedArea - (tripleNoHoleArea - 8)) < 1e-9,
+    "single-ring pinched CW hole + triple preserves hole (does not fill in)"
+  );
+  t.true(
+    pinchedOut.features.every(
+      (f) => geojsonPolygonSelfIntersections(f, (...a) => a).length === 0
+    ),
+    "single-ring pinched CW hole + triple outputs have 0 self-intersections"
+  );
+
+  // 6. Nested islands: square (100) + centered CW hole (36) + off-center CCW island (2.25) + triple,
+  //    and 5-level concentric target + triple
+  const islandPlusTriple: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [2, 2],
+          [2, 8],
+          [8, 8],
+          [8, 2],
+          [2, 2],
+        ],
+        [
+          [3, 3],
+          [4.5, 3],
+          [4.5, 4.5],
+          [3, 4.5],
+          [3, 3],
+        ],
+        b4Shifted,
+      ],
+    },
+  };
+  const islOut = unkinkPolygon(islandPlusTriple);
+  const islArea = islOut.features.reduce(
+    (acc, f) => acc + polygonPlanarArea(f.geometry),
+    0
+  );
+  t.equals(islOut.features.length, 8, "holed square + island + triple emits 8");
+  t.true(
+    Math.abs(islArea - (66.25 + b4Area)) < 1e-9,
+    "holed square + off-center CCW island + triple preserves exact area"
+  );
+  t.true(
+    islOut.features.every((f) => kinks(f).features.length === 0),
+    "holed square + island + triple outputs have 0 kinks"
+  );
+
+  const concentric5: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [-10, -10],
+          [10, -10],
+          [10, 10],
+          [-10, 10],
+          [-10, -10],
+        ],
+        [
+          [-8, -8],
+          [-8, 8],
+          [8, 8],
+          [8, -8],
+          [-8, -8],
+        ],
+        [
+          [-6, -6],
+          [6, -6],
+          [6, 6],
+          [-6, 6],
+          [-6, -6],
+        ],
+        [
+          [-4, -4],
+          [-4, 4],
+          [4, 4],
+          [4, -4],
+          [-4, -4],
+        ],
+        [
+          [-2, -2],
+          [2, -2],
+          [2, 2],
+          [-2, 2],
+          [-2, -2],
+        ],
+        b4Shifted,
+      ],
+    },
+  };
+  const c5Out = unkinkPolygon(concentric5);
+  const c5Area = c5Out.features.reduce(
+    (acc, f) => acc + polygonPlanarArea(f.geometry),
+    0
+  );
+  // 400 - 256 + 144 - 64 + 16 = 240
+  t.equals(c5Out.features.length, 9, "5-level concentric + triple emits 9");
+  t.true(
+    Math.abs(c5Area - (240 + b4Area)) < 1e-9,
+    "5-level concentric target + triple preserves all nested rings and center island"
+  );
+  t.true(
+    c5Out.features.every((f) => kinks(f).features.length === 0),
+    "5-level concentric target + triple outputs have 0 kinks"
+  );
+
+  // 7. Blocker 2: Planar determineParents on [0,0]..[180,180] enclosing [10,10]..[90,90]
+  const planarLarge: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [180, 0],
+          [180, 180],
+          [0, 180],
+          [0, 0],
+        ],
+        [
+          [10, 10],
+          [10, 90],
+          [90, 90],
+          [90, 10],
+          [10, 10],
+        ],
+      ],
+    },
+  };
+  const spPlanar = simplepolygon(planarLarge);
+  t.deepEquals(
+    spPlanar.features.map((f) => [
+      f.properties?.parent,
+      f.properties?.netWinding,
+    ]),
+    [
+      [-1, 1],
+      [0, 0],
+    ],
+    "determineParents uses 2D planar area for [0,0]..[180,180] enclosing [10,10]..[90,90]"
+  );
+
+  // 8. Minor 3: interiorPointOfRing overflow guard on 1e308-scale coordinates
+  const extremeScale: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 1e308],
+          [1, 1e308],
+          [1, 1.4e308],
+          [0, 1.4e308],
+          [0, 1e308],
+        ],
+        [
+          [0.5, 1e308],
+          [0, 1.2e308],
+          [1, 1.2e308],
+          [0.5, 1e308],
+        ],
+      ],
+    },
+  };
+  const spExtreme = simplepolygon(extremeScale);
+  t.deepEquals(
+    spExtreme.features.map((f) => [
+      f.properties?.parent,
+      f.properties?.netWinding,
+    ]),
+    [
+      [-1, 1],
+      [0, 0],
+    ],
+    "interiorPointOfRing avoids 1e308 midpoint overflow"
+  );
+
+  t.end();
+});
+
+function hasRepeatedRingVertex(ring: Position[]): boolean {
+  const seen = new Set<string>();
+  for (let i = 0; i < ring.length - 1; i++) {
+    const x = ring[i][0] === 0 ? 0 : ring[i][0];
+    const y = ring[i][1] === 0 ? 0 : ring[i][1];
+    const key = `${x},${y}`;
+    if (seen.has(key)) return true;
+    seen.add(key);
+  }
+  return false;
+}
+
+const testF64Buf = new ArrayBuffer(8);
+const testF64View = new DataView(testF64Buf);
+
+function testFloatToME(x: number): [bigint, number] {
+  if (x === 0) return [BigInt(0), 0];
+  testF64View.setFloat64(0, x, false);
+  const bits = testF64View.getBigUint64(0, false);
+  const sign = bits >> BigInt(63) ? BigInt(-1) : BigInt(1);
+  const expBits = Number((bits >> BigInt(52)) & BigInt(0x7ff));
+  const frac = bits & BigInt("0xfffffffffffff");
+  if (expBits === 0) return [sign * frac, -1074];
+  return [sign * (BigInt("0x10000000000000") + frac), expBits - 1075];
+}
+
+function testExactSub(a: number, b: number): [bigint, number] {
+  const [ma, ea] = testFloatToME(a);
+  const [mb, eb] = testFloatToME(b);
+  const zero = BigInt(0);
+  if (ma === zero) return [-mb, eb];
+  if (mb === zero) return [ma, ea];
+  if (ea >= eb) return [(ma << BigInt(ea - eb)) - mb, eb];
+  return [ma - (mb << BigInt(eb - ea)), ea];
+}
+
+function testExactOrientSign(
+  a: Position,
+  b: Position,
+  p: Position
+): -1 | 0 | 1 {
+  const [m1, e1] = testExactSub(a[0], p[0]);
+  const [m2, e2] = testExactSub(b[1], p[1]);
+  const [m3, e3] = testExactSub(a[1], p[1]);
+  const [m4, e4] = testExactSub(b[0], p[0]);
+  const lhsM = m1 * m2;
+  const rhsM = m3 * m4;
+  const zero = BigInt(0);
+  let diff: bigint;
+  if (lhsM === zero) {
+    diff = -rhsM;
+  } else if (rhsM === zero) {
+    diff = lhsM;
+  } else {
+    const lhsE = e1 + e2;
+    const rhsE = e3 + e4;
+    diff =
+      lhsE >= rhsE
+        ? (lhsM << BigInt(lhsE - rhsE)) - rhsM
+        : lhsM - (rhsM << BigInt(rhsE - lhsE));
+  }
+  return diff > zero ? 1 : diff < zero ? -1 : 0;
+}
+
+function hasExactProperCrossing(rings: Position[][]): boolean {
+  const segs: [Position, Position][] = [];
+  for (let r = 0; r < rings.length; r++) {
+    const ring = rings[r];
+    for (let e = 0; e < ring.length - 1; e++) {
+      segs.push([ring[e], ring[e + 1]]);
+    }
+  }
+  for (let i = 0; i < segs.length; i++) {
+    const [a0, a1] = segs[i];
+    const aMinX = a0[0] < a1[0] ? a0[0] : a1[0];
+    const aMaxX = a0[0] > a1[0] ? a0[0] : a1[0];
+    const aMinY = a0[1] < a1[1] ? a0[1] : a1[1];
+    const aMaxY = a0[1] > a1[1] ? a0[1] : a1[1];
+    for (let j = i + 1; j < segs.length; j++) {
+      const [b0, b1] = segs[j];
+      const bMinX = b0[0] < b1[0] ? b0[0] : b1[0];
+      const bMaxX = b0[0] > b1[0] ? b0[0] : b1[0];
+      const bMinY = b0[1] < b1[1] ? b0[1] : b1[1];
+      const bMaxY = b0[1] > b1[1] ? b0[1] : b1[1];
+      if (aMaxX < bMinX || bMaxX < aMinX || aMaxY < bMinY || bMaxY < aMinY) {
+        continue;
+      }
+      if (
+        (a0[0] === b0[0] && a0[1] === b0[1]) ||
+        (a0[0] === b1[0] && a0[1] === b1[1]) ||
+        (a1[0] === b0[0] && a1[1] === b0[1]) ||
+        (a1[0] === b1[0] && a1[1] === b1[1])
+      ) {
+        continue;
+      }
+      const o1 = testExactOrientSign(a0, a1, b0);
+      const o2 = testExactOrientSign(a0, a1, b1);
+      if (o1 * o2 < 0) {
+        const o3 = testExactOrientSign(b0, b1, a0);
+        const o4 = testExactOrientSign(b0, b1, a1);
+        if (o3 * o4 < 0) return true;
+      }
+    }
+  }
+  return false;
+}
+
+test("unkink-polygon -- shared-vertex crossing components and exact straddle splitting", (t) => {
+  // Blocker 1: Shared vertex + crossing component (D1, D2, D3, D6, D9, D10)
+  const sharedCrossCases: {
+    name: string;
+    rings: Position[][];
+    expectedArea: number;
+    checkPositiveWinding: boolean;
+  }[] = [
+    {
+      name: "D1 single-ring pinch + CW crossing loop",
+      rings: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+          [4, 12],
+          [8, 4],
+          [0, 0],
+        ],
+      ],
+      expectedArea: 190 / 3,
+      checkPositiveWinding: false,
+    },
+    {
+      name: "D2 single-ring pinch + CCW crossing loop",
+      rings: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+          [8, 4],
+          [4, 12],
+          [0, 0],
+        ],
+      ],
+      expectedArea: 305 / 3,
+      checkPositiveWinding: true,
+    },
+    {
+      name: "D3 L-shape reflex corner [5,5] + crossing triangle",
+      rings: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 5],
+          [5, 5],
+          [5, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [5, 5],
+          [12, 2],
+          [2, 12],
+          [5, 5],
+        ],
+      ],
+      expectedArea: 597 / 7,
+      checkPositiveWinding: true,
+    },
+    {
+      name: "D6 V-notch corner [5,5] + crossing triangle",
+      rings: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [5, 5],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [5, 5],
+          [12, 3],
+          [3, -2],
+          [5, 5],
+        ],
+      ],
+      expectedArea: 5213 / 90,
+      checkPositiveWinding: false,
+    },
+    {
+      name: "D9 two rings crossing at shared [0,0] + 3 edge crossings",
+      rings: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [-2, -2],
+          [0, 0],
+          [4, 12],
+          [8, 4],
+          [-2, -2],
+        ],
+      ],
+      expectedArea: 62,
+      checkPositiveWinding: false,
+    },
+    {
+      name: "D10 3-ring transitive crossing chain sharing [0,0]",
+      rings: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [1, -4],
+          [7, -4],
+          [7, 4],
+          [1, 4],
+          [1, -4],
+        ],
+        [
+          [0, 0],
+          [0, -6],
+          [6, -6],
+          [0, 0],
+        ],
+      ],
+      expectedArea: 275 / 2,
+      checkPositiveWinding: true,
+    },
+  ];
+
+  for (let i = 0; i < sharedCrossCases.length; i++) {
+    const tc = sharedCrossCases[i];
+    const feat: Feature<Polygon> = {
+      type: "Feature",
+      properties: {},
+      geometry: { type: "Polygon", coordinates: tc.rings },
+    };
+    const sp = simplepolygon(feat);
+    const out = unkinkPolygon(feat);
+    const area = out.features.reduce(
+      (acc, f) => acc + polygonPlanarArea(f.geometry),
+      0
+    );
+    t.true(
+      Math.abs(area - tc.expectedArea) < 1e-9,
+      `${tc.name}: preserves exact planar area`
+    );
+    t.true(
+      out.features.every(
+        (f) =>
+          kinks(f).features.length === 0 &&
+          geojsonPolygonSelfIntersections(f, (...a) => a).length === 0 &&
+          !hasExactProperCrossing(f.geometry.coordinates) &&
+          f.geometry.coordinates.every((r) => !hasRepeatedRingVertex(r))
+      ),
+      `${tc.name}: emits simple kink-free polygons with no repeated ring vertices`
+    );
+    if (tc.checkPositiveWinding) {
+      t.true(
+        sp.features.every((f) => {
+          const geomW = ringSignedArea(f.geometry.coordinates[0]) >= 0 ? 1 : -1;
+          return (
+            f.properties?.winding === geomW &&
+            typeof f.properties?.netWinding === "number" &&
+            f.properties.netWinding > 0
+          );
+        }),
+        `${tc.name}: simplepolygon winding/netWinding match ring orientation`
+      );
+    }
+  }
+
+  // Verify non-crossing vertex-touching hole on a self-crossing bowtie stays on primary path
+  const bowtieTouchHole: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [10, 0],
+          [0, 10],
+          [10, 10],
+          [0, 0],
+        ],
+        [
+          [0, 0],
+          [2, 1],
+          [4, 1],
+          [0, 0],
+        ],
+      ],
+    },
+  };
+  const spBowtieTouch = simplepolygon(bowtieTouchHole);
+  t.equals(
+    spBowtieTouch.features.length,
+    3,
+    "bowtie + non-crossing vertex-touching hole stays on primary path (3 rings)"
+  );
+
+  // Blocker 2: Exact straddle predicate on diagonal wall sweep (k=10..89, 80/80)
+  const a0: Position = [0.1, 0.2];
+  const a1: Position = [10.3, 7.9];
+  const dx = a1[0] - a0[0];
+  const dy = a1[1] - a0[1];
+  const len = Math.hypot(dx, dy);
+  const tx = dx / len;
+  const ty = dy / len;
+  const nx = -dy / len;
+  const ny = dx / len;
+  const diagOuter: Position[] = [
+    [a0[0], a0[1]],
+    [a1[0], a1[1]],
+    [a1[0] + 10 * nx, a1[1] + 10 * ny],
+    [a0[0] + 10 * nx, a0[1] + 10 * ny],
+    [a0[0], a0[1]],
+  ];
+  const tripleFar: Position[] = [
+    [30, 0],
+    [36, 6],
+    [30, 6],
+    [36, 0],
+    [33, 7],
+    [33, -1],
+    [30, 0],
+  ];
+  const expectedDiagArea = 10 * len - 1.2 + (18 + 57 / 70);
+  let diagValidCount = 0;
+  for (let k = 10; k < 90; k++) {
+    const frac = k / 100;
+    const px = a0[0] + frac * dx;
+    const py = a0[1] + frac * dy;
+    const hole: Position[] = [
+      [px, py],
+      [px + 2 * nx - 0.6 * tx, py + 2 * ny - 0.6 * ty],
+      [px + 2 * nx + 0.6 * tx, py + 2 * ny + 0.6 * ty],
+      [px, py],
+    ];
+    const out = unkinkPolygon({
+      type: "Feature",
+      properties: {},
+      geometry: { type: "Polygon", coordinates: [diagOuter, hole, tripleFar] },
+    });
+    const totalArea = out.features.reduce(
+      (acc, f) => acc + polygonPlanarArea(f.geometry),
+      0
+    );
+    const allClean = out.features.every(
+      (f) =>
+        !hasExactProperCrossing(f.geometry.coordinates) &&
+        f.geometry.coordinates.every(
+          (r) =>
+            !hasRepeatedRingVertex(r) &&
+            kinks({
+              type: "Feature",
+              properties: {},
+              geometry: { type: "Polygon", coordinates: [r] },
+            }).features.length === 0
+        )
+    );
+    if (allClean && Math.abs(totalArea - expectedDiagArea) < 1e-6) {
+      diagValidCount++;
+    }
+  }
+  t.equals(
+    diagValidCount,
+    80,
+    "diagonal wall + touching CW hole + triple passes 80/80 with 0 exact crossings"
+  );
+
+  // Blocker 2: Rotated triple-crossing GIS building (B1.2 + courtyard + touching hole at [3,0], i=1..50)
+  const b12Outer: Position[] = [
+    [0, 0],
+    [10, 0],
+    [16, 6],
+    [10, 6],
+    [16, 0],
+    [13, 7],
+    [13, -1],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+  ];
+  const b12Courtyard: Position[] = [
+    [2, 2],
+    [2, 8],
+    [8, 8],
+    [8, 2],
+    [2, 2],
+  ];
+  const b12Touch: Position[] = [
+    [3, 0],
+    [2.5, 1],
+    [3.5, 1],
+    [3, 0],
+  ];
+  const baseB12Area = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [b12Outer, b12Courtyard, b12Touch],
+    },
+  }).features.reduce((acc, f) => acc + polygonPlanarArea(f.geometry), 0);
+
+  let rotValidCount = 0;
+  for (let i = 1; i <= 50; i++) {
+    const theta = i * 0.123;
+    const c = Math.cos(theta);
+    const s = Math.sin(theta);
+    const rot = (ring: Position[]): Position[] =>
+      ring.map((p) => [p[0] * c - p[1] * s, p[0] * s + p[1] * c]);
+    const out = unkinkPolygon({
+      type: "Feature",
+      properties: {},
+      geometry: {
+        type: "Polygon",
+        coordinates: [rot(b12Outer), rot(b12Courtyard), rot(b12Touch)],
+      },
+    });
+    const totalArea = out.features.reduce(
+      (acc, f) => acc + polygonPlanarArea(f.geometry),
+      0
+    );
+    const allClean = out.features.every(
+      (f) =>
+        !hasExactProperCrossing(f.geometry.coordinates) &&
+        f.geometry.coordinates.every(
+          (r) =>
+            !hasRepeatedRingVertex(r) &&
+            kinks({
+              type: "Feature",
+              properties: {},
+              geometry: { type: "Polygon", coordinates: [r] },
+            }).features.length === 0
+        )
+    );
+    if (allClean && Math.abs(totalArea - baseB12Area) < 1e-6) {
+      rotValidCount++;
+    }
+  }
+  t.equals(
+    rotValidCount,
+    50,
+    "rotated triple-crossing GIS building + courtyard + touching hole passes 50/50"
+  );
+
+  // Round-4: Exact half-plane + orient2dSign DCEL radial sort on rotated shared-edge geometries
+  // (theta = i * 0.419, offset = (1.7, -2.3), i = 1..50; includes i = 5, 11, 19, 45, 50)
+  const r4Sq: Position[] = [
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+  ];
+  const r4NotchCw: Position[] = [
+    [2, 0],
+    [2, 4],
+    [8, 4],
+    [8, 0],
+    [2, 0],
+  ];
+  const r4NotchCcw: Position[] = [
+    [2, 0],
+    [8, 0],
+    [8, 4],
+    [2, 4],
+    [2, 0],
+  ];
+  const r4Ear: Position[] = [
+    [10, 10],
+    [12, 6],
+    [6, 12],
+    [10, 10],
+  ];
+  const r4AdjWall: Position[] = [
+    [2, -4],
+    [8, -4],
+    [8, 0],
+    [2, 0],
+    [2, -4],
+  ];
+  const r4ColOverlap: Position[] = [
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [5, 10],
+    [5, 0],
+    [2, 0],
+    [2, 10],
+    [0, 10],
+    [0, 0],
+  ];
+  const r4Triple: Position[] = [
+    [20, 0],
+    [26, 6],
+    [20, 6],
+    [26, 0],
+    [23, 7],
+    [23, -1],
+    [20, 0],
+  ];
+  const r4TripleArea = 18 + 57 / 70;
+  const r4Families: {
+    name: string;
+    rings: Position[][];
+    expectedArea: number;
+  }[] = [
+    {
+      name: "rotated building (square + shared-edge CW notch + corner ear)",
+      rings: [r4Sq, r4NotchCw, r4Ear],
+      expectedArea: 78,
+    },
+    {
+      name: "rotated T11_shared_edge_notch_hole + triple",
+      rings: [r4Sq, r4NotchCw, r4Triple],
+      expectedArea: 76 + r4TripleArea,
+    },
+    {
+      name: "rotated CCW overlapping shared-edge rectangles + triple",
+      rings: [r4Sq, r4NotchCcw, r4Triple],
+      expectedArea: 100 + r4TripleArea,
+    },
+    {
+      name: "rotated adjacent wall rectangles + triple",
+      rings: [r4Sq, r4AdjWall, r4Triple],
+      expectedArea: 124 + r4TripleArea,
+    },
+    {
+      name: "rotated colOverlap + triple",
+      rings: [r4ColOverlap, r4Triple],
+      expectedArea: 70 + r4TripleArea,
+    },
+  ];
+  const rotOff = (ring: Position[], theta: number): Position[] => {
+    const c = Math.cos(theta);
+    const s = Math.sin(theta);
+    return ring.map((p) => [
+      p[0] * c - p[1] * s + 1.7,
+      p[0] * s + p[1] * c - 2.3,
+    ]);
+  };
+  for (let fIdx = 0; fIdx < r4Families.length; fIdx++) {
+    const fam = r4Families[fIdx];
+    let passCount = 0;
+    for (let i = 1; i <= 50; i++) {
+      const theta = i * 0.419;
+      const out = unkinkPolygon({
+        type: "Feature",
+        properties: {},
+        geometry: {
+          type: "Polygon",
+          coordinates: fam.rings.map((r) => rotOff(r, theta)),
+        },
+      });
+      const totalArea = out.features.reduce(
+        (acc, f) => acc + polygonPlanarArea(f.geometry),
+        0
+      );
+      const allClean =
+        out.features.length > 0 &&
+        out.features.every(
+          (f) =>
+            !hasExactProperCrossing(f.geometry.coordinates) &&
+            polygonPlanarArea(f.geometry) > 0 &&
+            f.geometry.coordinates.every(
+              (r) =>
+                r.length >= 4 &&
+                r[0][0] === r[r.length - 1][0] &&
+                r[0][1] === r[r.length - 1][1] &&
+                !hasRepeatedRingVertex(r) &&
+                Math.abs(ringSignedArea(r)) > 0
+            )
+        );
+      if (allClean && Math.abs(totalArea - fam.expectedArea) < 1e-9) {
+        passCount++;
+      }
+    }
+    t.equals(
+      passCount,
+      50,
+      `${fam.name}: passes 50/50 within 1e-9 exact area and 0 exact crossings`
+    );
+  }
+
+  t.end();
+});
+
+test("unkink-polygon -- exact pairwise crossing verification across CRS scales and near-endpoint crossings", (t) => {
+  const xform = (
+    ring: Position[],
+    theta: number,
+    scale: number,
+    ox: number,
+    oy: number
+  ): Position[] => {
+    const c = Math.cos(theta);
+    const s = Math.sin(theta);
+    return ring.map((p) => [
+      (p[0] * c - p[1] * s) * scale + ox,
+      (p[0] * s + p[1] * c) * scale + oy,
+    ]);
+  };
+
+  const isCleanOutput = (out: FeatureCollection<Polygon>): boolean =>
+    out.features.length > 0 &&
+    out.features.every(
+      (f) =>
+        !hasExactProperCrossing(f.geometry.coordinates) &&
+        polygonPlanarArea(f.geometry) > 0 &&
+        f.geometry.coordinates.every(
+          (r) =>
+            r.length >= 4 &&
+            r[0][0] === r[r.length - 1][0] &&
+            r[0][1] === r[r.length - 1][1] &&
+            !hasRepeatedRingVertex(r) &&
+            Math.abs(ringSignedArea(r)) > 0
+        )
+    );
+
+  const sq: Position[] = [
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+  ];
+  const notchCw: Position[] = [
+    [2, 0],
+    [2, 4],
+    [8, 4],
+    [8, 0],
+    [2, 0],
+  ];
+  const courtyard: Position[] = [
+    [2, 6],
+    [2, 9],
+    [8, 9],
+    [8, 6],
+    [2, 6],
+  ];
+  const adjWall: Position[] = [
+    [2, -4],
+    [8, -4],
+    [8, 0],
+    [2, 0],
+    [2, -4],
+  ];
+  const colOverlap: Position[] = [
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [5, 10],
+    [5, 0],
+    [2, 0],
+    [2, 10],
+    [0, 10],
+    [0, 0],
+  ];
+  const tJunc: Position[] = [
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [5, 0],
+    [0, 10],
+    [0, 0],
+  ];
+  const triple: Position[] = [
+    [20, 0],
+    [26, 6],
+    [20, 6],
+    [26, 0],
+    [23, 7],
+    [23, -1],
+    [20, 0],
+  ];
+  const tripleArea = 18 + 57 / 70;
+  const dumbbellGap = 1e-6;
+  const dumbbell: Position[] = [
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [5, 10],
+    [5, dumbbellGap],
+    [2, dumbbellGap],
+    [2, 10],
+    [0, 10],
+    [0, 0],
+  ];
+
+  // Reproducer A: Valid rotated colOverlap with phantom crossing from unshifted isects()
+  for (const idx of [24, 50]) {
+    const ring = xform(colOverlap, idx * 0.419, 1.0, 1.7, -2.3);
+    const feat: Feature<Polygon> = {
+      type: "Feature",
+      properties: {},
+      geometry: { type: "Polygon", coordinates: [ring] },
+    };
+    t.false(
+      hasExactProperCrossing([ring]),
+      `Reproducer A (i=${idx}): rotated input has 0 exact proper crossings`
+    );
+    t.true(
+      geojsonPolygonSelfIntersections(feat, (...a) => a).length > 0,
+      `Reproducer A (i=${idx}): triggers phantom crossing in raw isects()`
+    );
+    const out = unkinkPolygon(feat);
+    const totalArea = out.features.reduce(
+      (acc, f) => acc + polygonPlanarArea(f.geometry),
+      0
+    );
+    t.equals(
+      out.features.length,
+      1,
+      `Reproducer A (i=${idx}): preserves valid single polygon without phantom split`
+    );
+    t.true(
+      isCleanOutput(out) && Math.abs(totalArea - 70) < 1e-9,
+      `Reproducer A (i=${idx}): emits clean polygon with exact area 70`
+    );
+  }
+
+  // Reproducer B: Valid WebMercator dumbbell (3 um neck gap) standalone & + triple
+  const wmScale = 3.0;
+  const wmOx = -13627541.23;
+  const wmOy = 4547675.12;
+  let dbAlonePass = 0;
+  let dbCombPass = 0;
+  const expDbArea = (70 + 3 * dumbbellGap) * wmScale * wmScale;
+  const expDbCombArea = expDbArea + tripleArea * wmScale * wmScale;
+  for (let i = 1; i <= 25; i++) {
+    const theta = i * 0.137;
+    const dbRing = xform(dumbbell, theta, wmScale, wmOx, wmOy);
+    const tfRing = xform(triple, theta, wmScale, wmOx, wmOy);
+    const outAlone = unkinkPolygon({
+      type: "Feature",
+      properties: {},
+      geometry: { type: "Polygon", coordinates: [dbRing] },
+    });
+    const areaAlone = outAlone.features.reduce(
+      (acc, f) => acc + polygonPlanarArea(f.geometry),
+      0
+    );
+    if (
+      isCleanOutput(outAlone) &&
+      outAlone.features.length === 1 &&
+      Math.abs(areaAlone - expDbArea) < 1e-5
+    ) {
+      dbAlonePass++;
+    }
+    const outComb = unkinkPolygon({
+      type: "Feature",
+      properties: {},
+      geometry: { type: "Polygon", coordinates: [dbRing, tfRing] },
+    });
+    const areaComb = outComb.features.reduce(
+      (acc, f) => acc + polygonPlanarArea(f.geometry),
+      0
+    );
+    if (
+      isCleanOutput(outComb) &&
+      outComb.features.length === 7 &&
+      Math.abs(areaComb - expDbCombArea) < 1e-5
+    ) {
+      dbCombPass++;
+    }
+  }
+  t.equals(
+    dbAlonePass,
+    25,
+    "Reproducer B: valid WebMercator 3um-gap dumbbell standalone passes 25/25"
+  );
+  t.equals(
+    dbCombPass,
+    25,
+    "Reproducer B: valid WebMercator 3um-gap dumbbell + triple passes 25/25"
+  );
+
+  // Reproducer C1: triple across WGS84 SF 10m, UTM 10N, WebMercator (30/30 each)
+  const gisCrs: { name: string; scale: number; ox: number; oy: number }[] = [
+    { name: "WGS84 SF 10m", scale: 1e-5, ox: -122.418165, oy: 37.774901 },
+    { name: "UTM 10N", scale: 2.5, ox: 551234.567, oy: 4182345.678 },
+    { name: "WebMercator", scale: 3.0, ox: -13627541.23, oy: 4547675.12 },
+  ];
+  for (const crs of gisCrs) {
+    let triplePass = 0;
+    const expArea = tripleArea * crs.scale * crs.scale;
+    for (let i = 1; i <= 30; i++) {
+      const ring = xform(triple, i * 0.137, crs.scale, crs.ox, crs.oy);
+      const out = unkinkPolygon({
+        type: "Feature",
+        properties: {},
+        geometry: { type: "Polygon", coordinates: [ring] },
+      });
+      const totalArea = out.features.reduce(
+        (acc, f) => acc + polygonPlanarArea(f.geometry),
+        0
+      );
+      if (
+        isCleanOutput(out) &&
+        out.features.length === 6 &&
+        Math.abs(totalArea - expArea) < expArea * 1e-7
+      ) {
+        triplePass++;
+      }
+    }
+    t.equals(
+      triplePass,
+      30,
+      `Reproducer C1 (${crs.name}): rotated triple passes 30/30 with 6 clean triangles`
+    );
+  }
+
+  // Reproducer C2: 0.1m symmetric bowtie in WGS84 SF (scale=1e-7, theta=0.137)
+  const bowtie10: Position[] = [
+    [0, 0],
+    [10, 0],
+    [0, 10],
+    [10, 10],
+    [0, 0],
+  ];
+  const bwRing = xform(bowtie10, 0.137, 1e-7, -122.418165, 37.774901);
+  const bwOut = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: { type: "Polygon", coordinates: [bwRing] },
+  });
+  const expLobeArea = 25 * 1e-14;
+  t.equals(
+    bwOut.features.length,
+    2,
+    "Reproducer C2: 0.1m WGS84 bowtie emits 2 triangles"
+  );
+  t.true(
+    isCleanOutput(bwOut) &&
+      bwOut.features.every(
+        (f) =>
+          Math.abs(polygonPlanarArea(f.geometry) - expLobeArea) <
+          expLobeArea * 1e-5
+      ),
+    "Reproducer C2: 0.1m WGS84 bowtie preserves symmetric lobe areas (no 20% unshifted drift)"
+  );
+
+  // Reproducer C3: Combined real building rings across WGS84 SF, UTM 10N, WebMercator
+  for (const crs of gisCrs) {
+    let colCombPass = 0;
+    let bldgCombPass = 0;
+    const s2 = crs.scale * crs.scale;
+    const expCol = (70 + tripleArea) * s2;
+    const expBldg = (100 - 24 - 18 + 24 + tripleArea) * s2;
+    for (let i = 1; i <= 15; i++) {
+      const theta = i * 0.137;
+      const outCol = unkinkPolygon({
+        type: "Feature",
+        properties: {},
+        geometry: {
+          type: "Polygon",
+          coordinates: [
+            xform(colOverlap, theta, crs.scale, crs.ox, crs.oy),
+            xform(triple, theta, crs.scale, crs.ox, crs.oy),
+          ],
+        },
+      });
+      const areaCol = outCol.features.reduce(
+        (acc, f) => acc + polygonPlanarArea(f.geometry),
+        0
+      );
+      if (isCleanOutput(outCol) && Math.abs(areaCol - expCol) < expCol * 1e-7) {
+        colCombPass++;
+      }
+
+      const outBldg = unkinkPolygon({
+        type: "Feature",
+        properties: {},
+        geometry: {
+          type: "Polygon",
+          coordinates: [
+            xform(sq, theta, crs.scale, crs.ox, crs.oy),
+            xform(notchCw, theta, crs.scale, crs.ox, crs.oy),
+            xform(courtyard, theta, crs.scale, crs.ox, crs.oy),
+            xform(adjWall, theta, crs.scale, crs.ox, crs.oy),
+            xform(triple, theta, crs.scale, crs.ox, crs.oy),
+          ],
+        },
+      });
+      const areaBldg = outBldg.features.reduce(
+        (acc, f) => acc + polygonPlanarArea(f.geometry),
+        0
+      );
+      if (
+        isCleanOutput(outBldg) &&
+        Math.abs(areaBldg - expBldg) < expBldg * 1e-7
+      ) {
+        bldgCombPass++;
+      }
+    }
+    t.equals(
+      colCombPass,
+      15,
+      `Reproducer C3 (${crs.name}): colOverlap + triple passes 15/15`
+    );
+    t.equals(
+      bldgCombPass,
+      15,
+      `Reproducer C3 (${crs.name}): 5-ring building + triple passes 15/15`
+    );
+  }
+
+  // Reproducers D, E, F: Standalone rotated tJunc, colOverlap, and [sq, notchCw] when numSelfIsect > 0
+  const standaloneSpecs: {
+    name: string;
+    rings: Position[][];
+    expectedUnitArea: number;
+  }[] = [
+    { name: "Reproducer D (tJunc)", rings: [tJunc], expectedUnitArea: 50 },
+    {
+      name: "Reproducer E (colOverlap)",
+      rings: [colOverlap],
+      expectedUnitArea: 70,
+    },
+    {
+      name: "Reproducer F ([sq, notchCw])",
+      rings: [sq, notchCw],
+      expectedUnitArea: 76,
+    },
+  ];
+  const standaloneCrs = [
+    { name: "Planar", scale: 1.0, ox: 1.7, oy: -2.3 },
+    { name: "WGS84 SF", scale: 1e-5, ox: -122.418165, oy: 37.774901 },
+    { name: "WebMercator", scale: 3.0, ox: -13627541.23, oy: 4547675.12 },
+  ];
+  for (const spec of standaloneSpecs) {
+    let checked = 0;
+    let passed = 0;
+    for (const crs of standaloneCrs) {
+      const expArea = spec.expectedUnitArea * crs.scale * crs.scale;
+      for (let i = 1; i <= 50; i++) {
+        const theta = i * 0.419;
+        const feat: Feature<Polygon> = {
+          type: "Feature",
+          properties: {},
+          geometry: {
+            type: "Polygon",
+            coordinates: spec.rings.map((r) =>
+              xform(r, theta, crs.scale, crs.ox, crs.oy)
+            ),
+          },
+        };
+        if (geojsonPolygonSelfIntersections(feat, (...a) => a).length === 0) {
+          continue;
+        }
+        checked++;
+        const out = unkinkPolygon(feat);
+        const totalArea = out.features.reduce(
+          (acc, f) => acc + polygonPlanarArea(f.geometry),
+          0
+        );
+        if (
+          isCleanOutput(out) &&
+          Math.abs(totalArea - expArea) < expArea * 1e-6
+        ) {
+          passed++;
+        }
+      }
+    }
+    t.true(
+      checked > 0 && passed === checked,
+      `${spec.name}: passes ${passed}/${checked} across Planar/WGS84/WebMercator when numSelfIsect > 0`
+    );
+  }
+
+  // Near-vertical edge frac0 precision guard (dx = 1e-12, dy = 10 crossed twice)
+  const nearVert: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [1e-12, 10],
+          [6, 10],
+          [6, 8],
+          [-2, 6],
+          [-2, 4],
+          [6, 2],
+          [6, 0],
+          [0, 0],
+        ],
+      ],
+    },
+  };
+  const nvOut = unkinkPolygon(nearVert);
+  const nvArea = nvOut.features.reduce(
+    (acc, f) => acc + polygonPlanarArea(f.geometry),
+    0
+  );
+  // Top & bottom trapezoids (16.5 each) + left trapezoid [-2,0]x[3.5,6.5] (5) = 38
+  t.equals(
+    nvOut.features.length,
+    3,
+    "near-vertical edge double-crossing emits 3 polygons"
+  );
+  t.true(
+    isCleanOutput(nvOut) && Math.abs(nvArea - 38) < 1e-9,
+    "near-vertical edge double-crossing preserves exact area 38"
+  );
+
+  t.end();
+});
+
+test("turf-unkink-polygon -- Round-6 crossing-order tightening, near-parallel exact BigInt accuracy, and 2-vertex spike guard", (t) => {
+  const isCleanNonEmpty = (out: FeatureCollection<Polygon>): boolean =>
+    out.features.length > 0 &&
+    out.features.every(
+      (f) =>
+        !hasExactProperCrossing(f.geometry.coordinates) &&
+        polygonPlanarArea(f.geometry) > 0 &&
+        f.geometry.coordinates.every(
+          (r) =>
+            r.length >= 4 &&
+            r[0][0] === r[r.length - 1][0] &&
+            r[0][1] === r[r.length - 1][1] &&
+            !hasRepeatedRingVertex(r) &&
+            Math.abs(ringSignedArea(r)) > 0 &&
+            kinks({
+              type: "Feature",
+              properties: {},
+              geometry: { type: "Polygon", coordinates: [r] },
+            }).features.length === 0
+        )
+    );
+
+  // Blocker 1a & 1b: Close-pair crossings 1.2e-9 apart whose raw isects() frac0 order reverses
+  // under opposite-sign ~9e-10 drift in WebMercator SF and WGS84 SF
+  const swapCases: {
+    name: string;
+    L: number;
+    ox: number;
+    oy: number;
+    theta: number;
+  }[] = [
+    {
+      name: "WebMercator SF",
+      L: 5000,
+      ox: -13627541.23,
+      oy: 4547675.12,
+      theta: 3.19,
+    },
+    {
+      name: "WGS84 SF",
+      L: 0.1,
+      ox: -122.418165,
+      oy: 37.774901,
+      theta: 2.86,
+    },
+  ];
+  for (const sc of swapCases) {
+    const c = Math.cos(sc.theta);
+    const s = Math.sin(sc.theta);
+    const pt = (x: number, y: number): Position => [
+      (x * c - y * s) * sc.L + sc.ox,
+      (x * s + y * c) * sc.L + sc.oy,
+    ];
+    const ring0: Position[] = [
+      pt(0, 0),
+      pt(1, 0),
+      pt(2, 0.01),
+      pt(2, 1),
+      pt(-1, 1),
+      pt(-1, 0.01),
+      pt(0, 0),
+    ];
+    const ring1: Position[] = [
+      pt(0.1, -0.02),
+      pt(1.1, 0.03),
+      pt(0.9 + 1.2e-9, 0.02),
+      pt(-0.1 + 1.2e-9, -0.03),
+      pt(0.1, -0.02),
+    ];
+    const feat: Feature<Polygon> = {
+      type: "Feature",
+      properties: {},
+      geometry: { type: "Polygon", coordinates: [ring0, ring1] },
+    };
+
+    // Confirm raw isects() indeed swaps the frac0 order along ring0 edge0 (e1=2 before e1=0)
+    const rows = geojsonPolygonSelfIntersections(
+      feat,
+      (_isect, r0, e0, _s0, _en0, frac0, r1, e1) => ({
+        r0,
+        e0,
+        frac0,
+        r1,
+        e1,
+      })
+    );
+    const onEdge0 = rows.filter((row) => row.r0 === 0 && row.e0 === 0);
+    const rowE0 = onEdge0.find((row) => row.r1 === 1 && row.e1 === 0);
+    const rowE2 = onEdge0.find((row) => row.r1 === 1 && row.e1 === 2);
+    t.true(
+      rowE0 !== undefined && rowE2 !== undefined && rowE2.frac0 < rowE0.frac0,
+      `${sc.name}: raw isects() swaps frac0 order along edge0 (e1=2 before e1=0)`
+    );
+
+    const out = unkinkPolygon(feat);
+    const totalArea = out.features.reduce(
+      (acc, f) => acc + polygonPlanarArea(f.geometry),
+      0
+    );
+    const expectedArea = 2.99 * sc.L * sc.L;
+    t.equals(
+      out.features.length,
+      2,
+      `${sc.name}: emits 2 clean polygons after rejecting drifted frac0 order`
+    );
+    t.true(
+      isCleanNonEmpty(out) &&
+        Math.abs(totalArea - expectedArea) < expectedArea * 1e-8,
+      `${sc.name}: 0 exact crossings, 0 kinks, and exact union area`
+    );
+  }
+
+  // Blocker 2: Near-parallel crossings (|det| ~ 18.6 * eps * detSum) must delegate to exact BigInt
+  // orient2dExact + exactUnitRatio in both buildPairwiseCrossingMap and planarArrangeFallback
+  const a0: Position = [0, 0];
+  const a1: Position = [1.088, 1.188];
+  const delta = 38 * Number.EPSILON * 1.188;
+  const mid: Position = [0.544, 0.594];
+  const b0: Position = [mid[0] - 0.544, mid[1] - 0.5 * (1.188 + delta)];
+  const b1: Position = [mid[0] + 0.544, mid[1] + 0.5 * (1.188 + delta)];
+  const dx = a1[0] - a0[0];
+  const dy = a1[1] - a0[1];
+  const b0Shifted: Position = [mid[0] - 0.8 * dx, mid[1] - 0.8 * (dy + delta)];
+  const b1Shifted: Position = [mid[0] + 0.2 * dx, mid[1] + 0.2 * (dy + delta)];
+
+  // Exact rational crossing points: t = 45/91 for (b0,b1) and t = 453/910 for (b0Shifted,b1Shifted)
+  const exactPtB: Position = [(45 / 91) * dx, (45 / 91) * dy];
+  const exactPtS: Position = [(453 / 910) * dx, (453 / 910) * dy];
+
+  const extractNewVerts = (
+    out: FeatureCollection<Polygon>,
+    inputVerts: Position[]
+  ): Position[] => {
+    const newVerts: Position[] = [];
+    for (const f of out.features) {
+      for (const ring of f.geometry.coordinates) {
+        for (let i = 0; i < ring.length - 1; i++) {
+          const p = ring[i];
+          const isInput = inputVerts.some(
+            (v) => v[0] === p[0] && v[1] === p[1]
+          );
+          if (!isInput) newVerts.push(p);
+        }
+      }
+    }
+    return newVerts;
+  };
+
+  // Primary-path guard (exact prompt a0,a1,b0,b1 in non-sliver figure-8)
+  const fig8PrimaryRing: Position[] = [a0, a1, [2, 0], b0, b1, [-1, 2], a0];
+  const outPrimary = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: { type: "Polygon", coordinates: [fig8PrimaryRing] },
+  });
+  const newPrimary = extractNewVerts(outPrimary, fig8PrimaryRing.slice(0, -1));
+  const errPrimary = Math.max(
+    ...newPrimary.map((v) => Math.hypot(v[0] - exactPtB[0], v[1] - exactPtB[1]))
+  );
+  t.true(
+    outPrimary.features.length === 2 &&
+      isCleanNonEmpty(outPrimary) &&
+      newPrimary.length === 2 &&
+      errPrimary <= 1e-12,
+    `near-parallel primary guard: exact BigInt crossing vertex within 1e-12 (err=${errPrimary.toExponential(2)})`
+  );
+
+  // Fallback-path guard (shifted near-parallel wide figure-8 and 4-vertex bowtie)
+  for (const [label, ring] of [
+    [
+      "wide figure-8",
+      [a0, a1, [2, 0], b0Shifted, b1Shifted, [-1, 2], a0] as Position[],
+    ],
+    ["4-vertex bowtie", [a0, a1, b0Shifted, b1Shifted, a0] as Position[]],
+  ] as const) {
+    const out = unkinkPolygon({
+      type: "Feature",
+      properties: {},
+      geometry: { type: "Polygon", coordinates: [ring] },
+    });
+    const newVerts = extractNewVerts(out, ring.slice(0, -1));
+    const maxErr = Math.max(
+      ...newVerts.map((v) => Math.hypot(v[0] - exactPtS[0], v[1] - exactPtS[1]))
+    );
+    t.true(
+      out.features.length === 2 &&
+        isCleanNonEmpty(out) &&
+        newVerts.length === 2 &&
+        maxErr <= 1e-12,
+      `near-parallel fallback (${label}): exact BigInt crossing vertex within 1e-12 (err=${maxErr.toExponential(2)})`
+    );
+  }
+
+  // Exact prompt 4-vertex sliver bowtie must never emit a 1.55%-shifted primary crossing vertex
+  const sliverRing: Position[] = [a0, a1, b0, b1, a0];
+  const outSliver = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: { type: "Polygon", coordinates: [sliverRing] },
+  });
+  const newSliver = extractNewVerts(outSliver, sliverRing.slice(0, -1));
+  t.true(
+    outSliver.features.every(
+      (f) => !hasExactProperCrossing(f.geometry.coordinates)
+    ) &&
+      newSliver.every(
+        (v) => Math.hypot(v[0] - exactPtB[0], v[1] - exactPtB[1]) <= 1e-12
+      ),
+    "near-parallel 4-vertex sliver bowtie never emits a cancellation-shifted crossing vertex"
+  );
+
+  // Minor cleanup: 2-vertex back-and-forth spike sets hadRingDecomp so shared-wall CW notch is subtracted
+  const spikeOuter: Position[] = [
+    [0, 0],
+    [10, 0],
+    [15, 5],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+  ];
+  const notchCw: Position[] = [
+    [2, 0],
+    [2, 4],
+    [8, 4],
+    [8, 0],
+    [2, 0],
+  ];
+  const spikeFeat: Feature<Polygon> = {
+    type: "Feature",
+    properties: {},
+    geometry: { type: "Polygon", coordinates: [spikeOuter, notchCw] },
+  };
+  t.equals(
+    geojsonPolygonSelfIntersections(spikeFeat, (...a) => a).length,
+    0,
+    "2-vertex spike + shared-wall notch produces 0 raw isects() rows"
+  );
+  const outSpike = unkinkPolygon(spikeFeat);
+  const spikeArea = outSpike.features.reduce(
+    (acc, f) => acc + polygonPlanarArea(f.geometry),
+    0
+  );
+  t.equals(
+    outSpike.features.length,
+    1,
+    "2-vertex spike + shared-wall CW notch emits 1 notched polygon (hadRingDecomp=true)"
+  );
+  t.true(
+    isCleanNonEmpty(outSpike) && Math.abs(spikeArea - 76) < 1e-9,
+    "2-vertex spike + shared-wall CW notch preserves exact area 76"
+  );
+
+  t.end();
+});
