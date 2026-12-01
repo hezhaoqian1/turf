@@ -14,6 +14,12 @@ interface ValidatedRing {
   bbox: BBox2D | null;
 }
 
+interface OpposingOverlapInfo {
+  totalOverlap: number;
+  minOvLat: number;
+  maxOvLat: number;
+}
+
 /**
  * Takes a ring and return true or false whether or not the ring is clockwise or counter-clockwise.
  *
@@ -67,6 +73,18 @@ function booleanClockwise(
     }
 
     if (allGeo180) {
+      const hasNonAntimeridianBBox =
+        bbox !== null &&
+        bbox[0] <= bbox[2] &&
+        bbox[2] - bbox[0] < 360 - GEO_BOUNDARY_TOL &&
+        bbox[0] <= minX + GEO_BOUNDARY_TOL &&
+        bbox[2] >= maxX - GEO_BOUNDARY_TOL &&
+        bbox[1] <= minY + GEO_BOUNDARY_TOL &&
+        bbox[3] >= maxY - GEO_BOUNDARY_TOL;
+      if (hasNonAntimeridianBBox) {
+        return ringSignedAreaSign(ring, n, false) < 0;
+      }
+
       const rawLonSpan = maxX - minX;
       const latSpan = maxY - minY;
       const isFullLonSpan = latSpan > 0 && rawLonSpan >= 360 - GEO_BOUNDARY_TOL;
@@ -135,12 +153,30 @@ function booleanClockwise(
       }
 
       if (totalShift !== 0) {
-        const hasFullHeightOpposingWalls =
+        const hasDominantOpposingWalls =
           trackVerticalWalls &&
-          ((intervalsCoverFullSpan(westUp, minY, maxY, GEO_BOUNDARY_TOL) &&
-            intervalsCoverFullSpan(eastDown, minY, maxY, GEO_BOUNDARY_TOL)) ||
-            (intervalsCoverFullSpan(eastUp, minY, maxY, GEO_BOUNDARY_TOL) &&
-              intervalsCoverFullSpan(westDown, minY, maxY, GEO_BOUNDARY_TOL)));
+          (hasDominantOpposingPair(
+            westUp,
+            eastDown,
+            ring,
+            n,
+            minX,
+            maxX,
+            latSpan,
+            isFullLonSpan,
+            GEO_BOUNDARY_TOL
+          ) ||
+            hasDominantOpposingPair(
+              eastUp,
+              westDown,
+              ring,
+              n,
+              minX,
+              maxX,
+              latSpan,
+              isFullLonSpan,
+              GEO_BOUNDARY_TOL
+            ));
         const hasPoleCutOpposingWalls =
           isFullLonSpan &&
           (hasPoleTouchingOpposingPair(
@@ -157,20 +193,12 @@ function booleanClockwise(
               maxY,
               GEO_BOUNDARY_TOL
             ));
-        if (hasFullHeightOpposingWalls || hasPoleCutOpposingWalls) {
+        if (hasDominantOpposingWalls || hasPoleCutOpposingWalls) {
           return ringSignedAreaSign(ring, n, false) < 0;
         }
         return isPolarRingClockwise(ring, n, totalShift);
       }
 
-      const hasNonAntimeridianBBox =
-        bbox !== null &&
-        bbox[0] <= bbox[2] &&
-        bbox[2] - bbox[0] < 360 - GEO_BOUNDARY_TOL &&
-        bbox[0] <= minX + GEO_BOUNDARY_TOL &&
-        bbox[2] >= maxX - GEO_BOUNDARY_TOL &&
-        bbox[1] <= minY + GEO_BOUNDARY_TOL &&
-        bbox[3] >= maxY - GEO_BOUNDARY_TOL;
       // Two opposing overlapping vertical walls on the +-180 seam mark a planar full-globe cut
       // (catches 4-vtx & 5-vtx exact/1-ULP world boxes even with off-center midpoints, while
       // never catching simple antimeridian rings like twoOffsetGridCells whose seam edges do not oppose).
@@ -181,7 +209,6 @@ function booleanClockwise(
 
       if (
         hasAntimeridianJump &&
-        !hasNonAntimeridianBBox &&
         !hasOpposingWorldCut &&
         minUnwrappedLon !== maxUnwrappedLon
       ) {
@@ -221,40 +248,170 @@ function intervalsOverlap(
   return false;
 }
 
-// Returns true if the union of intervals covers [minY + effTol, maxY - effTol] without gaps > effTol.
-function intervalsCoverFullSpan(
-  intervals: Array<[number, number]> | null,
-  minY: number,
-  maxY: number,
+// Merges overlapping or contiguous [lo, hi] latitude intervals within tol.
+function mergeIntervals(
+  intervals: Array<[number, number]>,
+  tol: number
+): Array<[number, number]> {
+  if (intervals.length <= 1) {
+    return intervals;
+  }
+  const sorted = intervals.slice().sort((u, v) => u[0] - v[0]);
+  const merged: Array<[number, number]> = [[sorted[0][0], sorted[0][1]]];
+  for (let i = 1; i < sorted.length; i++) {
+    const last = merged[merged.length - 1];
+    const curr = sorted[i];
+    if (curr[0] <= last[1] + tol) {
+      if (curr[1] > last[1]) {
+        last[1] = curr[1];
+      }
+    } else {
+      merged.push([curr[0], curr[1]]);
+    }
+  }
+  return merged;
+}
+
+// Computes exact merged overlap span and latitude bounds between two opposing vertical-wall lists.
+function opposingOverlapInfo(
+  a: Array<[number, number]> | null,
+  b: Array<[number, number]> | null,
+  tol: number
+): OpposingOverlapInfo {
+  if (!a || !b || a.length === 0 || b.length === 0) {
+    return { totalOverlap: 0, minOvLat: Infinity, maxOvLat: -Infinity };
+  }
+  const ma = mergeIntervals(a, tol);
+  const mb = mergeIntervals(b, tol);
+  let i = 0;
+  let j = 0;
+  let totalOverlap = 0;
+  let minOvLat = Infinity;
+  let maxOvLat = -Infinity;
+  while (i < ma.length && j < mb.length) {
+    const lo = ma[i][0] > mb[j][0] ? ma[i][0] : mb[j][0];
+    const hi = ma[i][1] < mb[j][1] ? ma[i][1] : mb[j][1];
+    if (hi > lo) {
+      totalOverlap += hi - lo;
+      if (lo < minOvLat) minOvLat = lo;
+      if (hi > maxOvLat) maxOvLat = hi;
+    }
+    if (ma[i][1] <= mb[j][1]) {
+      i++;
+    } else {
+      j++;
+    }
+  }
+  return { totalOverlap, minOvLat, maxOvLat };
+}
+
+// Returns true if a continuous cross-globe chain (without an antimeridian jump) exhibits a
+// seam-slit polar-cap profile: overshooting past one wall end while plunging back near the other.
+function isSeamSlitPolarCap(
+  ring: Position[],
+  n: number,
+  minX: number,
+  maxX: number,
+  minOvLat: number,
+  maxOvLat: number,
+  latSpan: number,
   tol: number
 ): boolean {
-  if (!intervals || intervals.length === 0) {
+  const westLimit = minX + tol;
+  const eastLimit = maxX - tol;
+  let start = -1;
+  for (let i = 0; i < n; i++) {
+    const lon = ring[i][0];
+    if (lon <= westLimit || lon >= eastLimit) {
+      start = i;
+      break;
+    }
+  }
+  if (start === -1) {
     return false;
   }
-  const span = maxY - minY;
-  const effTol = span * 0.25 < tol ? span * 0.25 : tol;
-  const targetLo = minY + effTol;
-  const targetHi = maxY - effTol;
-  if (intervals.length === 1) {
-    return intervals[0][0] <= targetLo && intervals[0][1] >= targetHi;
+
+  const ovSpan = maxOvLat - minOvLat;
+  const overshootMin = latSpan * 0.02;
+  const baseMargin = ovSpan * 0.1;
+
+  let startSide: -1 | 1 = ring[start][0] <= westLimit ? -1 : 1;
+  let chainHasJump = false;
+  let hasInterior = false;
+  let chainMinLat = Infinity;
+  let chainMaxLat = -Infinity;
+
+  for (let k = 0; k < n; k++) {
+    const currIdx = (start + k) % n;
+    const nextIdx = currIdx + 1 === n ? 0 : currIdx + 1;
+    const curr = ring[currIdx];
+    const next = ring[nextIdx];
+    if (wrapLonShift(next[0] - curr[0]) !== 0) {
+      chainHasJump = true;
+    }
+
+    const nextLon = next[0];
+    const nextSide: -1 | 0 | 1 =
+      nextLon <= westLimit ? -1 : nextLon >= eastLimit ? 1 : 0;
+
+    if (nextSide !== 0) {
+      if (hasInterior && startSide !== nextSide && !chainHasJump) {
+        const northSlit =
+          chainMaxLat - maxOvLat > overshootMin &&
+          chainMinLat - minOvLat < baseMargin;
+        const southSlit =
+          minOvLat - chainMinLat > overshootMin &&
+          maxOvLat - chainMaxLat < baseMargin;
+        if (northSlit || southSlit) {
+          return true;
+        }
+      }
+      startSide = nextSide;
+      chainHasJump = false;
+      hasInterior = false;
+      chainMinLat = Infinity;
+      chainMaxLat = -Infinity;
+    } else {
+      hasInterior = true;
+      const nextLat = next[1];
+      if (nextLat < chainMinLat) chainMinLat = nextLat;
+      if (nextLat > chainMaxLat) chainMaxLat = nextLat;
+    }
   }
-  const sorted = intervals.slice().sort((a, b) => a[0] - b[0]);
-  if (sorted[0][0] > targetLo) {
+
+  return false;
+}
+
+// Returns true if an opposing vertical-wall pair covers >= 75% of latSpan without forming a +-180 seam-slit polar cap.
+function hasDominantOpposingPair(
+  a: Array<[number, number]> | null,
+  b: Array<[number, number]> | null,
+  ring: Position[],
+  n: number,
+  minX: number,
+  maxX: number,
+  latSpan: number,
+  isFullLonSpan: boolean,
+  tol: number
+): boolean {
+  const mergeTol = latSpan * 0.01 < tol ? latSpan * 0.01 : tol;
+  const ov = opposingOverlapInfo(a, b, mergeTol);
+  if (ov.totalOverlap < 0.75 * latSpan) {
     return false;
   }
-  let reach = sorted[0][1];
-  for (let i = 1; i < sorted.length; i++) {
-    if (reach >= targetHi) {
-      return true;
-    }
-    if (sorted[i][0] > reach + effTol) {
-      return false;
-    }
-    if (sorted[i][1] > reach) {
-      reach = sorted[i][1];
-    }
+  if (!isFullLonSpan) {
+    return true;
   }
-  return reach >= targetHi;
+  return !isSeamSlitPolarCap(
+    ring,
+    n,
+    minX,
+    maxX,
+    ov.minOvLat,
+    ov.maxOvLat,
+    latSpan,
+    tol
+  );
 }
 
 // Returns true if an interval [lo, hi] touches targetLat within tol.

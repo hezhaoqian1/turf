@@ -965,7 +965,7 @@ test("turf-rewind -- unwrapped [0,360] rings & explicit RFC 7946 bbox (71-2)", (
     "GeometryCollection bbox does not corrupt antimeridian child geometry"
   );
 
-  // Genuine polar cap with @turf/bbox attached still preserved CCW
+  // Genuine polar cap with RFC 7946 §5.2 polar bbox still preserved CCW
   const northAsymCCW = [
     [0, 80],
     [90, 82],
@@ -976,12 +976,12 @@ test("turf-rewind -- unwrapped [0,360] rings & explicit RFC 7946 bbox (71-2)", (
   const polarWithBBox = polygon(
     [northAsymCCW],
     {},
-    { bbox: [-90, 78, 180, 82] }
+    { bbox: [-180, 78, 180, 90] }
   );
   t.deepEqual(
     rewind(polarWithBBox),
     polarWithBBox,
-    "polar cap with non-AM bbox preserved CCW"
+    "polar cap with RFC 7946 polar bbox preserved CCW"
   );
 
   t.end();
@@ -1249,6 +1249,367 @@ test("turf-rewind -- seam-alias/gridded polar rings & global/stale/6D bboxes (71
     rewind(bad6DFiji),
     bad6DFiji,
     "invalid 6D minZ > maxZ bbox ignored so CCW Fiji polygon stays CCW"
+  );
+
+  t.end();
+});
+
+test("turf-rewind -- bowed world masks, perturbation continuity, & non-AM bbox totalShift!=0 (75-1, 75-2)", (t) => {
+  // 75-1: Bowed/curved world masks, world-minus-Arctic, < 5-deg strips with bays/waves, & 2e-9 bumped rings
+  const world6Bowed = [
+    [-180, -85],
+    [-60, -85.5],
+    [60, -85.5],
+    [180, -85],
+    [180, 85],
+    [-180, 85],
+    [-180, -85],
+  ];
+  const world5Bowed = [
+    [-180, -85],
+    [0, -85.5],
+    [180, -85],
+    [180, 85],
+    [-180, 85],
+    [-180, -85],
+  ];
+  const worldMinusArctic = [
+    [-180, -85],
+    [180, -85],
+    [180, 65],
+    [90, 72],
+    [0, 75],
+    [-90, 70],
+    [-180, 65],
+    [-180, -85],
+  ];
+  const bandNBumped = [
+    [-180, 10],
+    [180, 10],
+    [180, 50],
+    [60, 50.000000002],
+    [-60, 50],
+    [-180, 50],
+    [-180, 10],
+  ];
+  const bandSBumped = [
+    [-180, -50],
+    [-60, -50.000000002],
+    [60, -50],
+    [180, -50],
+    [180, -10],
+    [-180, -10],
+    [-180, -50],
+  ];
+  const rect240SBumped = [
+    [-120, -20],
+    [0, -20.000000002],
+    [120, -20],
+    [120, -10],
+    [-120, -10],
+    [-120, -20],
+  ];
+  const rect240NBumped = [
+    [-120, 10],
+    [120, 10],
+    [120, 20],
+    [0, 20.000000002],
+    [-120, 20],
+    [-120, 10],
+  ];
+  const rect240FourDegBay = [
+    [-120, 10],
+    [120, 10],
+    [120, 14],
+    [0, 13],
+    [-120, 14],
+    [-120, 10],
+  ];
+  const rect240FourDegSouthBay = [
+    [-120, -14],
+    [0, -13],
+    [120, -14],
+    [120, -10],
+    [-120, -10],
+    [-120, -14],
+  ];
+  const band3Bay = [
+    [-180, 10],
+    [180, 10],
+    [180, 13],
+    [60, 12],
+    [-60, 13],
+    [-180, 13],
+    [-180, 10],
+  ];
+  const band3BaySouth = [
+    [-180, -13],
+    [0, -11.5],
+    [180, -13],
+    [180, -10],
+    [-180, -10],
+    [-180, -13],
+  ];
+  const zonalBandCoast = [
+    [-180, 30],
+    [180, 30],
+    [180, 34],
+    [120, 33.2],
+    [60, 32.5],
+    [0, 33.0],
+    [-60, 32.8],
+    [-120, 33.5],
+    [-180, 34],
+    [-180, 30],
+  ];
+  const uShapedStrip4deg = [
+    [-180, 10],
+    [180, 10],
+    [180, 14],
+    [90, 14],
+    [90, 12],
+    [-90, 12],
+    [-90, 14],
+    [-180, 14],
+    [-180, 10],
+  ];
+  const notchedWest4deg = [
+    [-180, 10],
+    [180, 10],
+    [180, 14],
+    [0, 14],
+    [-180, 14],
+    [-180, 12.25],
+    [-175, 12.25],
+    [-175, 11.75],
+    [-180, 11.75],
+    [-180, 10],
+  ];
+  const band3Wave = [
+    [-180, 10],
+    [180, 10],
+    [180, 13],
+    [60, 12],
+    [-60, 13.1],
+    [-180, 13],
+    [-180, 10],
+  ];
+
+  for (const [label, ring] of [
+    ["world6Bowed", world6Bowed],
+    ["world5Bowed", world5Bowed],
+    ["worldMinusArctic", worldMinusArctic],
+    ["bandNBumped", bandNBumped],
+    ["bandSBumped", bandSBumped],
+    ["rect240SBumped", rect240SBumped],
+    ["rect240NBumped", rect240NBumped],
+    ["rect240FourDegBay", rect240FourDegBay],
+    ["rect240FourDegSouthBay", rect240FourDegSouthBay],
+    ["band3Bay", band3Bay],
+    ["band3BaySouth", band3BaySouth],
+    ["zonalBandCoast", zonalBandCoast],
+    ["uShapedStrip4deg", uShapedStrip4deg],
+    ["notchedWest4deg", notchedWest4deg],
+    ["band3Wave", band3Wave],
+  ] as Array<[string, number[][]]>) {
+    t.deepEqual(
+      rewind(polygon([ring])),
+      polygon([ring]),
+      `${label} CCW preserved`
+    );
+    t.deepEqual(
+      rewind(polygon([[...ring].reverse()])),
+      polygon([ring]),
+      `${label} CW rewound to CCW`
+    );
+    t.deepEqual(
+      rewind(polygon([ring]), { reverse: true }),
+      polygon([[...ring].reverse()]),
+      `${label} reverse:true flips to CW`
+    );
+  }
+
+  // Holed bowed world mask with mainland hole & AM Fiji hole
+  const franceCW = [
+    [-5, 42],
+    [-5, 51],
+    [8, 51],
+    [8, 42],
+    [-5, 42],
+  ];
+  const fijiCW = [
+    [175, -18],
+    [175, -16],
+    [-175, -16],
+    [-175, -18],
+    [175, -18],
+  ];
+  t.deepEqual(
+    rewind(polygon([world6Bowed, franceCW])),
+    polygon([world6Bowed, franceCW]),
+    "holed world6Bowed + franceCW preserves CCW outer and CW hole"
+  );
+  t.deepEqual(
+    rewind(polygon([[...world6Bowed].reverse(), [...franceCW].reverse()])),
+    polygon([world6Bowed, franceCW]),
+    "inverted holed world6Bowed + france fixed to RFC 7946"
+  );
+  const bowedWorldFiji = polygon(
+    [world6Bowed, fijiCW],
+    {},
+    { bbox: [-180, -85.5, 180, 85] }
+  );
+  t.deepEqual(
+    rewind(bowedWorldFiji),
+    bowedWorldFiji,
+    "holed world6Bowed + CW Fiji with global 360 bbox preserved"
+  );
+
+  // Gridded Arctic (74-1) and coarse-step (5.0 & 6.0 deg) gridded polar caps preserved CCW and rewound from CW
+  const makeGriddedNorth = (
+    baseLat: number,
+    amp: number,
+    step: number
+  ): number[][] => {
+    const low = baseLat - amp;
+    const pts: number[][] = [
+      [-180, low],
+      [-180, low + step],
+    ];
+    for (let lon = -170; lon < 180; lon += 10) {
+      pts.push([
+        lon,
+        Math.round((baseLat + amp * Math.cos((lon * Math.PI) / 180)) * 10000) /
+          10000,
+      ]);
+    }
+    pts.push([180, low + step], [180, low], [-180, low]);
+    return pts;
+  };
+  for (const [label, ring] of [
+    ["griddedArctic (74-1)", makeGriddedNorth(70.5, 0.5, 0.5)],
+    ["coarseGriddedN_step5.0", makeGriddedNorth(73.0, 3.0, 5.0)],
+    ["coarseGriddedN_step6.0", makeGriddedNorth(73.5, 3.5, 6.0)],
+  ] as Array<[string, number[][]]>) {
+    t.deepEqual(
+      rewind(polygon([ring])),
+      polygon([ring]),
+      `${label} CCW preserved`
+    );
+    t.deepEqual(
+      rewind(polygon([[...ring].reverse()])),
+      polygon([ring]),
+      `${label} CW rewound to CCW`
+    );
+  }
+
+  // 75-2: Explicit RFC 7946 §5.2 non-AM bbox on totalShift !== 0 Polygons & MultiPolygons
+  const wideTrapCCW = [
+    [-170, 10],
+    [170, 10],
+    [165, 70],
+    [0, 70],
+    [-165, 70],
+    [-170, 10],
+  ];
+  const wideTriCCW = [
+    [-170, 10],
+    [170, 10],
+    [0, 70],
+    [-170, 10],
+  ];
+  const wide5Bowed = [
+    [-170, -60],
+    [0, -61],
+    [170, -60],
+    [170, 70],
+    [-170, 70],
+    [-170, -60],
+  ];
+
+  for (const [label, ring, bbox] of [
+    ["wideTrapCCW", wideTrapCCW, [-170, 10, 170, 70]],
+    ["wideTriCCW", wideTriCCW, [-170, 10, 170, 70]],
+    ["wide5Bowed", wide5Bowed, [-170, -61, 170, 70]],
+  ] as Array<[string, number[][], [number, number, number, number]]>) {
+    const featCCW = polygon([ring], {}, { bbox });
+    const featCW = polygon([[...ring].reverse()], {}, { bbox });
+    t.deepEqual(rewind(featCCW), featCCW, `${label} with non-AM bbox kept CCW`);
+    t.deepEqual(
+      rewind(featCW),
+      featCCW,
+      `${label} CW with non-AM bbox rewound to CCW`
+    );
+    t.deepEqual(
+      rewind(featCCW, { reverse: true }),
+      featCW,
+      `${label} reverse:true with non-AM bbox flipped to CW`
+    );
+    const mutTarget = polygon([[...ring].reverse()], {}, { bbox });
+    const mutOut = rewind(mutTarget, { mutate: true });
+    t.equal(mutOut, mutTarget, `${label} mutate:true returns same reference`);
+    t.deepEqual(
+      mutOut,
+      featCCW,
+      `${label} mutate:true rewinds CW to CCW in place`
+    );
+  }
+
+  // Holed wide5Bowed with explicit non-AM bbox & CW hole
+  const wideHoleCW = [
+    [-150, -40],
+    [-150, 40],
+    [150, 40],
+    [150, -40],
+    [-150, -40],
+  ];
+  const wide5Holed = polygon(
+    [wide5Bowed, wideHoleCW],
+    {},
+    { bbox: [-170, -61, 170, 70] }
+  );
+  t.deepEqual(
+    rewind(wide5Holed),
+    wide5Holed,
+    "holed wide5Bowed with non-AM bbox preserves CCW outer & CW hole"
+  );
+  t.deepEqual(
+    rewind(
+      polygon(
+        [[...wide5Bowed].reverse(), [...wideHoleCW].reverse()],
+        {},
+        { bbox: [-170, -61, 170, 70] }
+      )
+    ),
+    wide5Holed,
+    "inverted holed wide5Bowed with non-AM bbox fixed to RFC 7946"
+  );
+
+  // MultiPolygon with explicit 4D & 6D non-AM bbox
+  const wideMp = {
+    type: "MultiPolygon" as const,
+    bbox: [-170, 10, 0, 170, 70, 500] as [
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+    ],
+    coordinates: [[wideTrapCCW], [wideTriCCW]],
+  };
+  t.deepEqual(
+    rewind(wideMp),
+    wideMp,
+    "MultiPolygon with 6D non-AM bbox preserves wideTrap & wideTri CCW"
+  );
+  t.deepEqual(
+    rewind({
+      ...wideMp,
+      coordinates: [[[...wideTrapCCW].reverse()], [[...wideTriCCW].reverse()]],
+    }),
+    wideMp,
+    "MultiPolygon with 6D non-AM bbox rewinds wideTrap & wideTri CW to CCW"
   );
 
   t.end();
