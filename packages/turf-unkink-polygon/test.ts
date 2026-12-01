@@ -3082,3 +3082,477 @@ test("turf-unkink-polygon -- Post-Merge Audit Findings 77-1..77-4 regressions", 
 
   t.end();
 });
+
+test("turf-unkink-polygon -- Audit Defects 1-5 regressions (ULP snapTol, deterministic holed figure-8, per-level outerSign, exact orient2dSign, cyclic GC)", (t) => {
+  const isZeroKinkClean = (out: FeatureCollection<Polygon>): boolean =>
+    out.features.length > 0 &&
+    out.features.every(
+      (f) =>
+        !hasExactProperCrossing(f.geometry.coordinates) &&
+        polygonPlanarArea(f.geometry) > 0 &&
+        kinks(f).features.length === 0 &&
+        f.geometry.coordinates.every(
+          (r) =>
+            r.length >= 4 &&
+            r[0][0] === r[r.length - 1][0] &&
+            r[0][1] === r[r.length - 1][1] &&
+            !hasRepeatedRingVertex(r) &&
+            Math.abs(ringSignedArea(r)) > 0
+        )
+    );
+
+  // Defect 1: Tight ULP snapTol + mutual-concurrency guard preserves thin crossing slots
+  // across WebMercator (1e-6 & 2-ULP 4e-9), single-ring WebMercator, WGS84 (1e-11), and Planar (5e-11)
+  const wmOx = 13627665;
+  const wmOy = 4548000;
+  const wmOuter: Position[] = [
+    [wmOx, wmOy],
+    [wmOx + 500, wmOy],
+    [wmOx + 500, wmOy + 500],
+    [wmOx, wmOy + 500],
+    [wmOx, wmOy],
+  ];
+  for (const [label, w] of [
+    ["WebMercator 1e-6 crossing holes", 1e-6],
+    ["WebMercator 4e-9 (2-ULP) crossing holes", 4e-9],
+  ] as const) {
+    const holeV: Position[] = [
+      [wmOx + 250, wmOy + 100],
+      [wmOx + 250, wmOy + 400],
+      [wmOx + 250 + w, wmOy + 400],
+      [wmOx + 250 + w, wmOy + 100],
+      [wmOx + 250, wmOy + 100],
+    ];
+    const holeH: Position[] = [
+      [wmOx + 100, wmOy + 200],
+      [wmOx + 100, wmOy + 200 + w],
+      [wmOx + 400, wmOy + 200 + w],
+      [wmOx + 400, wmOy + 200],
+      [wmOx + 100, wmOy + 200],
+    ];
+    const out = unkinkPolygon({
+      type: "Feature",
+      properties: {},
+      geometry: { type: "Polygon", coordinates: [wmOuter, holeV, holeH] },
+    });
+    const holedPoly = out.features.find(
+      (f) => f.geometry.coordinates.length === 2
+    );
+    const actualHoleArea = holedPoly
+      ? Math.abs(ringSignedArea(holedPoly.geometry.coordinates[1]))
+      : 0;
+    const dxQ = holeV[2][0] - holeV[0][0];
+    const dyQ = holeH[1][1] - holeH[0][1];
+    const expectedHoleArea =
+      Math.abs(ringSignedArea(holeV)) +
+      Math.abs(ringSignedArea(holeH)) -
+      dxQ * dyQ;
+    t.true(
+      isZeroKinkClean(out) && holedPoly !== undefined,
+      `Defect 1 (${label}): 0 kinks, 0 exact crossings, preserves merged cross hole`
+    );
+    t.true(
+      Math.abs(actualHoleArea - expectedHoleArea) <= expectedHoleArea * 1e-6,
+      `Defect 1 (${label}): preserves exact quantized crossing hole area without collapse`
+    );
+  }
+
+  const wmSingleRibbon: Position[] = [
+    [wmOx + 100, wmOy + 200],
+    [wmOx + 400, wmOy + 200],
+    [wmOx + 400, wmOy + 200 + 1e-6],
+    [wmOx + 100, wmOy + 200 + 1e-6],
+    [wmOx + 100, wmOy + 210],
+    [wmOx + 250, wmOy + 400],
+    [wmOx + 250, wmOy + 100],
+    [wmOx + 250 + 1e-6, wmOy + 100],
+    [wmOx + 250 + 1e-6, wmOy + 400],
+    [wmOx + 100, wmOy + 200],
+  ];
+  const wmRibbonOut = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: { type: "Polygon", coordinates: [wmSingleRibbon] },
+  });
+  t.true(
+    isZeroKinkClean(wmRibbonOut),
+    "Defect 1 (WebMercator single-ring 1e-6 crossing ribbon): 0 kinks and 0 exact crossings"
+  );
+
+  const gx = -122.4194;
+  const gy = 37.7749;
+  const wgsCrossOut = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [gx, gy],
+          [gx + 1, gy],
+          [gx + 1, gy + 1],
+          [gx, gy + 1],
+          [gx, gy],
+        ],
+        [
+          [gx + 0.5, gy + 0.2],
+          [gx + 0.5, gy + 0.8],
+          [gx + 0.5 + 1e-11, gy + 0.8],
+          [gx + 0.5 + 1e-11, gy + 0.2],
+          [gx + 0.5, gy + 0.2],
+        ],
+        [
+          [gx + 0.2, gy + 0.4],
+          [gx + 0.2, gy + 0.4 + 1e-11],
+          [gx + 0.8, gy + 0.4 + 1e-11],
+          [gx + 0.8, gy + 0.4],
+          [gx + 0.2, gy + 0.4],
+        ],
+      ],
+    },
+  });
+  t.true(
+    isZeroKinkClean(wgsCrossOut) &&
+      wgsCrossOut.features.some((f) => f.geometry.coordinates.length === 2),
+    "Defect 1 (WGS84 1e-11deg crossing holes): 0 kinks and preserves cross hole"
+  );
+
+  const plCrossOut = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [1000, 0],
+          [1000, 1000],
+          [0, 1000],
+          [0, 0],
+        ],
+        [
+          [500, 200],
+          [500, 800],
+          [500 + 5e-11, 800],
+          [500 + 5e-11, 200],
+          [500, 200],
+        ],
+        [
+          [200, 400],
+          [200, 400 + 5e-11],
+          [800, 400 + 5e-11],
+          [800, 400],
+          [200, 400],
+        ],
+      ],
+    },
+  });
+  t.true(
+    isZeroKinkClean(plCrossOut) &&
+      plCrossOut.features.some((f) => f.geometry.coordinates.length === 2),
+    "Defect 1 (Planar [0..1000] 5e-11 crossing holes): 0 kinks and preserves cross hole"
+  );
+
+  // Defect 2: Deterministic DCEL routing for holed figure-8 across Planar & WGS84 scales
+  const d2BaseOuter: Position[] = [
+    [0, 0],
+    [1, 0],
+    [1.2, 1],
+    [2.2, 1],
+    [2.2, 0],
+    [1.2, 0],
+    [1, 1],
+    [0, 1],
+    [0, 0],
+  ];
+  const d2BaseH1: Position[] = [
+    [0.2, 0.2],
+    [0.2, 0.8],
+    [0.8, 0.8],
+    [0.8, 0.2],
+    [0.2, 0.2],
+  ];
+  const d2BaseH2: Position[] = [
+    [1.4, 0.2],
+    [1.4, 0.8],
+    [2.0, 0.8],
+    [2.0, 0.2],
+    [1.4, 0.2],
+  ];
+  for (const [label, ox, oy, sc] of [
+    ["WGS84 scale=0.01", -120, 30, 0.01],
+    ["WGS84 scale=0.1", -120, 30, 0.1],
+    ["WGS84 scale=1.0", -120, 30, 1.0],
+    ["Planar [0,0]", 0, 0, 1.0],
+  ] as const) {
+    const tr = (r: Position[]): Position[] =>
+      r.map((p) => [ox + p[0] * sc, oy + p[1] * sc]);
+    const out = unkinkPolygon({
+      type: "Feature",
+      properties: {},
+      geometry: {
+        type: "Polygon",
+        coordinates: [tr(d2BaseOuter), tr(d2BaseH1), tr(d2BaseH2)],
+      },
+    });
+    const totalArea = out.features.reduce(
+      (acc, f) => acc + polygonPlanarArea(f.geometry),
+      0
+    );
+    const expectedArea = (2.1 - 0.72) * sc * sc;
+    t.deepEquals(
+      out.features.map((f) => f.geometry.coordinates.length),
+      [2, 2],
+      `Defect 2 (${label}): emits 2 holed polygons [2, 2] without dropping CW holes`
+    );
+    t.true(
+      isZeroKinkClean(out) &&
+        Math.abs(totalArea - expectedArea) < expectedArea * 1e-9,
+      `Defect 2 (${label}): 0 kinks and exact net area`
+    );
+  }
+
+  // Defect 3: outerSign normalization is independent of sibling hole defects or waist overhang
+  const d3Fig8: Position[] = [
+    [0, 0],
+    [10, 0],
+    [12, 10],
+    [22, 10],
+    [22, 0],
+    [12, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+  ];
+  const d3MixedH1: Position[] = [
+    [5, 0],
+    [8, 2],
+    [2, 8],
+    [8, 8],
+    [5, 0],
+  ];
+  const d3ValidH2: Position[] = [
+    [14, 2],
+    [14, 8],
+    [20, 8],
+    [20, 2],
+    [14, 2],
+  ];
+  const d3IslandH2: Position[] = [
+    [15.5, 3.5],
+    [18.5, 3.5],
+    [18.5, 6.5],
+    [15.5, 6.5],
+    [15.5, 3.5],
+  ];
+  const d3aOut = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [d3Fig8, d3MixedH1, d3ValidH2],
+    },
+  });
+  const d3aArea = d3aOut.features.reduce(
+    (acc, f) => acc + polygonPlanarArea(f.geometry),
+    0
+  );
+  t.equals(
+    d3aOut.features.length,
+    3,
+    "Defect 3A: self-intersecting sibling in L1 does not emit solid area-36 plug in L2"
+  );
+  t.true(
+    d3aOut.features.some(
+      (f) =>
+        f.geometry.coordinates.length === 2 &&
+        Math.abs(polygonPlanarArea(f.geometry) - 69) < 1e-9
+    ) &&
+      d3aOut.features.every(
+        (f) => !hasExactProperCrossing(f.geometry.coordinates)
+      ) &&
+      Math.abs(d3aArea - (210 - 144 / 11 - 36)) < 1e-9,
+    "Defect 3A: L2 preserves valid CW hole (area 69) with exact total area"
+  );
+
+  const d3aIslOut = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [d3Fig8, d3MixedH1, d3ValidH2, d3IslandH2],
+    },
+  });
+  const d3aIslArea = d3aIslOut.features.reduce(
+    (acc, f) => acc + polygonPlanarArea(f.geometry),
+    0
+  );
+  t.equals(
+    d3aIslOut.features.length,
+    4,
+    "Defect 3A+island: preserves valid CW hole AND nested CCW island in L2"
+  );
+  t.true(
+    Math.abs(d3aIslArea - (210 - 144 / 11 - 36 + 9)) < 1e-9,
+    "Defect 3A+island: exact total area with nested island restored"
+  );
+
+  const d3WaistHole: Position[] = [
+    [9, 2],
+    [9, 8],
+    [13, 8],
+    [13, 2],
+    [9, 2],
+  ];
+  for (const [label, shift] of [
+    ["Planar", (p: Position): Position => p],
+    ["WebMercator", (p: Position): Position => [wmOx + p[0], wmOy + p[1]]],
+  ] as const) {
+    const out = unkinkPolygon({
+      type: "Feature",
+      properties: {},
+      geometry: {
+        type: "Polygon",
+        coordinates: [d3Fig8.map(shift), d3WaistHole.map(shift)],
+      },
+    });
+    const areas = out.features
+      .map((f) => polygonPlanarArea(f.geometry))
+      .sort((a, b) => a - b);
+    t.equals(
+      out.features.length,
+      4,
+      `Defect 3B (${label} waist-straddling CW hole): emits 4 symmetric faces (no CW-lobe plug)`
+    );
+    t.true(
+      isZeroKinkClean(out) &&
+        Math.abs(areas[0] - 1.8) < 1e-6 &&
+        Math.abs(areas[1] - 1.8) < 1e-6 &&
+        Math.abs(areas[2] - 94.8) < 1e-6 &&
+        Math.abs(areas[3] - 94.8) < 1e-6,
+      `Defect 3B (${label} waist-straddling CW hole): symmetric lobe carving [1.8, 1.8, 94.8, 94.8]`
+    );
+  }
+
+  // Defect 4: Exact orient2dSign in crossLeft and isConvex prevents Shewchuk 2^-27 sign inversion
+  const e27 = 2 ** -27;
+  const d4Ring: Position[] = [
+    [0, 0],
+    [1 + e27, 1],
+    [3, 0],
+    [3, 3],
+    [2, 1],
+    [4, 1],
+    [2 + 3 * e27, 2 + e27],
+    [0, 0],
+  ];
+  const sp4 = simplepolygon({
+    type: "Feature",
+    properties: {},
+    geometry: { type: "Polygon", coordinates: [d4Ring] },
+  });
+  t.deepEquals(
+    sp4.features.map((f) => [
+      f.properties?.parent,
+      f.properties?.winding,
+      f.properties?.netWinding,
+    ]),
+    [
+      [-1, 1, 1],
+      [0, 1, 2],
+    ],
+    "Defect 4 (CCW Shewchuk 2^-27): exact orient2dSign preserves winding +1 and netWinding [1, 2]"
+  );
+  const sp4Rev = simplepolygon({
+    type: "Feature",
+    properties: {},
+    geometry: { type: "Polygon", coordinates: [d4Ring.slice().reverse()] },
+  });
+  t.equals(
+    sp4Rev.features[0].properties?.winding,
+    -1,
+    "Defect 4 (CW Shewchuk 2^-27): exact orient2dSign preserves winding -1"
+  );
+
+  // Defect 5: Iterative GeometryCollection validation/visitation with cycle detection
+  const directCycle: { type: "GeometryCollection"; geometries: unknown[] } = {
+    type: "GeometryCollection",
+    geometries: [],
+  };
+  directCycle.geometries.push(directCycle);
+  t.throws(
+    () => unkinkPolygon(directCycle as unknown as Polygon),
+    /Circular reference detected in GeometryCollection/,
+    "Defect 5: direct cyclic GeometryCollection throws clean Error (no stack overflow)"
+  );
+
+  const cycleA: { type: "GeometryCollection"; geometries: unknown[] } = {
+    type: "GeometryCollection",
+    geometries: [],
+  };
+  const cycleB: { type: "GeometryCollection"; geometries: unknown[] } = {
+    type: "GeometryCollection",
+    geometries: [cycleA],
+  };
+  cycleA.geometries.push(cycleB);
+  t.throws(
+    () =>
+      unkinkPolygon({
+        type: "Feature",
+        properties: {},
+        geometry: cycleA,
+      } as unknown as Feature<Polygon>),
+    /Circular reference detected in GeometryCollection/,
+    "Defect 5: indirect 2-cycle GeometryCollection inside Feature throws clean Error"
+  );
+
+  let deepGc: Record<string, unknown> = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [2, 0],
+        [0, 2],
+        [2, 2],
+        [0, 0],
+      ],
+    ],
+  };
+  for (let i = 0; i < 5000; i++) {
+    deepGc = { type: "GeometryCollection", geometries: [deepGc] };
+  }
+  t.equals(
+    unkinkPolygon(deepGc as unknown as Polygon).features.length,
+    2,
+    "Defect 5: 5000-deep nested GeometryCollection succeeds iteratively"
+  );
+
+  const sharedGc = {
+    type: "GeometryCollection",
+    geometries: [
+      {
+        type: "Polygon",
+        coordinates: [
+          [
+            [0, 0],
+            [2, 0],
+            [0, 2],
+            [2, 2],
+            [0, 0],
+          ],
+        ],
+      },
+    ],
+  };
+  const dagGc = {
+    type: "GeometryCollection",
+    geometries: [sharedGc, sharedGc],
+  };
+  t.equals(
+    unkinkPolygon(dagGc as unknown as Polygon).features.length,
+    4,
+    "Defect 5: non-cyclic diamond DAG GeometryCollection visits both branches cleanly"
+  );
+
+  t.end();
+});

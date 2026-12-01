@@ -10,6 +10,13 @@ import { featureEach } from "@turf/meta";
 import { polygon, featureCollection } from "@turf/helpers";
 import { simplepolygon } from "./lib/simplepolygon.js";
 
+type ValidateFrame =
+  | { kind: "enter"; geom: unknown; allowNull: boolean }
+  | { kind: "exit"; gc: object };
+
+type VisitFrame =
+  { kind: "enter"; geom: Geometry | null } | { kind: "exit"; gc: object };
+
 /**
  * Takes a kinked polygon and returns a feature collection of polygons that have
  * no kinks.
@@ -52,26 +59,8 @@ function isRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === "object" && val !== null && !Array.isArray(val);
 }
 
-function validateGeometry(geom: unknown, allowNull: boolean): void {
-  if (geom === null) {
-    if (allowNull) return;
-    throw new Error("Invalid GeoJSON geometry");
-  }
-  if (!isRecord(geom)) {
-    throw new Error("Invalid GeoJSON geometry");
-  }
+function validateLeafGeometry(geom: Record<string, unknown>): void {
   switch (geom.type) {
-    case "GeometryCollection": {
-      if (!Array.isArray(geom.geometries)) {
-        throw new Error(
-          "Invalid GeometryCollection: geometries must be an array"
-        );
-      }
-      for (let i = 0; i < geom.geometries.length; i++) {
-        validateGeometry(geom.geometries[i], false);
-      }
-      return;
-    }
     case "Polygon": {
       if (!Array.isArray(geom.coordinates)) {
         throw new Error("Invalid Polygon: coordinates must be an array");
@@ -107,6 +96,70 @@ function validateGeometry(geom: unknown, allowNull: boolean): void {
   }
 }
 
+function validateGeometry(
+  rootGeom: unknown,
+  allowNull: boolean,
+  validatedGCs: Set<object>
+): void {
+  if (rootGeom === null) {
+    if (allowNull) return;
+    throw new Error("Invalid GeoJSON geometry");
+  }
+  if (!isRecord(rootGeom)) {
+    throw new Error("Invalid GeoJSON geometry");
+  }
+  if (rootGeom.type !== "GeometryCollection") {
+    validateLeafGeometry(rootGeom);
+    return;
+  }
+  if (validatedGCs.has(rootGeom)) return;
+
+  const ancestors = new Set<object>();
+  const stack: ValidateFrame[] = [
+    { kind: "enter", geom: rootGeom, allowNull: false },
+  ];
+
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (!frame) break;
+    if (frame.kind === "exit") {
+      ancestors.delete(frame.gc);
+      validatedGCs.add(frame.gc);
+      continue;
+    }
+
+    const geom = frame.geom;
+    if (geom === null) {
+      if (frame.allowNull) continue;
+      throw new Error("Invalid GeoJSON geometry");
+    }
+    if (!isRecord(geom)) {
+      throw new Error("Invalid GeoJSON geometry");
+    }
+    if (geom.type === "GeometryCollection") {
+      if (ancestors.has(geom)) {
+        throw new Error("Circular reference detected in GeometryCollection");
+      }
+      if (validatedGCs.has(geom)) {
+        continue;
+      }
+      const geometries = geom.geometries;
+      if (!Array.isArray(geometries)) {
+        throw new Error(
+          "Invalid GeometryCollection: geometries must be an array"
+        );
+      }
+      ancestors.add(geom);
+      stack.push({ kind: "exit", gc: geom });
+      for (let i = geometries.length - 1; i >= 0; i--) {
+        stack.push({ kind: "enter", geom: geometries[i], allowNull: false });
+      }
+      continue;
+    }
+    validateLeafGeometry(geom);
+  }
+}
+
 function validateGeoJSON(geojson: unknown): void {
   if (geojson === null || geojson === undefined) {
     throw new Error("geojson is required");
@@ -114,6 +167,7 @@ function validateGeoJSON(geojson: unknown): void {
   if (!isRecord(geojson)) {
     throw new Error("geojson must be a GeoJSON object");
   }
+  const validatedGCs = new Set<object>();
   if (geojson.type === "FeatureCollection") {
     if (!Array.isArray(geojson.features)) {
       throw new Error("Invalid FeatureCollection: features must be an array");
@@ -123,36 +177,72 @@ function validateGeoJSON(geojson: unknown): void {
       if (!isRecord(feat) || feat.type !== "Feature") {
         throw new Error("Invalid FeatureCollection: invalid Feature element");
       }
-      validateGeometry(feat.geometry, true);
+      validateGeometry(feat.geometry, true, validatedGCs);
     }
     return;
   }
   if (geojson.type === "Feature") {
-    validateGeometry(geojson.geometry, true);
+    validateGeometry(geojson.geometry, true, validatedGCs);
     return;
   }
-  validateGeometry(geojson, false);
+  validateGeometry(geojson, false, validatedGCs);
 }
 
 function visitGeometry(
-  geom: Geometry | null,
+  rootGeom: Geometry | null,
   props: GeoJsonProperties,
   callback: (polyGeom: Polygon, props: GeoJsonProperties) => void
 ): void {
-  if (geom === null) return;
-  if (geom.type === "GeometryCollection") {
-    for (let i = 0; i < geom.geometries.length; i++) {
-      visitGeometry(geom.geometries[i], props, callback);
+  if (rootGeom === null) return;
+  if (rootGeom.type === "Polygon") {
+    callback(rootGeom, props);
+    return;
+  }
+  if (rootGeom.type === "MultiPolygon") {
+    for (let i = 0; i < rootGeom.coordinates.length; i++) {
+      callback(
+        { type: "Polygon", coordinates: rootGeom.coordinates[i] },
+        props
+      );
     }
     return;
   }
-  if (geom.type === "Polygon") {
-    callback(geom, props);
+  if (rootGeom.type !== "GeometryCollection") {
     return;
   }
-  if (geom.type === "MultiPolygon") {
-    for (let i = 0; i < geom.coordinates.length; i++) {
-      callback({ type: "Polygon", coordinates: geom.coordinates[i] }, props);
+
+  const ancestors = new Set<object>();
+  const stack: VisitFrame[] = [{ kind: "enter", geom: rootGeom }];
+
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (!frame) break;
+    if (frame.kind === "exit") {
+      ancestors.delete(frame.gc);
+      continue;
+    }
+
+    const geom = frame.geom;
+    if (geom === null) continue;
+    if (geom.type === "GeometryCollection") {
+      if (ancestors.has(geom)) {
+        throw new Error("Circular reference detected in GeometryCollection");
+      }
+      ancestors.add(geom);
+      stack.push({ kind: "exit", gc: geom });
+      for (let i = geom.geometries.length - 1; i >= 0; i--) {
+        stack.push({ kind: "enter", geom: geom.geometries[i] });
+      }
+      continue;
+    }
+    if (geom.type === "Polygon") {
+      callback(geom, props);
+      continue;
+    }
+    if (geom.type === "MultiPolygon") {
+      for (let i = 0; i < geom.coordinates.length; i++) {
+        callback({ type: "Polygon", coordinates: geom.coordinates[i] }, props);
+      }
     }
   }
 }

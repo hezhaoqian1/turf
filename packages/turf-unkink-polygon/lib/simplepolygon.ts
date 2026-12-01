@@ -33,10 +33,16 @@ type SplitPoint = {
   coord: Position;
 };
 
+type PlanarSplit = {
+  param: number;
+  coord: Position;
+  otherEdge: number;
+};
+
 type PlanarEdge = {
   start: Position;
   end: Position;
-  splits: SplitPoint[];
+  splits: PlanarSplit[];
 };
 
 type DcelFace = {
@@ -204,6 +210,17 @@ export function simplepolygon(
     numvertices += workingRings[i].length - 1;
   }
 
+  // When a multi-ring polygon has crossings and contains a nested interior ring
+  // or combines intra-ring self-crossings with cross-ring crossings, route
+  // deterministically to general planar DCEL extraction rather than relying on
+  // float64 isects() drift to trigger fallback.
+  if (
+    numRings > 1 &&
+    hasContainedRingNeedingDcel(workingRings, selfIsectsData)
+  ) {
+    return planarArrangeFallback(workingRings, clonedRings);
+  }
+
   // Check whether all crossings form a clean pairwise 2-edge graph.
   // Otherwise (triple/multi-way crossings, vertex crossings, 1-ULP unpaired crossings,
   // or cross-ring T-junctions combined with crossings), use general planar DCEL extraction.
@@ -351,17 +368,16 @@ export function simplepolygon(
     const prevCoord = isectList[isectBeforeLeftIsect].coord;
     const leftCoord = isectList[leftIsect].coord;
     const afterCoord = isectList[isectAfterLeftIsect].coord;
-    const crossLeft =
-      (leftCoord[0] - prevCoord[0]) * (afterCoord[1] - prevCoord[1]) -
-      (leftCoord[1] - prevCoord[1]) * (afterCoord[0] - prevCoord[0]);
+    const crossLeft = orient2dSign(
+      leftCoord[0],
+      leftCoord[1],
+      afterCoord[0],
+      afterCoord[1],
+      prevCoord[0],
+      prevCoord[1]
+    );
     const windingAtIsect =
-      crossLeft !== 0
-        ? crossLeft > 0
-          ? 1
-          : -1
-        : afterCoord[1] < leftCoord[1]
-          ? 1
-          : -1;
+      crossLeft !== 0 ? crossLeft : afterCoord[1] < leftCoord[1] ? 1 : -1;
 
     queue.push({ isect: leftIsect, parent: -1, winding: windingAtIsect });
   }
@@ -1080,6 +1096,159 @@ function ringStraddlesRing(ringA: Position[], ringB: Position[]): boolean {
   return false;
 }
 
+function canonicalRingPairKey(a: number, b: number): string {
+  return a < b ? `${a}:${b}` : `${b}:${a}`;
+}
+
+function hasContainedRingNeedingDcel(
+  rings: Position[][],
+  selfIsectsData: ReadonlyArray<
+    readonly [
+      number[],
+      number,
+      number,
+      Position,
+      Position,
+      number,
+      number,
+      number,
+      Position,
+      Position,
+      number,
+      boolean,
+    ]
+  >
+): boolean {
+  const n = rings.length;
+  if (n < 2) return false;
+
+  const crossRingPairs = new Set<string>();
+  const ringSelfCrosses = new Uint8Array(n);
+  let hasSelfCrossingRing = false;
+  for (let i = 0; i < selfIsectsData.length; i++) {
+    const r0 = selfIsectsData[i][1];
+    const r1 = selfIsectsData[i][6];
+    if (r0 === r1) {
+      ringSelfCrosses[r0] = 1;
+      hasSelfCrossingRing = true;
+    } else {
+      crossRingPairs.add(canonicalRingPairKey(r0, r1));
+    }
+  }
+
+  // Self-intersecting ring combined with cross-ring crossings (e.g. figure-8
+  // outer with a waist-straddling hole) must always use planar DCEL extraction.
+  if (hasSelfCrossingRing && crossRingPairs.size > 0) {
+    return true;
+  }
+
+  // Track which ring pairs share at least one vertex coordinate
+  const coordToRings = new Map<string, number[]>();
+  const sharedVertPairs = new Set<string>();
+  for (let r = 0; r < n; r++) {
+    const ring = rings[r];
+    for (let j = 0; j < ring.length - 1; j++) {
+      const key = coordKey2D(ring[j][0], ring[j][1]);
+      const list = coordToRings.get(key);
+      if (!list) {
+        coordToRings.set(key, [r]);
+      } else if (list[list.length - 1] !== r) {
+        for (let k = 0; k < list.length; k++) {
+          sharedVertPairs.add(canonicalRingPairKey(list[k], r));
+        }
+        list.push(r);
+      }
+    }
+  }
+
+  const boxes = new Array<{
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+    idx: number;
+  }>(n);
+  for (let i = 0; i < n; i++) {
+    const bb = ringBBox(rings[i]);
+    boxes[i] = {
+      minX: bb.minX,
+      minY: bb.minY,
+      maxX: bb.maxX,
+      maxY: bb.maxY,
+      idx: i,
+    };
+  }
+  const tree =
+    n > 8
+      ? new rbush<{
+          minX: number;
+          minY: number;
+          maxX: number;
+          maxY: number;
+          idx: number;
+        }>()
+      : null;
+  if (tree !== null) {
+    tree.load(boxes);
+  }
+
+  for (let a = 0; a < n; a++) {
+    const ringA = rings[a];
+    const pt = findInteriorPointOfSingleRing(ringA);
+    const probePts: Position[] = [];
+    const wnAtPt = pt !== null ? pointWindingNumber(pt[0], pt[1], ringA) : 0;
+    if (pt !== null) {
+      probePts.push(pt);
+    } else {
+      for (let v = 0; v < ringA.length - 1; v++) {
+        probePts.push(ringA[v]);
+      }
+    }
+    for (let pIdx = 0; pIdx < probePts.length; pIdx++) {
+      const p = probePts[pIdx];
+      const candidates =
+        tree !== null
+          ? tree.search({
+              minX: p[0],
+              minY: p[1],
+              maxX: p[0],
+              maxY: p[1],
+            })
+          : boxes;
+      for (let c = 0; c < candidates.length; c++) {
+        const cand = candidates[c];
+        const b = cand.idx;
+        if (b === a) continue;
+        if (
+          p[0] < cand.minX ||
+          p[0] > cand.maxX ||
+          p[1] < cand.minY ||
+          p[1] > cand.maxY
+        ) {
+          continue;
+        }
+        const pairKey = canonicalRingPairKey(a, b);
+        if (crossRingPairs.has(pairKey)) continue;
+        if (isPointOnRingBoundary(p[0], p[1], rings[b])) continue;
+        const wnB = pointWindingNumber(p[0], p[1], rings[b]);
+        if (wnB === 0) continue;
+
+        if (!sharedVertPairs.has(pairKey)) {
+          return true;
+        }
+        if (
+          ringSelfCrosses[a] ||
+          ringStraddlesRing(ringA, rings[b]) ||
+          (wnAtPt !== 0 && wnAtPt * wnB > 0)
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function hasNestedWorkingRings(rings: Position[][]): boolean {
   const n = rings.length;
   if (n < 2) return false;
@@ -1622,13 +1791,13 @@ function planarArrangeFallback(
     }
   }
 
-  // Compute adaptive snap tolerance strictly for merging 1-ULP near-concurrent
-  // computed crossing vertices without collapsing original geometry features.
+  // Compute adaptive snap tolerance strictly at ULP-level concurrency noise
+  // so genuine multi-way crossings merge without collapsing thin slots/holes.
   let minX = Infinity;
   let maxX = -Infinity;
   let minY = Infinity;
   let maxY = -Infinity;
-  let maxAbs = 1;
+  let maxAbs = 0;
   for (let i = 0; i < segments.length; i++) {
     const a = segments[i][0];
     const b = segments[i][1];
@@ -1645,8 +1814,8 @@ function planarArrangeFallback(
     if (aa > maxAbs) maxAbs = aa;
     if (ba > maxAbs) maxAbs = ba;
   }
-  const span = Math.max(maxX - minX, maxY - minY, 1e-12);
-  const snapTol = Math.min(span * 1e-7, Math.max(maxAbs * 1e-13, 1e-14));
+  const span = Math.max(maxX - minX, maxY - minY, 0);
+  const snapTol = Math.min(span * 1e-6, 4 * Number.EPSILON * maxAbs);
 
   // Iteratively split segments at all crossings, T-junctions, and collinear overlaps
   const verts: Position[] = [];
@@ -1670,6 +1839,7 @@ function planarArrangeFallback(
 
     const tree = new rbush<EdgeBox>();
     tree.load(items);
+    const crossedPairs = new Set<string>();
     let foundSplit = false;
 
     for (let a = 0; a < edges.length; a++) {
@@ -1687,22 +1857,38 @@ function planarArrangeFallback(
 
         let touchedEndpointOrTJunc = false;
         if (isPointStrictlyOnSegment(b0, a0, a1)) {
-          edgeA.splits.push({ param: segmentParam(b0, a0, a1), coord: b0 });
+          edgeA.splits.push({
+            param: segmentParam(b0, a0, a1),
+            coord: b0,
+            otherEdge: -1,
+          });
           foundSplit = true;
           touchedEndpointOrTJunc = true;
         }
         if (isPointStrictlyOnSegment(b1, a0, a1)) {
-          edgeA.splits.push({ param: segmentParam(b1, a0, a1), coord: b1 });
+          edgeA.splits.push({
+            param: segmentParam(b1, a0, a1),
+            coord: b1,
+            otherEdge: -1,
+          });
           foundSplit = true;
           touchedEndpointOrTJunc = true;
         }
         if (isPointStrictlyOnSegment(a0, b0, b1)) {
-          edgeB.splits.push({ param: segmentParam(a0, b0, b1), coord: a0 });
+          edgeB.splits.push({
+            param: segmentParam(a0, b0, b1),
+            coord: a0,
+            otherEdge: -1,
+          });
           foundSplit = true;
           touchedEndpointOrTJunc = true;
         }
         if (isPointStrictlyOnSegment(a1, b0, b1)) {
-          edgeB.splits.push({ param: segmentParam(a1, b0, b1), coord: a1 });
+          edgeB.splits.push({
+            param: segmentParam(a1, b0, b1),
+            coord: a1,
+            otherEdge: -1,
+          });
           foundSplit = true;
           touchedEndpointOrTJunc = true;
         }
@@ -1713,6 +1899,9 @@ function planarArrangeFallback(
           sameXY(a1, b0) ||
           sameXY(a1, b1)
         ) {
+          if (touchedEndpointOrTJunc) {
+            crossedPairs.add(`${a}:${b}`);
+          }
           continue;
         }
 
@@ -1756,17 +1945,22 @@ function planarArrangeFallback(
         } else {
           pt = [axAtT === 0 ? 0 : axAtT, ayAtT === 0 ? 0 : ayAtT];
         }
-        edgeA.splits.push({ param: t, coord: pt });
-        edgeB.splits.push({ param: u, coord: pt });
+        crossedPairs.add(`${a}:${b}`);
+        edgeA.splits.push({ param: t, coord: pt, otherEdge: b });
+        edgeB.splits.push({ param: u, coord: pt, otherEdge: a });
         foundSplit = true;
       }
     }
 
     // Rebuild vertex table and elementary undirected segments.
-    // Original input vertices merge strictly by exact coordinate equality;
-    // only computed crossing vertices may snap within snapTol.
+    // Segment endpoints merge strictly by exact coordinate equality; computed
+    // crossing vertices may snap within snapTol ONLY to an endpoint of one of
+    // the two crossing edges or to a mutually concurrent crossing vertex.
     verts.length = 0;
+    const vertEdges: number[][] = [];
+    const vertIsEndpoint: boolean[] = [];
     const exactVertMap = new Map<string, number>();
+    const pairVertId = new Map<string, number>();
     const vertTree = new rbush<{
       minX: number;
       minY: number;
@@ -1779,11 +1973,29 @@ function planarArrangeFallback(
     undirectedEdges = [];
     let mergedVert = false;
 
-    const registerExactVert = (px: number, py: number, key: string): number => {
+    const addVertEdge = (id: number, edgeIdx: number): void => {
+      const list = vertEdges[id];
+      for (let k = 0; k < list.length; k++) {
+        if (list[k] === edgeIdx) return;
+      }
+      list.push(edgeIdx);
+    };
+
+    const registerExactVert = (
+      px: number,
+      py: number,
+      key: string,
+      isEndpoint: boolean
+    ): number => {
       const existing = exactVertMap.get(key);
-      if (existing !== undefined) return existing;
+      if (existing !== undefined) {
+        if (isEndpoint) vertIsEndpoint[existing] = true;
+        return existing;
+      }
       const id = verts.length;
       verts.push([px, py]);
+      vertEdges.push([]);
+      vertIsEndpoint.push(isEndpoint);
       exactVertMap.set(key, id);
       vertTree.insert({ minX: px, minY: py, maxX: px, maxY: py, id });
       return id;
@@ -1793,63 +2005,120 @@ function planarArrangeFallback(
       const edge = edges[i];
       const sx = edge.start[0] === 0 ? 0 : edge.start[0];
       const sy = edge.start[1] === 0 ? 0 : edge.start[1];
-      const sk = coordKey2D(sx, sy);
-      if (origVertKeys.has(sk)) {
-        registerExactVert(sx, sy, sk);
-      }
+      const sId = registerExactVert(sx, sy, coordKey2D(sx, sy), true);
+      addVertEdge(sId, i);
       const ex = edge.end[0] === 0 ? 0 : edge.end[0];
       const ey = edge.end[1] === 0 ? 0 : edge.end[1];
-      const ek = coordKey2D(ex, ey);
-      if (origVertKeys.has(ek)) {
-        registerExactVert(ex, ey, ek);
-      }
+      const eId = registerExactVert(ex, ey, coordKey2D(ex, ey), true);
+      addVertEdge(eId, i);
       for (let s = 0; s < edge.splits.length; s++) {
-        const sc = edge.splits[s].coord;
-        const cx = sc[0] === 0 ? 0 : sc[0];
-        const cy = sc[1] === 0 ? 0 : sc[1];
+        const sp = edge.splits[s];
+        const cx = sp.coord[0] === 0 ? 0 : sp.coord[0];
+        const cy = sp.coord[1] === 0 ? 0 : sp.coord[1];
         const ck = coordKey2D(cx, cy);
-        if (origVertKeys.has(ck)) {
-          registerExactVert(cx, cy, ck);
+        if (sp.otherEdge === -1 || origVertKeys.has(ck)) {
+          const cId = registerExactVert(cx, cy, ck, true);
+          addVertEdge(cId, i);
         }
       }
     }
 
-    const getVertId = (p: Position): number => {
+    const canSnapCrossingToVert = (
+      nid: number,
+      edgeA: number,
+      edgeB: number
+    ): boolean => {
+      const inc = vertEdges[nid];
+      if (vertIsEndpoint[nid]) {
+        for (let k = 0; k < inc.length; k++) {
+          if (inc[k] === edgeA || inc[k] === edgeB) return true;
+        }
+        return false;
+      }
+      for (let k = 0; k < inc.length; k++) {
+        const e = inc[k];
+        if (e === edgeA || e === edgeB) continue;
+        const kA = e < edgeA ? `${e}:${edgeA}` : `${edgeA}:${e}`;
+        const kB = e < edgeB ? `${e}:${edgeB}` : `${edgeB}:${e}`;
+        if (!crossedPairs.has(kA) || !crossedPairs.has(kB)) {
+          return false;
+        }
+      }
+      return inc.length > 0;
+    };
+
+    const getExactVertId = (p: Position): number => {
+      const px = p[0] === 0 ? 0 : p[0];
+      const py = p[1] === 0 ? 0 : p[1];
+      return registerExactVert(px, py, coordKey2D(px, py), true);
+    };
+
+    const getCrossingVertId = (
+      p: Position,
+      edgeA: number,
+      edgeB: number
+    ): number => {
+      const pKey = edgeA < edgeB ? `${edgeA}:${edgeB}` : `${edgeB}:${edgeA}`;
+      const cached = pairVertId.get(pKey);
+      if (cached !== undefined) return cached;
+
       const px = p[0] === 0 ? 0 : p[0];
       const py = p[1] === 0 ? 0 : p[1];
       const key = coordKey2D(px, py);
       const exact = exactVertMap.get(key);
-      if (exact !== undefined) return exact;
+      if (exact !== undefined) {
+        addVertEdge(exact, edgeA);
+        addVertEdge(exact, edgeB);
+        pairVertId.set(pKey, exact);
+        return exact;
+      }
       if (origVertKeys.has(key)) {
-        return registerExactVert(px, py, key);
+        const id = registerExactVert(px, py, key, true);
+        addVertEdge(id, edgeA);
+        addVertEdge(id, edgeB);
+        pairVertId.set(pKey, id);
+        return id;
       }
-      const near = vertTree.search({
-        minX: px - snapTol,
-        minY: py - snapTol,
-        maxX: px + snapTol,
-        maxY: py + snapTol,
-      });
-      if (near.length > 0) {
-        let bestId = -1;
-        let bestDist = Infinity;
-        for (let k = 0; k < near.length; k++) {
-          const nid = near[k].id;
-          const dx = verts[nid][0] - px;
-          const dy = verts[nid][1] - py;
-          const dist = Math.hypot(dx, dy);
-          if (dist <= snapTol && dist < bestDist) {
-            bestDist = dist;
-            bestId = nid;
+      if (snapTol > 0) {
+        const near = vertTree.search({
+          minX: px - snapTol,
+          minY: py - snapTol,
+          maxX: px + snapTol,
+          maxY: py + snapTol,
+        });
+        if (near.length > 0) {
+          let bestId = -1;
+          let bestDist = Infinity;
+          for (let k = 0; k < near.length; k++) {
+            const nid = near[k].id;
+            const dx = verts[nid][0] - px;
+            const dy = verts[nid][1] - py;
+            const dist = Math.hypot(dx, dy);
+            if (
+              dist <= snapTol &&
+              dist < bestDist &&
+              canSnapCrossingToVert(nid, edgeA, edgeB)
+            ) {
+              bestDist = dist;
+              bestId = nid;
+            }
+          }
+          if (bestId !== -1) {
+            addVertEdge(bestId, edgeA);
+            addVertEdge(bestId, edgeB);
+            pairVertId.set(pKey, bestId);
+            if (bestDist > 0) {
+              mergedVert = true;
+            }
+            return bestId;
           }
         }
-        if (bestId !== -1) {
-          if (bestDist > 0) {
-            mergedVert = true;
-          }
-          return bestId;
-        }
       }
-      return registerExactVert(px, py, key);
+      const id = registerExactVert(px, py, key, false);
+      addVertEdge(id, edgeA);
+      addVertEdge(id, edgeB);
+      pairVertId.set(pKey, id);
+      return id;
     };
 
     for (let i = 0; i < edges.length; i++) {
@@ -1859,9 +2128,13 @@ function planarArrangeFallback(
           return x.param - y.param;
         });
       }
-      let prevId = getVertId(edge.start);
+      let prevId = getExactVertId(edge.start);
       for (let s = 0; s < edge.splits.length; s++) {
-        const curId = getVertId(edge.splits[s].coord);
+        const sp = edge.splits[s];
+        const curId =
+          sp.otherEdge === -1
+            ? getExactVertId(sp.coord)
+            : getCrossingVertId(sp.coord, i, sp.otherEdge);
         if (curId !== prevId) {
           const lo = prevId < curId ? prevId : curId;
           const hi = prevId < curId ? curId : prevId;
@@ -1874,7 +2147,7 @@ function planarArrangeFallback(
           prevId = curId;
         }
       }
-      const endId = getVertId(edge.end);
+      const endId = getExactVertId(edge.end);
       if (endId !== prevId) {
         const lo = prevId < endId ? prevId : endId;
         const hi = prevId < endId ? endId : prevId;
@@ -2205,9 +2478,9 @@ function planarArrangeFallback(
     const numOrig = origRings.length;
     faceWns = new Array(faces.length);
     const hasInsideOuter = new Uint8Array(numOrig);
-    const hasOutsideOuter = new Uint8Array(numOrig);
     const ringHasPosWn = new Uint8Array(numOrig);
     const ringHasNegWn = new Uint8Array(numOrig);
+    const ringCoveredArea = new Float64Array(numOrig);
     const repFace = new Int32Array(numOrig);
     repFace.fill(-1);
 
@@ -2217,6 +2490,11 @@ function planarArrangeFallback(
         faceWns[i] = [];
         continue;
       }
+      let fArea = faces[i].outerArea;
+      for (let h = 0; h < faces[i].holes.length; h++) {
+        fArea -= Math.abs(signedAreaOfRing(faces[i].holes[h]));
+      }
+      if (fArea < 0) fArea = 0;
       const row = new Array<number>(numOrig);
       const wn0 = faceWn0[i];
       row[0] = wn0;
@@ -2224,11 +2502,10 @@ function planarArrangeFallback(
         const wnr = pointWindingNumber(pt[0], pt[1], origRings[r]);
         row[r] = wnr;
         if (wnr !== 0) {
+          ringCoveredArea[r] += fArea;
           if (wn0 !== 0) {
             hasInsideOuter[r] = 1;
             if (repFace[r] === -1) repFace[r] = i;
-          } else {
-            hasOutsideOuter[r] = 1;
           }
           if (wnr > 0) ringHasPosWn[r] = 1;
           else ringHasNegWn[r] = 1;
@@ -2237,28 +2514,29 @@ function planarArrangeFallback(
       faceWns[i] = row;
     }
 
-    const contained: number[] = [];
-    const ringAbsAreas = new Float64Array(numOrig);
+    // Collect every interior/overlapping ring intersecting origRings[0]
+    // (regardless of sibling self-intersections or waist-straddling overhang)
+    // and classify top-level rings by containment so outer shell occupancy is
+    // normalized independently of sibling hole defects.
+    const overlapping: number[] = [];
     for (let r = 1; r < numOrig; r++) {
-      if (hasInsideOuter[r] && !hasOutsideOuter[r]) {
-        contained.push(r);
-        ringAbsAreas[r] = Math.abs(signedAreaOfRing(origRings[r]));
+      if (hasInsideOuter[r]) {
+        overlapping.push(r);
       }
     }
 
     let hasCwTopHole = false;
     let hasCcwTopHole = false;
-    let hasMixedTopHole = false;
-    for (let ci = 0; ci < contained.length; ci++) {
-      const r = contained[ci];
+    for (let ci = 0; ci < overlapping.length; ci++) {
+      const r = overlapping[ci];
       const rf = repFace[r];
       let enclosedByOther = false;
-      for (let cj = 0; cj < contained.length; cj++) {
-        const r2 = contained[cj];
+      for (let cj = 0; cj < overlapping.length; cj++) {
+        const r2 = overlapping[cj];
         if (r2 === r) continue;
         if (
-          ringAbsAreas[r2] < ringAbsAreas[r] ||
-          (ringAbsAreas[r2] === ringAbsAreas[r] && r2 > r)
+          ringCoveredArea[r2] < ringCoveredArea[r] ||
+          (ringCoveredArea[r2] === ringCoveredArea[r] && r2 > r)
         ) {
           continue;
         }
@@ -2284,17 +2562,15 @@ function planarArrangeFallback(
           hasCwTopHole = true;
         } else if (ringHasPosWn[r] && !ringHasNegWn[r]) {
           hasCcwTopHole = true;
-        } else {
-          hasMixedTopHole = true;
         }
       }
     }
 
-    if (!hasMixedTopHole) {
-      if (hasCwTopHole && !hasCcwTopHole) {
-        outerSign = 1;
-      } else if (hasCcwTopHole && !hasCwTopHole) {
+    if (overlapping.length > 0) {
+      if (hasCcwTopHole && !hasCwTopHole) {
         outerSign = -1;
+      } else {
+        outerSign = 1;
       }
     }
   }
@@ -2583,9 +2859,14 @@ function isConvex(pts: Position[], righthanded?: boolean) {
   if (typeof righthanded === "undefined") righthanded = true;
   if (pts.length !== 3)
     throw new Error("This function requires an array of three points [x,y]");
-  const d =
-    (pts[1][0] - pts[0][0]) * (pts[2][1] - pts[0][1]) -
-    (pts[1][1] - pts[0][1]) * (pts[2][0] - pts[0][0]);
+  const d = orient2dSign(
+    pts[1][0],
+    pts[1][1],
+    pts[2][0],
+    pts[2][1],
+    pts[0][0],
+    pts[0][1]
+  );
   return d >= 0 === righthanded;
 }
 
