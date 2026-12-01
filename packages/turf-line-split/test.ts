@@ -9,7 +9,10 @@ import {
   point,
   lineString,
   multiPoint,
+  multiLineString,
   polygon,
+  multiPolygon,
+  feature,
   featureCollection,
   round,
 } from "@turf/helpers";
@@ -24,6 +27,7 @@ import type {
   MultiPolygon,
   Point,
   Polygon,
+  Position,
 } from "geojson";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -332,6 +336,991 @@ test("lineSplit - wavy lines - issue #2288", (t) => {
   const split = lineSplit(line, splitter);
 
   t.equal(split.features.length, 3, "Line split into 3 pieces");
+  t.end();
+});
+
+test("turf-line-split -- planar distance at high latitude (LSP-A1)", (t) => {
+  const northLine = lineString([
+    [0, 60],
+    [60, 60],
+    [30, 59],
+  ]);
+  const northSplitter = lineString([
+    [30, 59.5],
+    [30, 60.5],
+  ]);
+  const northSplit = lineSplit(northLine, northSplitter);
+  t.deepEqual(
+    northSplit.features.map((f) => f.geometry.coordinates),
+    [
+      [
+        [0, 60],
+        [30, 60],
+      ],
+      [
+        [30, 60],
+        [60, 60],
+        [30, 59],
+      ],
+    ],
+    "splits long high-latitude E-W segment rather than nearby return segment"
+  );
+
+  const southLine = lineString([
+    [0, -60],
+    [60, -60],
+    [30, -59],
+  ]);
+  const southSplitter = lineString([
+    [30, -60.5],
+    [30, -59.5],
+  ]);
+  const southSplit = lineSplit(southLine, southSplitter);
+  t.deepEqual(
+    southSplit.features.map((f) => f.geometry.coordinates),
+    [
+      [
+        [0, -60],
+        [30, -60],
+      ],
+      [
+        [30, -60],
+        [60, -60],
+        [30, -59],
+      ],
+    ],
+    "splits southern-hemisphere high-latitude E-W segment accurately"
+  );
+  t.end();
+});
+
+test("turf-line-split -- 1-ULP horizontal and vertical intersection tolerance (LSP-A2)", (t) => {
+  const hLine = lineString([
+    [-3.94931, 3.22282],
+    [12.3131, 3.22282],
+  ]);
+  const hSplitter = lineString([
+    [2.39669, 0.51239],
+    [4.22433, 3.57232],
+  ]);
+  t.equal(
+    lineSplit(hLine, hSplitter).features.length,
+    2,
+    "splits horizontal line despite 1-ULP intersection rounding"
+  );
+
+  const vLine = lineString([
+    [3.22282, -3.94931],
+    [3.22282, 12.3131],
+  ]);
+  const vSplitter = lineString([
+    [0.51239, 2.39669],
+    [3.57232, 4.22433],
+  ]);
+  t.equal(
+    lineSplit(vLine, vSplitter).features.length,
+    2,
+    "splits vertical line accurately"
+  );
+
+  let missed = 0;
+  for (let i = 1; i <= 50; i++) {
+    const y = i * 0.1 + 0.03;
+    const sweepLine = lineString([
+      [0, y],
+      [10, y],
+    ]);
+    const sweepSplitter = lineString([
+      [1.1, y - 0.37],
+      [7.9, y + 0.51],
+    ]);
+    if (lineSplit(sweepLine, sweepSplitter).features.length !== 2) {
+      missed++;
+    }
+  }
+  t.equal(missed, 0, "0/50 horizontal sweep misses");
+
+  const offLineRes = lineSplit(
+    lineString([
+      [0, 0],
+      [10, 0],
+    ]),
+    point([5, 1e-6])
+  );
+  t.equal(
+    offLineRes.features.length,
+    1,
+    "off-line Point outside horizontal bbox remains unsplit"
+  );
+  t.end();
+});
+
+test("turf-line-split -- self-intersecting and retracing lines (LSP-A3)", (t) => {
+  const fig8 = lineString([
+    [0, 0],
+    [10, 10],
+    [10, 0],
+    [0, 10],
+  ]);
+  const expectedFig8 = [
+    [
+      [0, 0],
+      [5, 5],
+    ],
+    [
+      [5, 5],
+      [10, 10],
+      [10, 0],
+      [5, 5],
+    ],
+    [
+      [5, 5],
+      [0, 10],
+    ],
+  ];
+  t.deepEqual(
+    lineSplit(
+      fig8,
+      lineString([
+        [5, -2],
+        [5, 12],
+      ])
+    ).features.map((f) => f.geometry.coordinates),
+    expectedFig8,
+    "figure-8 split by LineString at crossing splits both legs"
+  );
+  t.deepEqual(
+    lineSplit(fig8, point([5, 5])).features.map((f) => f.geometry.coordinates),
+    expectedFig8,
+    "figure-8 split by Point at crossing splits both legs"
+  );
+
+  const retracing = lineString([
+    [0, 0],
+    [10, 0],
+    [0, 0],
+  ]);
+  t.deepEqual(
+    lineSplit(
+      retracing,
+      lineString([
+        [5, -2],
+        [5, 2],
+      ])
+    ).features.map((f) => f.geometry.coordinates),
+    [
+      [
+        [0, 0],
+        [5, 0],
+      ],
+      [
+        [5, 0],
+        [10, 0],
+        [5, 0],
+      ],
+      [
+        [5, 0],
+        [0, 0],
+      ],
+    ],
+    "retracing line split by LineString splits both outbound and return legs"
+  );
+  t.equal(
+    lineSplit(
+      retracing,
+      multiPoint([
+        [5, 0],
+        [3, 0],
+      ])
+    ).features.length,
+    5,
+    "retracing line split by MultiPoint splits every matching piece"
+  );
+
+  const selfTouchAtStart = lineString([
+    [0, 0],
+    [10, 0],
+    [0, 0],
+    [0, 10],
+  ]);
+  t.deepEqual(
+    lineSplit(selfTouchAtStart, point([0, 0])).features.map(
+      (f) => f.geometry.coordinates
+    ),
+    [
+      [
+        [0, 0],
+        [10, 0],
+        [0, 0],
+      ],
+      [
+        [0, 0],
+        [0, 10],
+      ],
+    ],
+    "splits interior vertex equal to startPoint without degenerate piece"
+  );
+
+  const closedLoop = lineString([
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [0, 0],
+  ]);
+  t.equal(
+    lineSplit(closedLoop, point([0, 0])).features.length,
+    1,
+    "closed loop split only at seam remains unsplit"
+  );
+  t.end();
+});
+
+test("turf-line-split -- prevent input mutation across splitters and frozen inputs (LSP-A4)", (t) => {
+  const deepFreeze = <T>(obj: T): T => {
+    if (obj && typeof obj === "object") {
+      Object.freeze(obj);
+      for (const value of Object.values(obj as Record<string, unknown>)) {
+        deepFreeze(value);
+      }
+    }
+    return obj;
+  };
+
+  const line1 = lineString(
+    [
+      [0, 0],
+      [10, 0],
+    ],
+    { name: "Main St" },
+    { id: "way-42" }
+  );
+  const before1 = JSON.stringify(line1);
+  const res1 = lineSplit(
+    line1,
+    multiPoint([
+      [5, 5],
+      [5, 0],
+    ])
+  );
+  t.equal(res1.features.length, 2, "splits on second point");
+  t.equal(JSON.stringify(line1), before1, "caller line is not mutated");
+  t.equal(line1.id, "way-42", "caller line.id preserved");
+  t.notOk("bbox" in line1, "caller line has no injected bbox");
+
+  const line2 = lineString(
+    [
+      [0, 0],
+      [10, 0],
+    ],
+    { name: "Side St" },
+    { id: 0 }
+  );
+  const before2 = JSON.stringify(line2);
+  lineSplit(
+    line2,
+    multiPoint([
+      [5, 5],
+      [6, 6],
+    ])
+  );
+  t.equal(
+    JSON.stringify(line2),
+    before2,
+    "unsplit MultiPoint does not mutate caller line"
+  );
+
+  const frozenLine = deepFreeze(
+    lineString(
+      [
+        [0, 0],
+        [10, 0],
+      ],
+      { name: "Frozen" },
+      { id: "frz-1" }
+    )
+  );
+  t.equal(
+    lineSplit(frozenLine, deepFreeze(point([5, 5]))).features.length,
+    1,
+    "frozen line with non-splitting Point does not throw"
+  );
+  t.equal(
+    lineSplit(frozenLine, deepFreeze(point([5, 0]))).features.length,
+    2,
+    "frozen line with splitting Point does not throw"
+  );
+  t.equal(
+    lineSplit(
+      frozenLine,
+      deepFreeze(
+        multiPoint([
+          [5, 5],
+          [5, 0],
+        ])
+      )
+    ).features.length,
+    2,
+    "frozen line with MultiPoint does not throw"
+  );
+  t.equal(
+    lineSplit(
+      frozenLine,
+      deepFreeze(
+        polygon([
+          [
+            [2, -2],
+            [8, -2],
+            [8, 2],
+            [2, 2],
+            [2, -2],
+          ],
+        ])
+      )
+    ).features.length,
+    3,
+    "frozen line with Polygon does not throw"
+  );
+  t.end();
+});
+
+test("turf-line-split -- input validation and bare geometry splitters (LSP-A5)", (t) => {
+  const callRaw = (lineArg: unknown, splitterArg: unknown) =>
+    lineSplit(
+      lineArg as Parameters<typeof lineSplit>[0],
+      splitterArg as Parameters<typeof lineSplit>[1]
+    );
+
+  const bareLine: LineString = {
+    type: "LineString",
+    coordinates: [
+      [0, 0],
+      [10, 0],
+    ],
+  };
+  t.equal(
+    lineSplit(bareLine, { type: "Point", coordinates: [5, 0] }).features.length,
+    2,
+    "bare Point splitter splits bare LineString"
+  );
+  t.equal(
+    lineSplit(bareLine, {
+      type: "MultiPoint",
+      coordinates: [
+        [3, 0],
+        [7, 0],
+      ],
+    }).features.length,
+    3,
+    "bare MultiPoint splitter works"
+  );
+  t.equal(
+    lineSplit(bareLine, {
+      type: "LineString",
+      coordinates: [
+        [5, -1],
+        [5, 1],
+      ],
+    }).features.length,
+    2,
+    "bare LineString splitter works"
+  );
+  t.equal(
+    lineSplit(
+      bareLine,
+      multiLineString([
+        [
+          [3, -1],
+          [3, 1],
+        ],
+        [
+          [7, -1],
+          [7, 1],
+        ],
+      ]).geometry
+    ).features.length,
+    3,
+    "bare MultiLineString splitter works"
+  );
+  t.equal(
+    lineSplit(bareLine, {
+      type: "Polygon",
+      coordinates: [
+        [
+          [2, -1],
+          [8, -1],
+          [8, 1],
+          [2, 1],
+          [2, -1],
+        ],
+      ],
+    }).features.length,
+    3,
+    "bare Polygon splitter works"
+  );
+  t.equal(
+    lineSplit(
+      bareLine,
+      multiPolygon([
+        [
+          [
+            [2, -1],
+            [8, -1],
+            [8, 1],
+            [2, 1],
+            [2, -1],
+          ],
+        ],
+      ]).geometry
+    ).features.length,
+    3,
+    "bare MultiPolygon splitter works"
+  );
+
+  const validLine = lineString([
+    [0, 0],
+    [10, 0],
+  ]);
+  const validPt = point([5, 0]);
+
+  t.throws(
+    () => callRaw(validLine, feature(null)),
+    /splitter geometry is required/,
+    "rejects Feature(null) splitter"
+  );
+  t.throws(
+    () => callRaw(feature(null), validPt),
+    /line must be LineString/,
+    "rejects Feature(null) line"
+  );
+  t.throws(
+    () =>
+      callRaw(validLine, {
+        type: "GeometryCollection",
+        geometries: [],
+      }),
+    /splitter cannot be a GeometryCollection/,
+    "rejects GeometryCollection splitter"
+  );
+  t.throws(
+    () =>
+      callRaw(
+        validLine,
+        feature({
+          type: "GeometryCollection",
+          geometries: [],
+        })
+      ),
+    /splitter cannot be a GeometryCollection/,
+    "rejects Feature<GeometryCollection> splitter"
+  );
+  t.throws(
+    () => callRaw({ type: "LineString", coordinates: [] }, validPt),
+    /at least 2 positions/,
+    "rejects empty LineString cleanly"
+  );
+  t.throws(
+    () => callRaw({ type: "LineString", coordinates: [[5, 0]] }, validPt),
+    /at least 2 positions/,
+    "rejects 1-position LineString"
+  );
+  t.throws(
+    () => callRaw(validLine, { type: "LineString", coordinates: [] }),
+    /at least 2 positions/,
+    "rejects empty LineString splitter"
+  );
+  t.throws(
+    () => callRaw(validLine, { type: "Polygon", coordinates: [] }),
+    /at least one ring/,
+    "rejects empty Polygon splitter"
+  );
+  t.throws(
+    () =>
+      callRaw(validLine, {
+        type: "Polygon",
+        coordinates: [
+          [
+            [0, -1],
+            [5, -1],
+            [5, 1],
+            [0, 1],
+            [0, -1],
+          ],
+          [],
+        ],
+      }),
+    /at least 4 positions/,
+    "rejects empty hole ring in Polygon splitter"
+  );
+  t.throws(
+    () =>
+      callRaw(validLine, {
+        type: "Polygon",
+        coordinates: [
+          [
+            [0, -1],
+            [5, -1],
+            [5, 1],
+            [0, 1],
+          ],
+        ],
+      }),
+    /first and last Position/,
+    "rejects unclosed Polygon ring"
+  );
+  t.throws(
+    () =>
+      callRaw(
+        validLine,
+        lineString([
+          [5, NaN],
+          [5, 1],
+        ])
+      ),
+    /finite numbers/,
+    "rejects NaN in splitter before truncate"
+  );
+  t.throws(
+    () =>
+      callRaw(
+        validLine,
+        lineString([
+          [5, Infinity],
+          [5, 1],
+        ])
+      ),
+    /finite numbers/,
+    "rejects Infinity in splitter before truncate"
+  );
+  t.throws(
+    () =>
+      callRaw(
+        lineString([
+          [0, 0],
+          [NaN, 0],
+          [10, 0],
+        ]),
+        validPt
+      ),
+    /finite numbers/,
+    "rejects NaN in line"
+  );
+  t.throws(
+    () =>
+      callRaw(
+        lineString([
+          [0, 0, NaN],
+          [10, 0, 1],
+        ]),
+        validPt
+      ),
+    /finite numbers/,
+    "rejects non-finite Z coordinate in line"
+  );
+  t.throws(
+    () =>
+      callRaw(
+        validLine,
+        lineString([
+          [5, -1, Infinity],
+          [5, 1, 0],
+        ])
+      ),
+    /finite numbers/,
+    "rejects non-finite Z coordinate in splitter"
+  );
+
+  const sparseLine: Position[] = [];
+  sparseLine[0] = [0, 0];
+  sparseLine[2] = [10, 0];
+  t.throws(
+    () => callRaw({ type: "LineString", coordinates: sparseLine }, validPt),
+    /sparse/,
+    "rejects sparse coordinates in line"
+  );
+  const sparsePos: number[] = [];
+  sparsePos[0] = 5;
+  sparsePos[2] = 0;
+  t.throws(
+    () => callRaw(validLine, { type: "Point", coordinates: sparsePos }),
+    /finite numbers/,
+    "rejects sparse Position in splitter"
+  );
+  t.end();
+});
+
+test("turf-line-split -- preserve cloned properties and isolate coordinates (LSP-A6)", (t) => {
+  const props = { name: "Main St", lanes: 2 };
+  const line = lineString(
+    [
+      [0, 0],
+      [10, 0],
+    ],
+    props
+  );
+
+  const pointSplit = lineSplit(line, point([5, 0])).features;
+  t.equal(pointSplit.length, 2, "point split produces 2 pieces");
+  t.deepEqual(pointSplit[0].properties, props, "piece 0 preserves properties");
+  t.deepEqual(pointSplit[1].properties, props, "piece 1 preserves properties");
+  t.notEqual(pointSplit[0].properties, props, "piece 0 properties cloned");
+  t.notEqual(
+    pointSplit[0].properties,
+    pointSplit[1].properties,
+    "sibling pieces do not alias properties"
+  );
+  t.notEqual(
+    pointSplit[0].geometry.coordinates[0],
+    line.geometry.coordinates[0],
+    "output coordinates do not alias input line"
+  );
+  t.notEqual(
+    pointSplit[0].geometry.coordinates[1],
+    pointSplit[1].geometry.coordinates[0],
+    "adjacent split pieces do not alias shared split coordinate"
+  );
+
+  const multiSplit = lineSplit(
+    line,
+    lineString([
+      [3, -1],
+      [3, 1],
+      [7, 1],
+      [7, -1],
+    ])
+  ).features;
+  t.equal(multiSplit.length, 3, "line splitter produces 3 pieces");
+  for (let i = 0; i < multiSplit.length; i++) {
+    t.deepEqual(
+      multiSplit[i].properties,
+      props,
+      `multiSplit piece ${i} preserves properties`
+    );
+    t.notEqual(
+      multiSplit[i].properties,
+      props,
+      `multiSplit piece ${i} properties cloned`
+    );
+  }
+  t.notEqual(
+    multiSplit[0].properties,
+    multiSplit[1].properties,
+    "multiSplit sibling properties isolated"
+  );
+
+  const nullPropsLine: Feature<LineString> = {
+    type: "Feature",
+    properties: null,
+    geometry: {
+      type: "LineString",
+      coordinates: [
+        [0, 0],
+        [10, 0],
+      ],
+    },
+  };
+  const nullPropsSplit = lineSplit(nullPropsLine, point([5, 0])).features;
+  t.equal(nullPropsSplit.length, 2, "null properties line splits into 2");
+  t.equal(nullPropsSplit[0].properties, null, "piece 0 preserves null props");
+  t.equal(nullPropsSplit[1].properties, null, "piece 1 preserves null props");
+  t.end();
+});
+
+test("turf-line-split -- duplicate vertices and micro-segments near crossing", (t) => {
+  const isMonotoneNoDup = (coords: Position[]) => {
+    for (let i = 0; i < coords.length - 1; i++) {
+      if (coords[i + 1][0] < coords[i][0]) return false;
+      if (
+        coords[i][0] === coords[i + 1][0] &&
+        coords[i][1] === coords[i + 1][1]
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const dupLine = lineString([
+    [0, 0.3],
+    [5, 0.3],
+    [5, 0.3],
+    [10, 0.3],
+  ]);
+  const dupSplitter = lineString([
+    [4.3, -0.4],
+    [5.7, 1.0],
+  ]);
+  t.deepEqual(
+    lineSplit(dupLine, dupSplitter).features.map((f) => f.geometry.coordinates),
+    [
+      [
+        [0, 0.3],
+        [5, 0.3],
+      ],
+      [
+        [5, 0.3],
+        [10, 0.3],
+      ],
+    ],
+    "duplicate interior vertex produces 2 clean pieces"
+  );
+
+  const tripleDupLine = lineString([
+    [0, 0.3],
+    [5, 0.3],
+    [5, 0.3],
+    [5, 0.3],
+    [10, 0.3],
+  ]);
+  t.deepEqual(
+    lineSplit(tripleDupLine, dupSplitter).features.map(
+      (f) => f.geometry.coordinates
+    ),
+    [
+      [
+        [0, 0.3],
+        [5, 0.3],
+      ],
+      [
+        [5, 0.3],
+        [10, 0.3],
+      ],
+    ],
+    "triple duplicate interior vertex produces 2 clean pieces"
+  );
+
+  let horizBad = 0;
+  for (let i = 1; i <= 50; i++) {
+    const y = i * 0.1 + 0.03;
+    const res = lineSplit(
+      lineString([
+        [0, y],
+        [5, y],
+        [5, y],
+        [10, y],
+      ]),
+      lineString([
+        [4.3, y - 0.7],
+        [5.7, y + 0.7],
+      ])
+    ).features;
+    if (
+      res.length !== 2 ||
+      !res.every((f) => isMonotoneNoDup(f.geometry.coordinates))
+    ) {
+      horizBad++;
+    }
+  }
+  t.equal(horizBad, 0, "0/50 horizontal duplicate-vertex sweep failures");
+
+  let diagBad = 0;
+  for (let i = 1; i <= 100; i++) {
+    const mx = Number((1.1 + i * 0.13).toFixed(2));
+    const my = Number((0.3 + i * 0.11).toFixed(2));
+    const res = lineSplit(
+      lineString([
+        [mx - 5, my - 3],
+        [mx, my],
+        [mx, my],
+        [mx + 5, my + 3],
+      ]),
+      lineString([
+        [mx - 0.7, my + 0.9],
+        [mx + 0.7, my - 0.9],
+      ])
+    ).features;
+    if (
+      res.length !== 2 ||
+      !res.every((f) => isMonotoneNoDup(f.geometry.coordinates))
+    ) {
+      diagBad++;
+    }
+  }
+  t.equal(diagBad, 0, "0/100 diagonal duplicate-vertex sweep failures");
+
+  t.equal(
+    lineSplit(
+      lineString([
+        [-3.94931, 3.22282],
+        [4.015580067812009, 3.22282],
+        [4.015580067812009, 3.22282],
+      ]),
+      lineString([
+        [2.39669, 0.51239],
+        [4.22433, 3.57232],
+      ])
+    ).features.length,
+    1,
+    "duplicate endpoint touch stays unsplit"
+  );
+
+  t.equal(
+    lineSplit(
+      lineString([
+        [5, 0.3],
+        [5, 0.3],
+        [0, 0.3],
+      ]),
+      dupSplitter
+    ).features.length,
+    1,
+    "duplicate startpoint touch stays unsplit"
+  );
+
+  const clampedMicro = lineSplit(
+    lineString([
+      [0, 0],
+      [5 - 5e-13, 0],
+      [5 - 1e-13, 0],
+      [10, 0],
+    ]),
+    lineString([
+      [4.3, -0.7],
+      [5.7, 0.7],
+    ])
+  ).features;
+  t.equal(
+    clampedMicro.length,
+    2,
+    "clamped-endpoint micro-segment near crossing produces 2 pieces"
+  );
+  t.ok(
+    clampedMicro.every((f) => isMonotoneNoDup(f.geometry.coordinates)),
+    "clamped-endpoint micro-segment pieces have no backwards fold"
+  );
+
+  const straddlingMicro = lineSplit(
+    lineString([
+      [0, 0],
+      [5 - 5e-13, 0],
+      [5 + 5e-13, 0],
+      [10, 0],
+    ]),
+    lineString([
+      [4.3, -0.7],
+      [5.7, 0.7],
+    ])
+  ).features;
+  t.equal(
+    straddlingMicro.length,
+    2,
+    "straddling micro-segment produces 2 pieces"
+  );
+  t.ok(
+    straddlingMicro.every((f) => isMonotoneNoDup(f.geometry.coordinates)),
+    "straddling micro-segment pieces are forward-monotone"
+  );
+
+  t.equal(
+    lineSplit(
+      lineString([
+        [1e-7 - 5e-13, 1e-7 - 5e-13],
+        [1e-7 - 5e-13, 1e-7 - 5e-13],
+        [10, 10],
+      ]),
+      point([1e-7, 1e-7])
+    ).features.length,
+    1,
+    "near-start Point on duplicate start vertex does not emit degenerate piece"
+  );
+  t.end();
+});
+
+test("turf-line-split -- large-extent projected lines crossing near origin", (t) => {
+  const scales = [
+    { label: "10km (1e4)", baseA: 1e4, baseB: 7e3 },
+    { label: "100km (1e5)", baseA: 1e5, baseB: 7e4 },
+    { label: "1000km (1e6)", baseA: 1e6, baseB: 7e5 },
+    { label: "WebMercator (1.5e7)", baseA: 1.5e7, baseB: 1e7 },
+  ];
+
+  for (const sc of scales) {
+    let diagMissed = 0;
+    let horizMissed = 0;
+    for (let i = 0; i < 100; i++) {
+      const a = sc.baseA + i * 12.34;
+      const b = sc.baseB + i * 5.43;
+      const diagSplit = lineSplit(
+        lineString([
+          [-a, -b],
+          [a + 0.3, b - 0.2],
+        ]),
+        lineString([
+          [-a - 100, b + 17.3],
+          [a + 100, -b - 19.1],
+        ])
+      );
+      if (diagSplit.features.length !== 2) diagMissed++;
+
+      const y = (i - 50) * 0.11 + 0.33000000000000007;
+      const horizSplit = lineSplit(
+        lineString([
+          [-sc.baseA, y],
+          [sc.baseA, y],
+        ]),
+        lineString([
+          [-sc.baseA - sc.baseA * 0.06, -sc.baseB + 21.9 + i * 0.37],
+          [sc.baseA + sc.baseA * 0.06, sc.baseB + 9.3 - i * 0.29],
+        ])
+      );
+      if (horizSplit.features.length !== 2) horizMissed++;
+    }
+    t.equal(diagMissed, 0, `${sc.label} diagonal origin crossing 0/100 misses`);
+    t.equal(
+      horizMissed,
+      0,
+      `${sc.label} horizontal origin crossing 0/100 misses`
+    );
+  }
+
+  t.equal(
+    lineSplit(
+      lineString([
+        [-15000000, 0.33000000000000007],
+        [15000000, 0.33000000000000007],
+      ]),
+      lineString([
+        [-16000000, -10000000 + 21.9],
+        [16000000, 10000000 + 9.3],
+      ])
+    ).features.length,
+    2,
+    "WebMercator exact horizontal line splits near origin"
+  );
+
+  t.equal(
+    lineSplit(
+      lineString([
+        [-15000000, -10000000],
+        [15000000, 10000000],
+      ]),
+      polygon([
+        [
+          [-5000, -5000],
+          [5000, -5000],
+          [5000, 5000],
+          [-5000, 5000],
+          [-5000, -5000],
+        ],
+      ])
+    ).features.length,
+    3,
+    "WebMercator line split by polygon near origin produces 3 pieces"
+  );
+
+  const pointOnLarge = lineSplit(
+    lineString([
+      [-15000000, 0],
+      [0, 0],
+      [15000000, 0],
+    ]),
+    point([1e-7, 0])
+  ).features;
+  t.equal(pointOnLarge.length, 2, "user Point splits large-extent line");
+  t.equal(
+    pointOnLarge[1].geometry.coordinates[0][0],
+    1e-7,
+    "user Point on large-extent line is not over-snapped to vertex"
+  );
   t.end();
 });
 
