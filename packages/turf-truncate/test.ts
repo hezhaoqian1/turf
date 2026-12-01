@@ -735,3 +735,184 @@ test("turf-truncate - nested GeometryCollection, null geometries, DAG vs cycle",
   );
   t.end();
 });
+
+test("turf-truncate - exact Dekker and BigInt rounding prevents double-rounding and drift", (t) => {
+  // Exact 1- and 2-decimal WGS84 coordinates at precision 14 & 15 ([2^51, 2^52))
+  t.deepEqual(
+    truncate(point([35.7, 37.77]), { precision: 14 }).geometry.coordinates,
+    [35.7, 37.77],
+    "precision 14 preserves exact [35.7, 37.77]"
+  );
+  t.deepEqual(
+    truncate(point([-4.1, 4.4]), { precision: 15 }).geometry.coordinates,
+    [-4.1, 4.4],
+    "precision 15 preserves exact [-4.1, 4.4]"
+  );
+  t.equal(
+    truncate(point([40.7127753123, 0]), { precision: 14 }).geometry
+      .coordinates[0],
+    40.7127753123,
+    "precision 14 preserves exact 10-decimal NYC latitude"
+  );
+
+  // Full 1-decimal WGS84 sweep in [-180, 180] at precision 14
+  let corruptedOneDec = 0;
+  for (let k = -1800; k <= 1800; k++) {
+    const v = k / 10;
+    if (
+      truncate(point([v, 0]), { precision: 14 }).geometry.coordinates[0] !== v
+    ) {
+      corruptedOneDec++;
+    }
+  }
+  t.equal(
+    corruptedOneDec,
+    0,
+    "precision 14 preserves all 3,601 1-decimal coords in [-180, 180]"
+  );
+
+  // Distinct exact 14-decimal coordinates must not collapse onto each other
+  t.deepEqual(
+    truncate(point([35.7, 35.70000000000001]), { precision: 14 }).geometry
+      .coordinates,
+    [35.7, 35.70000000000001],
+    "precision 14 keeps distinct exact 14-decimal coordinates distinct"
+  );
+
+  // [2^50, 2^51) double-rounding at precision 13 & WebMercator half-circ at precision 8
+  t.equal(
+    truncate(point([120.00000000000004, 0]), { precision: 13 }).geometry
+      .coordinates[0],
+    120,
+    "precision 13 rounds 120.00000000000004 (exact frac 0.4263 < 0.5) down to 120"
+  );
+  t.equal(
+    truncate(point([20037508.342789244, 0]), { precision: 8 }).geometry
+      .coordinates[0],
+    20037508.34278924,
+    "precision 8 rounds WebMercator half-circumference without double-rounding"
+  );
+
+  // Exact [2^52, 2^53) half-tie boundaries (hi integer, lo === +-0.5)
+  t.deepEqual(
+    truncate(point([562949953421312.25, -562949953421312.25]), {
+      precision: 1,
+    }).geometry.coordinates,
+    [5629499534213123 / 10, -5629499534213122 / 10],
+    "Dekker exact half-towards-+Infinity at [2^52, 2^53) lo=+0.5 and lo=-0.5"
+  );
+  t.equal(
+    truncate(point([-562949953421312.75, 0]), { precision: 1 }).geometry
+      .coordinates[0],
+    -5629499534213127 / 10,
+    "Dekker exact half-towards-+Infinity for negative hi even with lo=+0.5"
+  );
+
+  // Multi-step idempotence on WebMercator/UTM (p=9), WGS84 -4.45 (p=15), and p=4
+  let wmPt = point([-4474781.86806001, 0]);
+  for (let step = 0; step < 4; step++) {
+    wmPt = truncate(wmPt, { precision: 9 });
+    t.equal(
+      wmPt.geometry.coordinates[0],
+      -4474781.86806001,
+      `WebMercator p=9 call ${step + 1} stays unchanged`
+    );
+  }
+  const p4r1 = truncate(point([-281834204021.59644, 0]), { precision: 4 })
+    .geometry.coordinates[0];
+  const p4r2 = truncate(point([p4r1, 0]), { precision: 4 }).geometry
+    .coordinates[0];
+  t.equal(p4r1, p4r2, "precision 4 idempotent in [2^51, 2^52)");
+
+  let p15Bad = 0;
+  for (let i = 0; i < 200; i++) {
+    const v = Number("-4.45000000000" + String(i).padStart(4, "0"));
+    const r1 = truncate(point([v, 0]), { precision: 15 }).geometry
+      .coordinates[0];
+    const r2 = truncate(point([r1, 0]), { precision: 15 }).geometry
+      .coordinates[0];
+    if (r1 !== v || r2 !== r1) p15Bad++;
+  }
+  t.equal(
+    p15Bad,
+    0,
+    "precision 15 exact-decimal preservation & idempotence near -4.45"
+  );
+
+  // High-precision p >= 23 exact dyadic BigInt rounding (including subnormals)
+  t.equal(
+    truncate(point([3.5e-8, 0]), { precision: 23 }).geometry.coordinates[0],
+    3.5e-8,
+    "precision 23 preserves exact 3.5e-8"
+  );
+  t.equal(
+    truncate(point([5e-24, 0]), { precision: 23 }).geometry.coordinates[0],
+    0,
+    "precision 23 rounds 5e-24 (< 0.5 * 10^-23 in float64) to 0"
+  );
+  t.deepEqual(
+    truncate(point([2.9744488384957534e-9, -1.2534703553222996e-9]), {
+      precision: 24,
+    }).geometry.coordinates,
+    [2.974448838495753e-9, -1.2534703553223e-9],
+    "precision 24 matches exact rational rounding without double-rounding"
+  );
+  t.deepEqual(
+    truncate(point([5e-324, 1e-323]), { precision: 323 }).geometry.coordinates,
+    [0, 1e-323],
+    "precision 323 subnormal rounding matches exact rational rounding"
+  );
+
+  // Negative precision p <= -1 exact dyadic BigInt rounding & idempotence
+  let negP2Fail = 0;
+  for (let i = 0; i <= 200; i++) {
+    for (const sgn of [1, -1]) {
+      const v = sgn * (3e17 + i * 64);
+      const r1 = truncate(point([v, 0]), { precision: -2 }).geometry
+        .coordinates[0];
+      const r2 = truncate(point([r1, 0]), { precision: -2 }).geometry
+        .coordinates[0];
+      if (!Object.is(r1, r2)) negP2Fail++;
+    }
+  }
+  t.equal(negP2Fail, 0, "precision -2 idempotent near +-3e17");
+
+  t.equal(
+    truncate(point([-1.5e23, 0]), { precision: -23 }).geometry.coordinates[0],
+    -2e23,
+    "precision -23 rounds -1.5e23 (< -1.5 * 10^23 in float64) to -2e23"
+  );
+  t.equal(
+    truncate(point([-5e307, 0]), { precision: -308 }).geometry.coordinates[0],
+    -1e308,
+    "precision -308 rounds -5e307 (< -0.5 * 10^308 in float64) to -1e308"
+  );
+  for (const p of [-308, -307, -293, -292]) {
+    const out = truncate(point([Number.MAX_VALUE, -Number.MAX_VALUE]), {
+      precision: p,
+    }).geometry.coordinates;
+    const out2 = truncate(point(out), { precision: p }).geometry.coordinates;
+    t.ok(
+      Number.isFinite(out[0]) && Number.isFinite(out[1]),
+      `precision ${p} keeps +-Number.MAX_VALUE finite`
+    );
+    t.deepEqual(
+      out2,
+      out,
+      `precision ${p} is idempotent on +-Number.MAX_VALUE`
+    );
+  }
+
+  // Fast-path (< 2^50) 0-bit parity with upstream decimal midpoints
+  t.deepEqual(
+    truncate(point([0.15, 123.4567895]), { precision: 1 }).geometry.coordinates,
+    [0.2, 123.5],
+    "fast path preserves upstream decimal midpoint rounding at p=1"
+  );
+  t.equal(
+    truncate(point([123.4567895, 0]), { precision: 6 }).geometry.coordinates[0],
+    123.45679,
+    "fast path preserves upstream decimal midpoint rounding at p=6"
+  );
+  t.end();
+});

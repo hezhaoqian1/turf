@@ -79,7 +79,12 @@ function truncate<T extends AllGeoJSON>(
   return cloneAndTruncateGeoJSON(rootRecord, round, coordinates) as T;
 }
 
+const FAST_EXACT_SCALED = 1125899906842624; // 2 ** 50
 const MAX_EXACT_SCALED = 9007199254740992; // 2 ** 53
+const DEKKER_SPLIT = 134217729; // 2 ** 27 + 1
+const LOG2_10_LO = 3.321928;
+const LOG2_10_HI = 3.321929;
+const FLOAT64_VIEW = new DataView(new ArrayBuffer(8));
 
 type Rounder = (val: number) => number;
 
@@ -100,6 +105,146 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === null || Object.getPrototypeOf(proto) === null;
 }
 
+// Round exact product val * factor half-towards-+Infinity via Dekker twoProd (1 <= precision <= 22, 2^50 <= |hi| < 2^53)
+function roundExactProductDekker(
+  val: number,
+  factor: number,
+  factorHi: number,
+  factorLo: number,
+  hi: number
+): number {
+  const cx = DEKKER_SPLIT * val;
+  const xHi = cx - (cx - val);
+  const xLo = val - xHi;
+  const err1 = xHi * factorHi - hi;
+  const err2 = err1 + xHi * factorLo;
+  const err3 = err2 + xLo * factorHi;
+  const lo = err3 + xLo * factorLo;
+
+  const f = Math.floor(hi);
+  const frac = hi - f;
+  let rounded: number;
+  if (frac > 0.5) {
+    rounded = f + 1;
+  } else if (frac === 0.5) {
+    rounded = lo >= 0 ? f + 1 : f;
+  } else if (frac === 0 && lo >= 0.5) {
+    rounded = f + 1;
+  } else {
+    rounded = f;
+  }
+  const out = rounded / factor;
+  return out === 0 ? 0 : out;
+}
+
+// Exact IEEE-754 dyadic BigInt rounding half-towards-+Infinity for 23 <= precision <= 323
+function roundExactPositiveBigInt(
+  val: number,
+  precision: number,
+  getPow5: () => bigint
+): number {
+  FLOAT64_VIEW.setFloat64(0, val, false);
+  const bits = FLOAT64_VIEW.getBigUint64(0, false);
+  const sign = bits >> 63n !== 0n;
+  const expBits = Number((bits >> 52n) & 0x7ffn);
+  const fracBits = bits & 0xfffffffffffffn;
+
+  let mag: bigint;
+  let exp: number;
+  if (expBits === 0) {
+    // Subnormal: |val| < 2^-1022; for precision <= 306, |val| * 10^precision < 2^-5 < 0.5
+    if (precision <= 306) {
+      return 0;
+    }
+    mag = fracBits;
+    exp = -1074;
+  } else {
+    const msbExp = expBits - 1023;
+    if (msbExp + precision * LOG2_10_LO >= 54) {
+      return val;
+    }
+    if (msbExp + 1 + precision * LOG2_10_HI <= -2) {
+      return 0;
+    }
+    mag = (1n << 52n) | fracBits;
+    exp = expBits - 1075;
+  }
+
+  const shift = exp + precision;
+  if (shift >= 0) {
+    return val;
+  }
+
+  const m = sign ? -mag : mag;
+  const negShift = BigInt(-shift);
+  const num = m * getPow5();
+  const q = (num + (1n << (negShift - 1n))) >> negShift;
+  if (q === 0n) {
+    return 0;
+  }
+  const out = Number(`${q}e-${precision}`);
+  return out === 0 ? 0 : out;
+}
+
+// Exact IEEE-754 dyadic BigInt rounding half-towards-+Infinity for 1 <= negPrecision <= 308
+function roundExactNegativeBigInt(
+  val: number,
+  negPrecision: number,
+  getPow5: () => bigint
+): number {
+  FLOAT64_VIEW.setFloat64(0, val, false);
+  const bits = FLOAT64_VIEW.getBigUint64(0, false);
+  const sign = bits >> 63n !== 0n;
+  const expBits = Number((bits >> 52n) & 0x7ffn);
+  if (expBits === 0) {
+    // Subnormal: |val| < 2^-1022, so |val| / 10^negPrecision << 0.5
+    return 0;
+  }
+
+  const msbExp = expBits - 1023;
+  if (msbExp - negPrecision * LOG2_10_HI >= 54) {
+    return val;
+  }
+  if (msbExp + 1 - negPrecision * LOG2_10_LO <= -2) {
+    return 0;
+  }
+
+  const fracBits = bits & 0xfffffffffffffn;
+  const mag = (1n << 52n) | fracBits;
+  const m = sign ? -mag : mag;
+  const exp = expBits - 1075;
+  const shift = exp - negPrecision;
+  const pow5 = getPow5();
+
+  let num: bigint;
+  let den: bigint;
+  if (shift >= 0) {
+    num = m << BigInt(shift);
+    den = pow5;
+  } else {
+    num = m;
+    den = pow5 << BigInt(-shift);
+  }
+
+  // Exact floor((2 * num + den) / (2 * den)) = floor(num / den + 1/2)
+  const t = (num << 1n) + den;
+  const d2 = den << 1n;
+  const q = t >= 0n ? t / d2 : -((-t + d2 - 1n) / d2);
+  if (q === 0n) {
+    return 0;
+  }
+
+  let out = Number(`${q}e${negPrecision}`);
+  if (!Number.isFinite(out)) {
+    const clampedQ = q > 0n ? q - 1n : q + 1n;
+    if (clampedQ === 0n) {
+      return 0;
+    }
+    out = Number(`${clampedQ}e${negPrecision}`);
+  }
+  return out === 0 ? 0 : out;
+}
+
 // Create an overflow/underflow-safe decimal rounder with -0 normalized to 0
 function createRounder(precision: number): Rounder {
   if (precision === 0) {
@@ -115,45 +260,41 @@ function createRounder(precision: number): Rounder {
       return (val: number): number => (val === 0 ? 0 : val);
     }
 
-    // Two-step scaling avoids 10^precision overflow for subnormals in [309, 323]
-    if (precision > 308) {
-      const step2 = Math.pow(10, precision - 200);
-      return (val: number): number => {
-        if (val === 0) return 0;
-        if (Math.abs(val) >= 1e-290) return val;
-        const scaled = val * 1e200 * step2;
-        if (Math.abs(scaled) >= MAX_EXACT_SCALED) return val;
-        const rounded = Math.round(scaled);
-        if (rounded === 0) return 0;
-        const out = Number(`${rounded}e-${precision}`);
-        return out === 0 ? 0 : out;
-      };
-    }
-
-    const factor = Math.pow(10, precision);
     if (precision <= 22) {
       // 10^precision is exact in IEEE-754 float64 for 1 <= precision <= 22
+      const factor = Math.pow(10, precision);
+      const cy = DEKKER_SPLIT * factor;
+      const factorHi = cy - (cy - factor);
+      const factorLo = factor - factorHi;
       return (val: number): number => {
         if (val === 0) return 0;
         const scaled = val * factor;
-        if (!Number.isFinite(scaled) || Math.abs(scaled) >= MAX_EXACT_SCALED) {
+        if (!Number.isFinite(scaled)) {
           return val;
         }
-        const out = Math.round(scaled) / factor;
-        return out === 0 ? 0 : out;
+        const absScaled = Math.abs(scaled);
+        if (absScaled >= MAX_EXACT_SCALED) {
+          return val;
+        }
+        if (absScaled < FAST_EXACT_SCALED) {
+          const out = Math.round(scaled) / factor;
+          return out === 0 ? 0 : out;
+        }
+        return roundExactProductDekker(val, factor, factorHi, factorLo, scaled);
       };
     }
 
+    // For 23 <= precision <= 323, 10^precision is inexact or overflows float64: use exact dyadic BigInt rounding
+    let pow5: bigint | null = null;
+    const getPow5 = (): bigint => {
+      if (pow5 === null) {
+        pow5 = 5n ** BigInt(precision);
+      }
+      return pow5;
+    };
     return (val: number): number => {
       if (val === 0) return 0;
-      const scaled = val * factor;
-      if (!Number.isFinite(scaled) || Math.abs(scaled) >= MAX_EXACT_SCALED) {
-        return val;
-      }
-      const rounded = Math.round(scaled);
-      if (rounded === 0) return 0;
-      const out = Number(`${rounded}e-${precision}`);
-      return out === 0 ? 0 : out;
+      return roundExactPositiveBigInt(val, precision, getPow5);
     };
   }
 
@@ -163,34 +304,35 @@ function createRounder(precision: number): Rounder {
     return (): number => 0;
   }
 
-  const invFactor = Math.pow(10, negPrecision);
+  let pow5: bigint | null = null;
+  const getPow5 = (): bigint => {
+    if (pow5 === null) {
+      pow5 = 5n ** BigInt(negPrecision);
+    }
+    return pow5;
+  };
+
   if (negPrecision <= 22) {
+    const invFactor = Math.pow(10, negPrecision);
     return (val: number): number => {
       if (val === 0) return 0;
       const scaled = val / invFactor;
-      if (Math.abs(scaled) >= MAX_EXACT_SCALED) return val;
-      const rounded = Math.round(scaled);
-      if (rounded === 0) return 0;
-      const out = rounded * invFactor;
-      return out === 0 ? 0 : out;
+      const absScaled = Math.abs(scaled);
+      if (absScaled >= MAX_EXACT_SCALED) return val;
+      if (absScaled < FAST_EXACT_SCALED) {
+        const rounded = Math.round(scaled);
+        if (rounded === 0) return 0;
+        const out = rounded * invFactor;
+        return out === 0 ? 0 : out;
+      }
+      return roundExactNegativeBigInt(val, negPrecision, getPow5);
     };
   }
 
+  // For -308 <= precision <= -23, 10^(-precision) is inexact in float64: use exact dyadic BigInt rounding
   return (val: number): number => {
     if (val === 0) return 0;
-    const scaled = val / invFactor;
-    if (Math.abs(scaled) >= MAX_EXACT_SCALED) return val;
-    const rounded = Math.round(scaled);
-    if (rounded === 0) return 0;
-    let out = Number(`${rounded}e${negPrecision}`);
-    if (!Number.isFinite(out)) {
-      const truncInt = Math.trunc(scaled);
-      out = Number(`${truncInt}e${negPrecision}`);
-      if (!Number.isFinite(out)) {
-        out = Number(`${truncInt - Math.sign(truncInt)}e${negPrecision}`);
-      }
-    }
-    return out === 0 ? 0 : out;
+    return roundExactNegativeBigInt(val, negPrecision, getPow5);
   };
 }
 
