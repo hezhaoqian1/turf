@@ -47,3 +47,482 @@ test("turf collect module", (t) => {
   t.deepEqual(aggregated.features[2].properties.values, []);
   t.end();
 });
+
+test("turf collect -- antimeridian Feature.bbox, Geometry.bbox, 6D AM, holed, MultiPolygon, and stale AM fallback (COL-1)", (t) => {
+  const amCoords = [
+    [
+      [170, -10],
+      [-170, -10],
+      [-170, 10],
+      [170, 10],
+      [170, -10],
+    ],
+  ];
+  const pts = featureCollection([
+    point([175, 0], { v: "east" }),
+    point([-175, 0], { v: "west" }),
+    point([180, 0], { v: "seam" }),
+    point([-180, 0], { v: "seam_neg" }),
+    point([185, 0], { v: "over180" }),
+    point([-185, 0], { v: "under_neg180" }),
+    point([0, 0], { v: "prime_meridian" }),
+  ]);
+
+  // 4D Feature.bbox
+  const amFeat = polygon(amCoords, {}, { bbox: [170, -10, -170, 10] });
+  const rFeat = collect(featureCollection([amFeat]), pts, "v", "vals");
+  t.deepEqual(rFeat.features[0].properties.vals, [
+    "east",
+    "west",
+    "seam",
+    "seam_neg",
+    "over180",
+    "under_neg180",
+  ]);
+
+  // 4D Geometry.bbox
+  const amGeom = polygon(amCoords, {});
+  amGeom.geometry.bbox = [170, -10, -170, 10];
+  const rGeom = collect(featureCollection([amGeom]), pts, "v", "vals");
+  t.deepEqual(rGeom.features[0].properties.vals, [
+    "east",
+    "west",
+    "seam",
+    "seam_neg",
+    "over180",
+    "under_neg180",
+  ]);
+
+  // 6D AM Feature.bbox
+  const am6d = polygon(amCoords, {}, { bbox: [170, -10, -50, -170, 10, 500] });
+  const r6d = collect(featureCollection([am6d]), pts, "v", "vals");
+  t.deepEqual(r6d.features[0].properties.vals, [
+    "east",
+    "west",
+    "seam",
+    "seam_neg",
+    "over180",
+    "under_neg180",
+  ]);
+
+  // Holed AM polygon (reversed CW outer / CCW hole winding)
+  const amHoled = polygon(
+    [
+      [
+        [170, -10],
+        [170, 10],
+        [-170, 10],
+        [-170, -10],
+        [170, -10],
+      ],
+      [
+        [176, -4],
+        [-176, -4],
+        [-176, 4],
+        [176, 4],
+        [176, -4],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  const holedPts = featureCollection([
+    point([172, 0], { v: "solid_east" }),
+    point([-172, 0], { v: "solid_west" }),
+    point([180, 0], { v: "in_hole_seam" }),
+    point([178, 0], { v: "in_hole_east" }),
+    point([176, 0], { v: "hole_boundary" }),
+    point([0, 0], { v: "outside" }),
+  ]);
+  const rHoled = collect(featureCollection([amHoled]), holedPts, "v", "vals");
+  t.deepEqual(rHoled.features[0].properties.vals, [
+    "solid_east",
+    "solid_west",
+    "hole_boundary",
+  ]);
+
+  // AM MultiPolygon meeting along +/-180 seam (runtime MultiPolygon)
+  const amMP = {
+    type: "Feature",
+    properties: {},
+    bbox: [170, -10, -170, 10],
+    geometry: {
+      type: "MultiPolygon",
+      coordinates: [
+        [
+          [
+            [170, -10],
+            [180, -10],
+            [180, 10],
+            [170, 10],
+            [170, -10],
+          ],
+        ],
+        [
+          [
+            [-180, -10],
+            [-170, -10],
+            [-170, 10],
+            [-180, 10],
+            [-180, -10],
+          ],
+        ],
+      ],
+    },
+  } as unknown as Parameters<typeof collect>[0]["features"][number];
+  const rMP = collect(featureCollection([amMP]), pts, "v", "vals");
+  t.deepEqual(rMP.features[0].properties.vals, [
+    "east",
+    "west",
+    "seam",
+    "seam_neg",
+    "over180",
+    "under_neg180",
+  ]);
+
+  // Stale AM Feature.bbox whose coords do not fit AM strip falls back to planar
+  const staleAm = polygon(
+    [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+    ],
+    {},
+    { bbox: [170, -10, -170, 10] }
+  );
+  const stalePts = featureCollection([
+    point([5, 5], { v: "planar_inside" }),
+    point([175, 0], { v: "stale_am_outside" }),
+  ]);
+  const rStale = collect(featureCollection([staleAm]), stalePts, "v", "vals");
+  t.deepEqual(rStale.features[0].properties.vals, ["planar_inside"]);
+
+  t.end();
+});
+
+test("turf collect -- 6D RFC 7946 bbox, Geometry.bbox precedence, and invalid bbox fallback (COL-2)", (t) => {
+  const poly6dPos = polygon(
+    [
+      [
+        [10, 40, 0],
+        [20, 40, 0],
+        [20, 50, 500],
+        [10, 50, 500],
+        [10, 40, 0],
+      ],
+    ],
+    {},
+    { bbox: [10, 40, 0, 20, 50, 500] }
+  );
+  const poly6dNegLon = polygon(
+    [
+      [
+        [-80, 40, 0],
+        [-70, 40, 0],
+        [-70, 50, 500],
+        [-80, 50, 500],
+        [-80, 40, 0],
+      ],
+    ],
+    {},
+    { bbox: [-80, 40, 0, -70, 50, 500] }
+  );
+  const poly6dNegZ = polygon(
+    [
+      [
+        [0, 0, -50],
+        [10, 0, -50],
+        [10, 10, 100],
+        [0, 10, 100],
+        [0, 0, -50],
+      ],
+    ],
+    {},
+    { bbox: [0, 0, -50, 10, 10, 100] }
+  );
+  const poly6dHighZ = polygon(
+    [
+      [
+        [0, 0, 200],
+        [10, 0, 200],
+        [10, 10, 500],
+        [0, 10, 500],
+        [0, 0, 200],
+      ],
+    ],
+    {},
+    { bbox: [0, 0, 200, 10, 10, 500] }
+  );
+  const pts = featureCollection([
+    point([15, 45], { v: "pos6d" }),
+    point([-75, 45], { v: "negLon6d" }),
+    point([5, 5], { v: "box0_10" }),
+  ]);
+  const r6d = collect(
+    featureCollection([poly6dPos, poly6dNegLon, poly6dNegZ, poly6dHighZ]),
+    pts,
+    "v",
+    "vals"
+  );
+  t.deepEqual(r6d.features[0].properties.vals, ["pos6d"]);
+  t.deepEqual(r6d.features[1].properties.vals, ["negLon6d"]);
+  t.deepEqual(r6d.features[2].properties.vals, ["box0_10"]);
+  t.deepEqual(r6d.features[3].properties.vals, ["box0_10"]);
+
+  // Geometry.bbox takes precedence over disagreeing Feature.bbox
+  const polyGeomWins = polygon(
+    [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+    ],
+    {},
+    { bbox: [50, 50, 60, 60] }
+  );
+  polyGeomWins.geometry.bbox = [0, 0, 10, 10];
+  const rGeomWins = collect(
+    featureCollection([polyGeomWins]),
+    pts,
+    "v",
+    "vals"
+  );
+  t.deepEqual(rGeomWins.features[0].properties.vals, ["box0_10"]);
+
+  // Invalid / NaN / wrong-length / inverted-Y Feature.bbox falls back to coordinates
+  const sq = [
+    [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+      [0, 0],
+    ],
+  ];
+  const pNaN = polygon(sq, {}, { bbox: [NaN, 0, 10, 10] });
+  const pInvY = polygon(sq, {}, { bbox: [0, 10, 10, 0] });
+  const pBadAm = polygon(sq, {}, { bbox: [200, 0, -200, 10] });
+  const rInvalid = collect(
+    featureCollection([pNaN, pInvY, pBadAm]),
+    pts,
+    "v",
+    "vals"
+  );
+  t.deepEqual(rInvalid.features[0].properties.vals, ["box0_10"]);
+  t.deepEqual(rInvalid.features[1].properties.vals, ["box0_10"]);
+  t.deepEqual(rInvalid.features[2].properties.vals, ["box0_10"]);
+
+  t.end();
+});
+
+test("turf collect -- NaN/Infinity/empty/Feature(null) point filtering and input validation (COL-3)", (t) => {
+  const box = [
+    [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+      [0, 0],
+    ],
+  ];
+  type PtFeat = Parameters<typeof collect>[1]["features"][number];
+  type PolyFeat = Parameters<typeof collect>[0]["features"][number];
+
+  const badPts: PtFeat[] = [
+    {
+      type: "Feature",
+      properties: { v: "NAN" },
+      geometry: { type: "Point", coordinates: [NaN, 5] },
+    },
+    {
+      type: "Feature",
+      properties: { v: "INF" },
+      geometry: { type: "Point", coordinates: [Infinity, 5] },
+    },
+    {
+      type: "Feature",
+      properties: { v: "EMPTY" },
+      geometry: { type: "Point", coordinates: [] },
+    },
+    {
+      type: "Feature",
+      properties: { v: "NULL_GEOM" },
+      geometry: null,
+    } as unknown as PtFeat,
+  ];
+
+  // Small (<6) batch with NaN does not poison R-tree
+  const rSmall = collect(
+    featureCollection([polygon(box)]),
+    featureCollection([
+      point([1, 1], { v: 1 }),
+      badPts[0],
+      point([2, 2], { v: 2 }),
+    ]),
+    "v",
+    "vals"
+  );
+  t.deepEqual(rSmall.features[0].properties.vals, [1, 2]);
+
+  // Bulk OMT (9 valid points + all bad points)
+  const valid9 = Array.from({ length: 9 }, (_, i) =>
+    point([i + 1, i + 1], { v: i + 1 })
+  );
+  const rBulk9 = collect(
+    featureCollection([polygon(box)]),
+    featureCollection([...valid9, ...badPts]),
+    "v",
+    "vals"
+  );
+  t.deepEqual(rBulk9.features[0].properties.vals, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+  // Bulk OMT (120 valid points + all bad points)
+  const valid120 = Array.from({ length: 120 }, (_, i) =>
+    point([0.05 * (i + 1), 0.05 * (i + 1)], { v: i + 1 })
+  );
+  const rBulk120 = collect(
+    featureCollection([polygon(box)]),
+    featureCollection([badPts[0], ...valid120, ...badPts.slice(1)]),
+    "v",
+    "vals"
+  );
+  t.deepEqual(
+    rBulk120.features[0].properties.vals,
+    Array.from({ length: 120 }, (_, i) => i + 1)
+  );
+
+  // Feature(null) and empty Polygon([]) in polygons do not crash
+  const nullPoly = {
+    type: "Feature",
+    properties: {},
+    geometry: null,
+  } as unknown as PolyFeat;
+  const emptyPoly = {
+    type: "Feature",
+    properties: null,
+    geometry: { type: "Polygon", coordinates: [] },
+  } as unknown as PolyFeat;
+  const rNullPolys = collect(
+    featureCollection([polygon(box), nullPoly, emptyPoly]),
+    featureCollection([point([5, 5], { v: 7 })]),
+    "v",
+    "vals"
+  );
+  t.deepEqual(rNullPolys.features[0].properties.vals, [7]);
+  t.deepEqual(rNullPolys.features[1].properties.vals, []);
+  t.deepEqual(rNullPolys.features[2].properties.vals, []);
+
+  // Top-level invalid inputs throw clean Error (not raw TypeError)
+  t.throws(
+    () =>
+      collect(
+        null as unknown as Parameters<typeof collect>[0],
+        featureCollection([]),
+        "a",
+        "b"
+      ),
+    /polygons must be a FeatureCollection/
+  );
+  t.throws(
+    () =>
+      collect(
+        featureCollection([]),
+        null as unknown as Parameters<typeof collect>[1],
+        "a",
+        "b"
+      ),
+    /points must be a FeatureCollection/
+  );
+
+  t.end();
+});
+
+test("turf collect -- prototype safety on inProperty and outProperty (COL-4)", (t) => {
+  const box = [
+    [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+      [0, 0],
+    ],
+  ];
+  const ptNoOwn = point([3, 3], { a: 1 });
+  const ptOwn = point([5, 5], {
+    constructor: "BuilderCorp",
+    toString: "LabelStr",
+  });
+  const nullProtoProps = Object.assign(
+    Object.create(null) as Record<string, unknown>,
+    {
+      a: 2,
+    }
+  );
+  const ptNullProto = point([7, 7], nullProtoProps);
+
+  const rCtor = collect(
+    featureCollection([polygon(box)]),
+    featureCollection([ptNoOwn, ptOwn, ptNullProto]),
+    "constructor",
+    "vals"
+  );
+  t.deepEqual(rCtor.features[0].properties.vals, [
+    undefined,
+    "BuilderCorp",
+    undefined,
+  ]);
+
+  const rToStr = collect(
+    featureCollection([polygon(box)]),
+    featureCollection([ptNoOwn, ptOwn]),
+    "toString",
+    "vals"
+  );
+  t.deepEqual(rToStr.features[0].properties.vals, [undefined, "LabelStr"]);
+
+  const rHasOwn = collect(
+    featureCollection([polygon(box)]),
+    featureCollection([ptNoOwn]),
+    "hasOwnProperty",
+    "vals"
+  );
+  t.deepEqual(rHasOwn.features[0].properties.vals, [undefined]);
+
+  const rNullProto = collect(
+    featureCollection([polygon(box)]),
+    featureCollection([ptNullProto]),
+    "a",
+    "vals"
+  );
+  t.deepEqual(rNullProto.features[0].properties.vals, [2]);
+
+  // outProperty === "__proto__" creates own data property without mutating prototype
+  const polyProto = polygon(box);
+  const rProto = collect(
+    featureCollection([polyProto]),
+    featureCollection([ptNoOwn]),
+    "a",
+    "__proto__"
+  );
+  const props = rProto.features[0].properties;
+  t.equal(Object.prototype.hasOwnProperty.call(props, "__proto__"), true);
+  t.equal(Object.getPrototypeOf(props), Object.prototype);
+  t.deepEqual(props["__proto__"], [1]);
+
+  // COL-5 historical contract: assigns in place and returns polygons FC
+  const polyKeep = polygon(box, { keep: true });
+  const fcKeep = featureCollection([polyKeep]);
+  const ret = collect(fcKeep, featureCollection([ptNoOwn]), "a", "out");
+  t.equal(ret, fcKeep);
+  t.deepEqual(polyKeep.properties.out, [1]);
+  t.equal(polyKeep.properties.keep, true);
+
+  t.end();
+});
