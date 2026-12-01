@@ -1224,3 +1224,533 @@ test("turf-boolean-equal -- R2 cumulative seam-drift prevention in cleanRingTol"
   t.equal(violations, 0, "0/100 randomized seam-drift invariant violations");
   t.end();
 });
+
+test("turf-boolean-equal -- C92-F1 3D/4D Z/M spike preservation and rotation invariance", (t) => {
+  const l3dInt = lineString([
+    [0, 0, 0],
+    [5, 0, 100],
+    [10, 0, 0],
+    [10, 10, 0],
+    [0, 10, 0],
+    [0, 0, 0],
+  ]);
+  const l3dSeam = lineString([
+    [5, 0, 100],
+    [10, 0, 0],
+    [10, 10, 0],
+    [0, 10, 0],
+    [0, 0, 0],
+    [5, 0, 100],
+  ]);
+  const l3dFlat = lineString([
+    [0, 0, 0],
+    [10, 0, 0],
+    [10, 10, 0],
+    [0, 10, 0],
+    [0, 0, 0],
+  ]);
+
+  t.true(
+    equal(l3dInt, l3dSeam),
+    "closed 3D LineString Z-spike rotation invariance (default)"
+  );
+  t.true(
+    equal(l3dSeam, l3dInt),
+    "closed 3D LineString Z-spike rotation invariance (default sym)"
+  );
+  t.true(
+    equal(l3dInt, l3dSeam, { precision: Infinity }),
+    "closed 3D LineString Z-spike rotation invariance (precision Infinity)"
+  );
+  t.false(
+    equal(l3dInt, l3dFlat, { precision: Infinity }),
+    "closed 3D LineString Z-spike vs flat (precision Infinity)"
+  );
+  t.false(
+    equal(l3dInt, l3dFlat),
+    "closed 3D LineString Z-spike vs flat (default)"
+  );
+  t.false(
+    equal(
+      lineString([
+        [0, 0, 0],
+        [1, 1, 100],
+        [2, 2, 0],
+      ]),
+      lineString([
+        [0, 0, 0],
+        [2, 2, 0],
+      ])
+    ),
+    "open 3D LineString exact-XY-collinear Z-spike preserved"
+  );
+
+  const polySpikeInt = polygon([
+    [
+      [0, 0, 0],
+      [5, 0, 100],
+      [10, 0, 0],
+      [10, 10, 0],
+      [0, 10, 0],
+      [0, 0, 0],
+    ],
+  ]);
+  const polySpikeSeam = polygon([
+    [
+      [5, 0, 100],
+      [10, 0, 0],
+      [10, 10, 0],
+      [0, 10, 0],
+      [0, 0, 0],
+      [5, 0, 100],
+    ],
+  ]);
+  const polyFlat = polygon([
+    [
+      [0, 0, 0],
+      [10, 0, 0],
+      [10, 10, 0],
+      [0, 10, 0],
+      [0, 0, 0],
+    ],
+  ]);
+  t.true(
+    equal(polySpikeInt, polySpikeSeam, { precision: Infinity }),
+    "3D Polygon Z-spike interior vs seam (precision Infinity)"
+  );
+  t.false(
+    equal(polySpikeInt, polyFlat, { precision: Infinity }),
+    "3D Polygon exact-XY-collinear Z-spike vs flat (precision Infinity)"
+  );
+  t.false(
+    equal(polySpikeSeam, polyFlat),
+    "3D Polygon Z-spike at seam vs flat (default)"
+  );
+
+  // Genuinely 3D-collinear midpoints still collapse (interior & seam)
+  t.true(
+    equal(
+      lineString([
+        [0, 0, 0],
+        [5, 0, 50],
+        [10, 0, 100],
+      ]),
+      lineString([
+        [0, 0, 0],
+        [10, 0, 100],
+      ]),
+      { precision: Infinity }
+    ),
+    "exact 3D-collinear LineString midpoint drops at precision Infinity"
+  );
+  const poly3dColSeam = polygon([
+    [
+      [5, 0, 50],
+      [10, 0, 100],
+      [10, 10, 100],
+      [0, 10, 0],
+      [0, 0, 0],
+      [5, 0, 50],
+    ],
+  ]);
+  const poly3dClean = polygon([
+    [
+      [0, 0, 0],
+      [10, 0, 100],
+      [10, 10, 100],
+      [0, 10, 0],
+      [0, 0, 0],
+    ],
+  ]);
+  t.true(
+    equal(poly3dColSeam, poly3dClean, { precision: Infinity }),
+    "exact 3D-collinear Polygon seam vertex drops at precision Infinity"
+  );
+
+  // 4D M-spike preservation and 4D exact collinear drop
+  t.false(
+    equal(
+      lineString([
+        [0, 0, 0, 10],
+        [5, 0, 50, 999],
+        [10, 0, 100, 20],
+      ]),
+      lineString([
+        [0, 0, 0, 10],
+        [10, 0, 100, 20],
+      ]),
+      { precision: Infinity }
+    ),
+    "4D M-spike on XY+Z-collinear segment preserved"
+  );
+  t.true(
+    equal(
+      lineString([
+        [0, 0, 0, 10],
+        [5, 0, 50, 15],
+        [10, 0, 100, 20],
+      ]),
+      lineString([
+        [0, 0, 0, 10],
+        [10, 0, 100, 20],
+      ]),
+      { precision: Infinity }
+    ),
+    "4D exact collinear midpoint drops at precision Infinity"
+  );
+
+  // 3D MultiPoint preserves distinct Z coordinates
+  t.false(
+    equal(
+      multiPoint([
+        [0, 0, 10],
+        [0, 0, 20],
+      ]),
+      multiPoint([[0, 0, 10]])
+    ),
+    "3D MultiPoint does not drop distinct Z at same XY"
+  );
+  t.true(
+    equal(
+      multiPoint([
+        [0, 0, 10],
+        [0, 0, 20],
+      ]),
+      multiPoint([
+        [0, 0, 20],
+        [0, 0, 10],
+      ])
+    ),
+    "3D MultiPoint reordered distinct Z equals"
+  );
+
+  // Mixed-dimension vertices are never dropped as collinear
+  t.false(
+    equal(
+      lineString([
+        [0, 0, 0],
+        [5, 0],
+        [10, 0, 0],
+      ]),
+      lineString([
+        [0, 0, 0],
+        [10, 0, 0],
+      ]),
+      { precision: Infinity }
+    ),
+    "mixed-dimension 2D vertex inside 3D LineString preserved"
+  );
+
+  // Vertical 3D collinear vs backtracking & directional symmetry on 1/3
+  t.true(
+    equal(
+      lineString([
+        [0, 0, 0],
+        [0, 0, 50],
+        [0, 0, 100],
+      ]),
+      lineString([
+        [0, 0, 0],
+        [0, 0, 100],
+      ]),
+      { precision: Infinity }
+    ),
+    "vertical 3D collinear midpoint drops"
+  );
+  t.false(
+    equal(
+      lineString([
+        [0, 0, 0],
+        [0, 0, 100],
+        [0, 0, 50],
+      ]),
+      lineString([
+        [0, 0, 0],
+        [0, 0, 50],
+      ]),
+      { precision: Infinity }
+    ),
+    "vertical 3D backtracking preserved"
+  );
+  const thirdFwd = lineString([
+    [0, 0, 0],
+    [1, 0, 1 / 3],
+    [3, 0, 1],
+  ]);
+  const thirdRev = lineString([
+    [3, 0, 1],
+    [1, 0, 1 / 3],
+    [0, 0, 0],
+  ]);
+  const thirdShort = lineString([
+    [0, 0, 0],
+    [3, 0, 1],
+  ]);
+  t.equal(
+    equal(thirdFwd, thirdShort, { precision: Infinity }),
+    equal(thirdRev, thirdShort, { precision: Infinity }),
+    "directional symmetry for non-dyadic 1/3 Z at precision Infinity"
+  );
+  t.true(
+    equal(thirdFwd, thirdShort, { precision: 6 }),
+    "1/3 Z collapses at precision 6 (fwd)"
+  );
+  t.true(
+    equal(thirdRev, thirdShort, { precision: 6 }),
+    "1/3 Z collapses at precision 6 (rev)"
+  );
+
+  // Validation parity & frozen 3D inputs
+  t.throws(
+    () =>
+      equalRaw(
+        {
+          type: "LineString",
+          coordinates: [
+            [0, 0, 0],
+            [1, 1, NaN],
+            [2, 2, 0],
+          ],
+        },
+        {
+          type: "LineString",
+          coordinates: [
+            [0, 0, 0],
+            [2, 2, 0],
+          ],
+        }
+      ),
+    /finite/,
+    "3D NaN Z throws"
+  );
+  t.throws(
+    () =>
+      equalRaw(
+        {
+          type: "Polygon",
+          coordinates: [
+            [
+              [0, 0, 0],
+              [10, 0, 0],
+              [10, 10, 0],
+              [0, 10, 0],
+              [0, 0, 50],
+            ],
+          ],
+        },
+        polyFlat
+      ),
+    /first and last points not equal/,
+    "3D polygon mismatched closing Z throws"
+  );
+  const frozen3d = deepFreeze(
+    polygon([
+      [
+        [0, 0, 0],
+        [5, 0, 100],
+        [10, 0, 0],
+        [10, 10, 0],
+        [0, 10, 0],
+        [0, 0, 0],
+      ],
+    ])
+  );
+  t.true(
+    equal(frozen3d, polySpikeSeam, { precision: Infinity }),
+    "deep-frozen 3D polygon equals rotated seam copy"
+  );
+
+  // Randomized 3D/4D closed LineString & Polygon rotation/reversal/symmetry fuzz
+  const rng = mulberry32(20261201);
+  let fuzzViolations = 0;
+  for (let i = 0; i < 100; i++) {
+    const is4D = i % 3 === 0;
+    const z0 = Math.floor(rng() * 50) - 25;
+    const z1 = Math.floor(rng() * 50) - 25;
+    const z2 = Math.floor(rng() * 50) - 25;
+    const z3 = Math.floor(rng() * 50) - 25;
+    const spikeDelta = (rng() < 0.5 ? 1 : -1) * (10 + Math.floor(rng() * 90));
+    const mk = (x: number, y: number, z: number, m: number): number[] =>
+      is4D ? [x, y, z, m] : [x, y, z];
+    const c0 = mk(0, 0, z0, 10);
+    const c1 = mk(10, 0, z1, 20);
+    const c2 = mk(10, 10, z2, 30);
+    const c3 = mk(0, 10, z3, 40);
+    const colMid = mk(10, 5, (z1 + z2) / 2, 25);
+    const spike = mk(5, 0, (z0 + z1) / 2 + spikeDelta, 15);
+    const openBase = [c0, spike, c1, colMid, c2, c3];
+    const rot = Math.floor(rng() * openBase.length);
+    const rotated = openBase.slice(rot).concat(openBase.slice(0, rot));
+    if (rng() < 0.5) rotated.reverse();
+    rotated.push(rotated[0].slice());
+    const expected = [c0, spike, c1, c2, c3, c0.slice()];
+    const flat = [c0, c1, c2, c3, c0.slice()];
+    const opts = i % 2 === 0 ? { precision: Infinity } : { precision: 6 };
+    if (
+      !equal(lineString(rotated), lineString(expected), opts) ||
+      !equal(lineString(expected), lineString(rotated), opts) ||
+      equal(lineString(rotated), lineString(flat), opts) ||
+      !equal(polygon([rotated]), polygon([expected]), opts) ||
+      !equal(polygon([expected]), polygon([rotated]), opts) ||
+      equal(polygon([rotated]), polygon([flat]), opts)
+    ) {
+      fuzzViolations++;
+    }
+  }
+  t.equal(
+    fuzzViolations,
+    0,
+    "0/100 randomized 3D/4D rotation/reversal/symmetry violations"
+  );
+  t.end();
+});
+
+test("turf-boolean-equal -- C92-F2 open near-closed LineString endpoint checking and symmetry", (t) => {
+  const nc1 = lineString([
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [9e-7, 0],
+  ]);
+  const nc1Rev = lineString([
+    [9e-7, 0],
+    [0, 10],
+    [10, 10],
+    [10, 0],
+    [0, 0],
+  ]);
+  const nc2 = lineString([
+    [-9e-7, 0],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [-9e-7, 0],
+  ]);
+
+  t.false(
+    equal(nc1, nc2, { precision: 6 }),
+    "open near-closed nc1 != closed nc2 when end diff >= tol (AB)"
+  );
+  t.false(
+    equal(nc2, nc1, { precision: 6 }),
+    "open near-closed nc1 != closed nc2 when end diff >= tol (BA)"
+  );
+  t.false(
+    equal(nc1Rev, nc2, { precision: 6 }),
+    "reversed open near-closed nc1_rev != closed nc2 (AB)"
+  );
+  t.false(
+    equal(nc2, nc1Rev, { precision: 6 }),
+    "reversed open near-closed nc1_rev != closed nc2 (BA)"
+  );
+  t.true(
+    equal(nc1, nc1Rev, { precision: 6 }),
+    "open near-closed LineString equals its own reversal"
+  );
+
+  const ncOpenB = lineString([
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [-9e-7, 0],
+  ]);
+  t.false(
+    equal(nc1, ncOpenB, { precision: 6 }),
+    "two open near-closed LineStrings with endpoint diff 1.8e-6 >= tol"
+  );
+
+  const closedRing = lineString([
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+  ]);
+  const openSameSeam = lineString([
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [1e-7, 0],
+  ]);
+  const openRotatedGap = lineString([
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+    [10 + 1e-7, 0],
+  ]);
+  t.true(
+    equal(closedRing, openSameSeam, { precision: 6 }),
+    "same-seam open near-closed within tol matches closed"
+  );
+  t.true(
+    equal(
+      closedRing,
+      lineString(openSameSeam.geometry.coordinates.slice().reverse()),
+      { precision: 6 }
+    ),
+    "reversed same-seam open near-closed within tol matches closed"
+  );
+  t.false(
+    equal(closedRing, openRotatedGap, { precision: 6 }),
+    "open near-closed path is not rotation-invariant like a closed ring"
+  );
+
+  // Randomized near-closed open LineString reversal/symmetry fuzz
+  const rng = mulberry32(77665544);
+  let violations = 0;
+  for (let i = 0; i < 100; i++) {
+    const tol = 1e-6;
+    const exceed = i % 2 === 0;
+    const gap = exceed
+      ? (0.55 + rng() * 0.4) * tol
+      : (0.1 + rng() * 0.35) * tol;
+    const end2 = exceed ? -gap : (rng() * 2 - 1) * 0.35 * tol;
+    const p1 = [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+      [gap, 0],
+    ];
+    const p2 =
+      i % 4 < 2
+        ? [
+            [end2, 0],
+            [10, 0],
+            [10, 10],
+            [0, 10],
+            [end2, 0],
+          ]
+        : [
+            [0, 0],
+            [10, 0],
+            [10, 10],
+            [0, 10],
+            [end2, 0],
+          ];
+    const l1 = lineString(p1);
+    const l1Rev = lineString(p1.slice().reverse());
+    const l2 = lineString(p2);
+    const expected =
+      Math.abs(p1[0][0] - p2[0][0]) < tol &&
+      Math.abs(p1[4][0] - p2[4][0]) < tol;
+    if (
+      equal(l1, l2, { precision: 6 }) !== expected ||
+      equal(l2, l1, { precision: 6 }) !== expected ||
+      equal(l1Rev, l2, { precision: 6 }) !== expected ||
+      !equal(l1, l1Rev, { precision: 6 })
+    ) {
+      violations++;
+    }
+  }
+  t.equal(
+    violations,
+    0,
+    "0/100 randomized near-closed open LineString symmetry violations"
+  );
+  t.end();
+});

@@ -25,6 +25,10 @@ interface CleanCache {
 }
 
 const ULP_COLLINEAR_FACTOR = 64 * Number.EPSILON;
+const SPLITTER = 134217729;
+const F64_VIEW = new DataView(new ArrayBuffer(8));
+const INVALID_COORDS =
+  "Coordinates must contain arrays of at least two finite numbers";
 
 const SUPPORTED_GEOMETRY_TYPES = new Set([
   "Point",
@@ -306,33 +310,388 @@ function normalizeGeometry(
     return { type: "GeometryCollection", geometries: children };
   }
 
-  const cleaned = cleanCoords(geom);
-  switch (cleaned.type) {
-    case "Point":
-      return { type: "Point", coordinates: cleaned.coordinates };
-    case "MultiPoint":
-      return { type: "MultiPoint", coordinates: cleaned.coordinates };
+  if (!geomHasExtraDim(geom)) {
+    const cleaned = cleanCoords(geom);
+    switch (cleaned.type) {
+      case "Point":
+        return { type: "Point", coordinates: cleaned.coordinates };
+      case "MultiPoint":
+        return { type: "MultiPoint", coordinates: cleaned.coordinates };
+      case "LineString":
+        return {
+          type: "LineString",
+          coordinates: cleanExactLine(cleaned.coordinates),
+        };
+      case "MultiLineString":
+        return {
+          type: "MultiLineString",
+          coordinates: cleaned.coordinates.map(cleanExactLine),
+        };
+      case "Polygon":
+        return {
+          type: "Polygon",
+          coordinates: cleaned.coordinates,
+        };
+      case "MultiPolygon":
+        return {
+          type: "MultiPolygon",
+          coordinates: cleaned.coordinates,
+        };
+    }
+  }
+
+  switch (geom.type) {
     case "LineString":
       return {
         type: "LineString",
-        coordinates: cleanExactLine(cleaned.coordinates),
+        coordinates: cleanExactLine(cleanLineND(geom.coordinates, false)),
       };
-    case "MultiLineString":
-      return {
-        type: "MultiLineString",
-        coordinates: cleaned.coordinates.map(cleanExactLine),
-      };
-    case "Polygon":
-      return {
-        type: "Polygon",
-        coordinates: cleaned.coordinates,
-      };
-    case "MultiPolygon":
-      return {
-        type: "MultiPolygon",
-        coordinates: cleaned.coordinates,
-      };
+    case "MultiLineString": {
+      const raw: unknown = geom.coordinates;
+      if (!Array.isArray(raw)) throw new Error(INVALID_COORDS);
+      const lines: Position[][] = [];
+      for (let i = 0; i < raw.length; i++) {
+        if (!(i in raw)) throw new Error(INVALID_COORDS);
+        lines.push(cleanExactLine(cleanLineND(raw[i], false)));
+      }
+      return { type: "MultiLineString", coordinates: lines };
+    }
+    case "Polygon": {
+      const raw: unknown = geom.coordinates;
+      if (!Array.isArray(raw)) throw new Error(INVALID_COORDS);
+      const rings: Position[][] = [];
+      for (let i = 0; i < raw.length; i++) {
+        if (!(i in raw)) throw new Error(INVALID_COORDS);
+        rings.push(cleanLineND(raw[i], true));
+      }
+      return { type: "Polygon", coordinates: rings };
+    }
+    case "MultiPolygon": {
+      const raw: unknown = geom.coordinates;
+      if (!Array.isArray(raw)) throw new Error(INVALID_COORDS);
+      const polys: Position[][][] = [];
+      for (let i = 0; i < raw.length; i++) {
+        if (!(i in raw) || !Array.isArray(raw[i])) {
+          throw new Error(INVALID_COORDS);
+        }
+        const poly = raw[i] as unknown[];
+        const rings: Position[][] = [];
+        for (let j = 0; j < poly.length; j++) {
+          if (!(j in poly)) throw new Error(INVALID_COORDS);
+          rings.push(cleanLineND(poly[j], true));
+        }
+        polys.push(rings);
+      }
+      return { type: "MultiPolygon", coordinates: polys };
+    }
+    case "Point": {
+      const cleaned = cleanCoords(geom);
+      return { type: "Point", coordinates: cleaned.coordinates };
+    }
+    case "MultiPoint": {
+      const cleaned = cleanCoords(geom);
+      return { type: "MultiPoint", coordinates: cleaned.coordinates };
+    }
   }
+}
+
+function clonePosition(pos: Position): Position {
+  return pos.length === 2 ? [pos[0], pos[1]] : pos.slice();
+}
+
+function validatePosition(pos: unknown): Position {
+  if (!Array.isArray(pos)) {
+    throw new Error(INVALID_COORDS);
+  }
+  const len = pos.length;
+  if (len === 2) {
+    const x: unknown = pos[0];
+    const y: unknown = pos[1];
+    if (
+      typeof x === "number" &&
+      typeof y === "number" &&
+      Number.isFinite(x) &&
+      Number.isFinite(y)
+    ) {
+      return pos as Position;
+    }
+    throw new Error(INVALID_COORDS);
+  }
+  if (len < 2) {
+    throw new Error(INVALID_COORDS);
+  }
+  for (let i = 0; i < len; i++) {
+    const v: unknown = pos[i];
+    if (!(i in pos) || typeof v !== "number" || !Number.isFinite(v)) {
+      throw new Error(INVALID_COORDS);
+    }
+  }
+  return pos as Position;
+}
+
+function lineHasExtraDim(line: unknown): boolean {
+  if (!Array.isArray(line)) return false;
+  for (let i = 0; i < line.length; i++) {
+    const p: unknown = line[i];
+    if (Array.isArray(p) && p.length > 2) return true;
+  }
+  return false;
+}
+
+function geomHasExtraDim(
+  geom: Exclude<Geometry, { type: "GeometryCollection" }>
+): boolean {
+  switch (geom.type) {
+    case "Point":
+    case "MultiPoint":
+      return false;
+    case "LineString":
+      return lineHasExtraDim(geom.coordinates);
+    case "MultiLineString":
+    case "Polygon": {
+      const raw: unknown = geom.coordinates;
+      if (!Array.isArray(raw)) return false;
+      for (let i = 0; i < raw.length; i++) {
+        if (lineHasExtraDim(raw[i])) return true;
+      }
+      return false;
+    }
+    case "MultiPolygon": {
+      const raw: unknown = geom.coordinates;
+      if (!Array.isArray(raw)) return false;
+      for (let i = 0; i < raw.length; i++) {
+        const poly: unknown = raw[i];
+        if (!Array.isArray(poly)) continue;
+        for (let j = 0; j < poly.length; j++) {
+          if (lineHasExtraDim(poly[j])) return true;
+        }
+      }
+      return false;
+    }
+  }
+}
+
+function isSafeFloatCoord(x: number): boolean {
+  const ax = Math.abs(x);
+  return ax === 0 || (ax >= 1e-120 && ax <= 1e120);
+}
+
+function twoProdErr(a: number, b: number, x: number): number {
+  const ca = SPLITTER * a;
+  const ahi = ca - (ca - a);
+  const alo = a - ahi;
+  const cb = SPLITTER * b;
+  const bhi = cb - (cb - b);
+  const blo = b - bhi;
+  return alo * blo - (x - ahi * bhi - alo * bhi - ahi * blo);
+}
+
+function floatToDyadic(x: number): [bigint, number] {
+  if (x === 0) return [0n, 0];
+  F64_VIEW.setFloat64(0, x, false);
+  const bits = F64_VIEW.getBigUint64(0, false);
+  const neg = bits >> 63n !== 0n;
+  const expBits = Number((bits >> 52n) & 0x7ffn);
+  const frac = bits & 0xfffffffffffffn;
+  const mag = expBits === 0 ? frac : (1n << 52n) | frac;
+  const exp = expBits === 0 ? -1074 : expBits - 1075;
+  return [neg ? -mag : mag, exp];
+}
+
+function align3(v0: number, v1: number, v2: number): [bigint, bigint, bigint] {
+  const [m0, e0] = floatToDyadic(v0);
+  const [m1, e1] = floatToDyadic(v1);
+  const [m2, e2] = floatToDyadic(v2);
+  let minE = Infinity;
+  if (m0 !== 0n && e0 < minE) minE = e0;
+  if (m1 !== 0n && e1 < minE) minE = e1;
+  if (m2 !== 0n && e2 < minE) minE = e2;
+  if (minE === Infinity) return [0n, 0n, 0n];
+  return [
+    m0 === 0n ? 0n : m0 << BigInt(e0 - minE),
+    m1 === 0n ? 0n : m1 << BigInt(e1 - minE),
+    m2 === 0n ? 0n : m2 << BigInt(e2 - minE),
+  ];
+}
+
+// Exact symmetry-preserving collinearity predicate for (b - a) x (c - a) === 0 across all finite float64.
+function isPairCollinearExact(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number
+): boolean {
+  if (ax === bx && bx === cx) return true;
+  if (ay === by && by === cy) return true;
+  const ux = bx - ax;
+  const uy = by - ay;
+  const vx = cx - ax;
+  const vy = cy - ay;
+  const p1 = ux * vy;
+  const p2 = uy * vx;
+  const det = p1 - p2;
+  const errSum = Math.abs(p1) + Math.abs(p2);
+  if (
+    errSum >= 1e-240 &&
+    errSum <= 1e240 &&
+    det !== 0 &&
+    (ux === 0 ||
+      vy === 0 ||
+      uy === 0 ||
+      vx === 0 ||
+      p1 > 0 !== p2 > 0 ||
+      Math.abs(det) > 4 * Number.EPSILON * errSum)
+  ) {
+    return false;
+  }
+
+  if (
+    isSafeFloatCoord(ax) &&
+    isSafeFloatCoord(ay) &&
+    isSafeFloatCoord(bx) &&
+    isSafeFloatCoord(by) &&
+    isSafeFloatCoord(cx) &&
+    isSafeFloatCoord(cy) &&
+    isSafeFloatCoord(ux) &&
+    isSafeFloatCoord(uy) &&
+    isSafeFloatCoord(vx) &&
+    isSafeFloatCoord(vy)
+  ) {
+    let bv = bx - ux;
+    const uxErr = bx - (ux + bv) + (bv - ax);
+    bv = by - uy;
+    const uyErr = by - (uy + bv) + (bv - ay);
+    bv = cx - vx;
+    const vxErr = cx - (vx + bv) + (bv - ax);
+    bv = cy - vy;
+    const vyErr = cy - (vy + bv) + (bv - ay);
+    if (uxErr === 0 && uyErr === 0 && vxErr === 0 && vyErr === 0) {
+      if (p1 !== p2) return false;
+      return twoProdErr(ux, vy, p1) === twoProdErr(uy, vx, p2);
+    }
+  }
+
+  const [abx, bbx, cbx] = align3(ax, bx, cx);
+  const [aby, bby, cby] = align3(ay, by, cy);
+  return (bbx - abx) * (cby - aby) === (bby - aby) * (cbx - abx);
+}
+
+// Exact N-dimensional segment collinearity check (symmetric in a and c).
+function isExactPointOnSegmentND(
+  b: Position,
+  a: Position,
+  c: Position
+): boolean {
+  if (coordsExactEqual(a, b) || coordsExactEqual(b, c)) {
+    return true;
+  }
+  const dim = a.length;
+  if (b.length !== dim || c.length !== dim) {
+    return false;
+  }
+  let driveAxis = -1;
+  let maxSpan = -1;
+  for (let d = 0; d < dim; d++) {
+    const ad = a[d];
+    const bd = b[d];
+    const cd = c[d];
+    const lo = ad <= cd ? ad : cd;
+    const hi = ad >= cd ? ad : cd;
+    if (bd < lo || bd > hi) return false;
+    if (ad !== cd) {
+      const span = hi - lo;
+      if (driveAxis === -1 || span > maxSpan) {
+        maxSpan = span;
+        driveAxis = d;
+      }
+    }
+  }
+  if (driveAxis === -1) return true;
+  const ap = a[driveAxis];
+  const bp = b[driveAxis];
+  const cp = c[driveAxis];
+  for (let d = 0; d < dim; d++) {
+    if (d === driveAxis) continue;
+    if (!isPairCollinearExact(ap, a[d], bp, b[d], cp, c[d])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function cleanLineND(rawLine: unknown, isPolygon: boolean): Position[] {
+  if (!Array.isArray(rawLine)) {
+    throw new Error(INVALID_COORDS);
+  }
+  const len = rawLine.length;
+  for (let i = 0; i < len; i++) {
+    if (!(i in rawLine)) throw new Error(INVALID_COORDS);
+    validatePosition(rawLine[i]);
+  }
+  const points = rawLine as Position[];
+
+  if (isPolygon) {
+    if (len < 4) {
+      throw new Error("invalid polygon, fewer than 4 points");
+    }
+    if (!coordsExactEqual(points[0], points[len - 1])) {
+      throw new Error("invalid polygon, first and last points not equal");
+    }
+  } else if (len < 2) {
+    return len === 0 ? [] : [clonePosition(points[0])];
+  } else if (len === 2) {
+    return [clonePosition(points[0]), clonePosition(points[1])];
+  }
+
+  const newPoints: Position[] = [clonePosition(points[0])];
+  let a = 0;
+  let b = 1;
+  let c = 2;
+  while (c < len) {
+    if (isExactPointOnSegmentND(points[b], points[a], points[c])) {
+      b = c;
+    } else {
+      newPoints.push(clonePosition(points[b]));
+      a = b;
+      b++;
+      c = b;
+    }
+    c++;
+  }
+  newPoints.push(clonePosition(points[b]));
+
+  if (isPolygon) {
+    if (newPoints.length < 4) {
+      throw new Error("invalid polygon, fewer than 4 points");
+    }
+    const open = newPoints.slice(0, newPoints.length - 1);
+    let changed = true;
+    while (changed && open.length >= 3) {
+      changed = false;
+      if (isExactPointOnSegmentND(open[0], open[open.length - 1], open[1])) {
+        open.shift();
+        changed = true;
+      } else if (
+        isExactPointOnSegmentND(
+          open[open.length - 1],
+          open[open.length - 2],
+          open[0]
+        )
+      ) {
+        open.pop();
+        changed = true;
+      }
+    }
+    if (open.length < 3) {
+      throw new Error("invalid polygon, fewer than 4 points");
+    }
+    open.push(clonePosition(open[0]));
+    return open;
+  }
+
+  return newPoints;
 }
 
 function coordsExactEqual(c1: Position, c2: Position): boolean {
@@ -405,7 +764,7 @@ function isPointNearSegment(
   const dy = cy - ay;
   const len = Math.hypot(dx, dy);
   if (len === 0) {
-    return coordsEqual(a, b, tol);
+    return coordsEqual(a, b, tol) || coordsEqual(c, b, tol);
   }
   if (bx === ax && by === ay) {
     return coordsEqual(a, b, tol);
@@ -435,41 +794,6 @@ function isPointNearSegment(
       const interp = a[k] + t * (c[k] - a[k]);
       if (b[k] === interp) continue;
       if (!(Math.abs(b[k] - interp) < tol)) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-function isExactCollinearForSeam(
-  b: Position,
-  a: Position,
-  c: Position
-): boolean {
-  if (a.length !== b.length || b.length !== c.length) {
-    return false;
-  }
-  const cleaned = cleanCoords({
-    type: "LineString",
-    coordinates: [a, b, c],
-  });
-  if (cleaned.coordinates.length !== 2) {
-    return false;
-  }
-  if (a.length > 2) {
-    const dx = c[0] - a[0];
-    const dy = c[1] - a[1];
-    const denom = Math.abs(dx) >= Math.abs(dy) ? dx : dy;
-    const t =
-      denom === 0
-        ? 0
-        : Math.abs(dx) >= Math.abs(dy)
-          ? (b[0] - a[0]) / dx
-          : (b[1] - a[1]) / dy;
-    for (let k = 2; k < a.length; k++) {
-      if (a[k] === b[k] && b[k] === c[k]) continue;
-      if (b[k] !== a[k] + t * (c[k] - a[k])) {
         return false;
       }
     }
@@ -576,8 +900,8 @@ function cleanExactClosedLineSeam(ring: Position[]): Position[] {
   const m = ring.length - 1;
   if (
     m <= 3 ||
-    (!isExactCollinearForSeam(ring[0], ring[m - 1], ring[1]) &&
-      !isExactCollinearForSeam(ring[m - 1], ring[m - 2], ring[0]))
+    (!isExactPointOnSegmentND(ring[0], ring[m - 1], ring[1]) &&
+      !isExactPointOnSegmentND(ring[m - 1], ring[m - 2], ring[0]))
   ) {
     return ring;
   }
@@ -585,11 +909,11 @@ function cleanExactClosedLineSeam(ring: Position[]): Position[] {
   let changed = true;
   while (changed && open.length > 3) {
     changed = false;
-    if (isExactCollinearForSeam(open[0], open[open.length - 1], open[1])) {
+    if (isExactPointOnSegmentND(open[0], open[open.length - 1], open[1])) {
       open.shift();
       changed = true;
     } else if (
-      isExactCollinearForSeam(
+      isExactPointOnSegmentND(
         open[open.length - 1],
         open[open.length - 2],
         open[0]
@@ -867,8 +1191,8 @@ function compareLineStringsDirect(
 
   if (
     len >= 4 &&
-    coordsEqual(p1[0], p1[len - 1], tol) &&
-    coordsEqual(p2[0], p2[len - 1], tol)
+    coordsExactEqual(p1[0], p1[len - 1]) &&
+    coordsExactEqual(p2[0], p2[len - 1])
   ) {
     return compareRingsDirect(p1, p2, tol);
   }
