@@ -76,3 +76,662 @@ test("turf-truncate - prevent input mutation", (t) => {
   t.deepEqual(pt, point([120, 40]), "does mutate input");
   t.end();
 });
+
+test("turf-truncate - precision validation, overflow/underflow, and -0 normalization", (t) => {
+  const sample = point([50.1234567, 40.1234567]);
+
+  for (const bad of [
+    "abc",
+    "3",
+    null,
+    true,
+    false,
+    NaN,
+    Infinity,
+    -Infinity,
+    1.5,
+    -2.5,
+    {},
+    [],
+  ]) {
+    t.throws(
+      () =>
+        truncate(sample, {
+          precision: bad as unknown as number,
+        }),
+      /precision/i,
+      `rejects invalid precision: ${String(bad)}`
+    );
+  }
+
+  // Extreme positive precision must never produce NaN/Infinity or corrupt float64
+  const highPrecPt = point([50.123456789012344, -75.69992065429688]);
+  for (const p of [16, 22, 23, 100, 308, 309, 323, 324, 350]) {
+    const res = truncate(highPrecPt, { precision: p });
+    t.deepEqual(
+      res.geometry.coordinates,
+      [50.123456789012344, -75.69992065429688],
+      `precision ${p} preserves full float64 without overflow`
+    );
+  }
+
+  // Subnormal coordinates at precision 309..350
+  const subnormal = point([1e-320, 5e-324]);
+  t.deepEqual(
+    truncate(subnormal, { precision: 319 }).geometry.coordinates,
+    [0, 0],
+    "subnormals round to 0 at precision 319"
+  );
+  t.deepEqual(
+    truncate(subnormal, { precision: 320 }).geometry.coordinates,
+    [1e-320, 0],
+    "1e-320 preserved and 5e-324 rounded to 0 at precision 320"
+  );
+  t.deepEqual(
+    truncate(subnormal, { precision: 324 }).geometry.coordinates,
+    [1e-320, 5e-324],
+    "subnormals preserved at precision 324"
+  );
+
+  // Large finite coordinate at positive precision must not overflow to Infinity
+  const huge = point([1e305, -1e305]);
+  t.deepEqual(
+    truncate(huge, { precision: 6 }).geometry.coordinates,
+    [1e305, -1e305],
+    "large coordinate does not overflow at precision 6"
+  );
+
+  // Negative integer precision (including underflow boundary)
+  t.deepEqual(
+    truncate(point([123.45, -125]), { precision: -1 }).geometry.coordinates,
+    [120, -120],
+    "precision -1"
+  );
+  t.deepEqual(
+    truncate(point([1234, -1250]), { precision: -2 }).geometry.coordinates,
+    [1200, -1200],
+    "precision -2"
+  );
+  t.deepEqual(
+    truncate(point([7e14, -7e14]), { precision: -14 }).geometry.coordinates,
+    [7e14, -7e14],
+    "precision -14 avoids 1e-14 binary drift"
+  );
+  t.deepEqual(
+    truncate(point([50.123, -75.699]), { precision: -324 }).geometry
+      .coordinates,
+    [0, 0],
+    "precision -324 returns [0, 0] instead of NaN"
+  );
+  t.deepEqual(
+    truncate(point([50.123, -75.699]), { precision: -400 }).geometry
+      .coordinates,
+    [0, 0],
+    "precision -400 returns [0, 0]"
+  );
+  const maxValRes = truncate(point([Number.MAX_VALUE, -Number.MAX_VALUE]), {
+    precision: -308,
+  });
+  t.ok(
+    Number.isFinite(maxValRes.geometry.coordinates[0]) &&
+      Number.isFinite(maxValRes.geometry.coordinates[1]),
+    "Number.MAX_VALUE at precision -308 stays finite"
+  );
+
+  // -0 normalization across all precision regimes
+  const negZeroCases: Array<[number[], number]> = [
+    [[-0, -1e-7], 6],
+    [[-0.1, -0.5], 0],
+    [[-4, -0], -1],
+    [[-0, -5e-324], 323],
+    [[-0, -0], 350],
+  ];
+  for (const [coords, p] of negZeroCases) {
+    const out = truncate(point(coords), { precision: p }).geometry.coordinates;
+    for (const c of out) {
+      t.notOk(
+        Object.is(c, -0),
+        `no -0 for ${JSON.stringify(coords)} at precision ${p}`
+      );
+    }
+  }
+  t.end();
+});
+
+test("turf-truncate - coordinates option validation", (t) => {
+  const pt4d = point([50.1234567, 40.1234567, 1100.1234567, 9.8765432]);
+
+  for (const bad of [
+    "abc",
+    "2",
+    null,
+    true,
+    false,
+    NaN,
+    Infinity,
+    -Infinity,
+    2.5,
+    1,
+    0,
+    -0,
+    -1,
+    {},
+    [],
+  ]) {
+    t.throws(
+      () =>
+        truncate(pt4d, {
+          coordinates: bad as unknown as number,
+        }),
+      /coordinates/i,
+      `rejects invalid coordinates: ${String(bad)}`
+    );
+  }
+
+  t.deepEqual(
+    truncate(pt4d, { precision: 2, coordinates: 4 }).geometry.coordinates,
+    [50.12, 40.12, 1100.12, 9.88],
+    "coordinates 4 preserves 4D positions"
+  );
+  t.deepEqual(
+    truncate(pt4d, { precision: 2 }).geometry.coordinates,
+    [50.12, 40.12, 1100.12],
+    "default coordinates trims 4D to 3D"
+  );
+  t.deepEqual(
+    truncate(pt4d, { precision: 2, coordinates: 2 }).geometry.coordinates,
+    [50.12, 40.12],
+    "coordinates 2 trims 4D to 2D"
+  );
+  t.end();
+});
+
+test("turf-truncate - options, mutate, validation, and atomic mutate", (t) => {
+  const sample = point([50.1234567, 40.1234567]);
+
+  // Invalid options objects
+  for (const badOpts of [
+    null,
+    [],
+    6,
+    "abc",
+    true,
+    new Date(),
+    new Map(),
+    /re/,
+  ]) {
+    t.throws(
+      () => truncate(sample, badOpts as unknown as { precision?: number }),
+      /options is invalid/i,
+      `rejects invalid options: ${Object.prototype.toString.call(badOpts)}`
+    );
+  }
+
+  // Frozen options work without mutation
+  const frozenOpts = Object.freeze({ precision: 2, coordinates: 2 });
+  t.deepEqual(
+    truncate(point([1.2345, 2.3456, 99]), frozenOpts).geometry.coordinates,
+    [1.23, 2.35],
+    "frozen options work"
+  );
+  t.deepEqual(
+    truncate(sample, Object.freeze({})).geometry.coordinates,
+    [50.123457, 40.123457],
+    "empty frozen options work"
+  );
+
+  // Invalid mutate values throw (including null, which previously mutated input!)
+  for (const badMutate of [null, 0, 1, "false", "true", {}, []]) {
+    const pt = point([1.2345678, 2.3456789]);
+    t.throws(
+      () =>
+        truncate(pt, {
+          precision: 2,
+          mutate: badMutate as unknown as boolean,
+        }),
+      /mutate/i,
+      `rejects invalid mutate: ${String(badMutate)}`
+    );
+    t.deepEqual(
+      pt.geometry.coordinates,
+      [1.2345678, 2.3456789],
+      `invalid mutate ${String(badMutate)} does not mutate input`
+    );
+  }
+
+  // Invalid GeoJSON structures and non-finite / sparse coordinates
+  const sparsePos: number[] = [];
+  sparsePos[0] = 1.2345;
+  sparsePos[2] = 3.4567;
+  const sparseFeatures: GeoJSON.Feature[] = [];
+  sparseFeatures[1] = point([1.2345, 2.3456]);
+
+  const invalidInputs: Array<[string, unknown, { coordinates?: number }?]> = [
+    ["null", null],
+    ["undefined", undefined],
+    ["number", 42],
+    ["string", "Point"],
+    ["array", []],
+    ["unknown type", { type: "Circle", coordinates: [0, 0] }],
+    ["Feature with undefined geometry", { type: "Feature", properties: {} }],
+    [
+      "Feature with Feature geometry",
+      {
+        type: "Feature",
+        properties: {},
+        geometry: { type: "Feature", properties: {}, geometry: null },
+      },
+    ],
+    [
+      "FeatureCollection with null feature",
+      { type: "FeatureCollection", features: [null] },
+    ],
+    [
+      "FeatureCollection with bare geometry",
+      {
+        type: "FeatureCollection",
+        features: [{ type: "Point", coordinates: [1, 2] }],
+      },
+    ],
+    [
+      "FeatureCollection with sparse features",
+      { type: "FeatureCollection", features: sparseFeatures },
+    ],
+    ["1D Point position", { type: "Point", coordinates: [1] }],
+    ["NaN coordinate", { type: "Point", coordinates: [NaN, 1] }],
+    ["Infinity coordinate", { type: "Point", coordinates: [1, Infinity] }],
+    ["-Infinity coordinate", { type: "Point", coordinates: [-Infinity, 1] }],
+    [
+      "NaN in trimmed z coordinate",
+      { type: "Point", coordinates: [1, 2, NaN] },
+      { coordinates: 2 },
+    ],
+    ["string coordinate", { type: "Point", coordinates: [1, "2"] }],
+    ["sparse coordinate array", { type: "Point", coordinates: sparsePos }],
+  ];
+
+  for (const [label, badInput, opts] of invalidInputs) {
+    t.throws(
+      () => truncate(badInput as GeoJSON.GeoJSON, opts),
+      Error,
+      `rejects invalid input: ${label}`
+    );
+  }
+
+  // Atomic validate-before-mutate: error in feature 2 leaves feature 1 untouched
+  const fcInvalid = {
+    type: "FeatureCollection" as const,
+    features: [
+      point([1.23456789, 2.3456789, 3.456789]),
+      {
+        type: "Feature" as const,
+        properties: {},
+        geometry: {
+          type: "Point" as const,
+          coordinates: [4.56789, NaN],
+        },
+      },
+    ],
+  };
+  t.throws(
+    () => truncate(fcInvalid, { precision: 2, coordinates: 2, mutate: true }),
+    /finite numbers/i,
+    "mutate: true throws on invalid second feature"
+  );
+  t.deepEqual(
+    fcInvalid.features[0].geometry.coordinates,
+    [1.23456789, 2.3456789, 3.456789],
+    "atomic mutate leaves first feature untouched on validation failure"
+  );
+
+  // Atomic validate-before-mutate on partially frozen input
+  const frozenSecond = {
+    type: "FeatureCollection" as const,
+    features: [
+      point([1.23456789, 2.3456789]),
+      {
+        type: "Feature" as const,
+        properties: {},
+        geometry: {
+          type: "Point" as const,
+          coordinates: Object.freeze([3.456789, 4.56789]) as number[],
+        },
+      },
+    ],
+  };
+  t.throws(
+    () => truncate(frozenSecond, { precision: 2, mutate: true }),
+    TypeError,
+    "mutate: true throws on frozen second feature"
+  );
+  t.deepEqual(
+    frozenSecond.features[0].geometry.coordinates,
+    [1.23456789, 2.3456789],
+    "atomic mutate leaves first feature untouched when second feature is frozen"
+  );
+  t.end();
+});
+
+test("turf-truncate - structural clone preserves Date, BigInt, foreign members, and frozen inputs", (t) => {
+  const createdAt = new Date("2025-01-02T03:04:05.678Z");
+  const bigId = 900719925474099312345n;
+  const nestedMeta = { tags: ["a", "b"], nested: { count: 1 } };
+  const bbox = [1, 2, 3, 4] as [number, number, number, number];
+  const foreignObj = { source: "survey", weights: [10, 20] };
+
+  const feat = {
+    type: "Feature" as const,
+    id: 12345,
+    bbox,
+    extra: foreignObj,
+    properties: {
+      createdAt,
+      bigId,
+      meta: nestedMeta,
+      pattern: /abc/gi,
+      bytes: new Uint8Array([1, 2, 3]),
+      lookup: new Map([["k", { v: 1 }]]),
+      unique: new Set([1, 2]),
+    },
+    geometry: {
+      type: "Point" as const,
+      coordinates: [-75.69992065429688, 45.42509718349142, 100.1234567],
+    },
+  };
+
+  const out = truncate(feat, { precision: 3, coordinates: 2 });
+
+  t.deepEqual(out.geometry.coordinates, [-75.7, 45.425], "truncates coords");
+  t.equal(out.id, 12345, "preserves id");
+  t.deepEqual(out.bbox, [1, 2, 3, 4], "preserves bbox");
+  t.notEqual(out.bbox, feat.bbox, "clones bbox without aliasing");
+  t.deepEqual(
+    out.extra,
+    { source: "survey", weights: [10, 20] },
+    "preserves foreign member"
+  );
+  t.notEqual(out.extra, feat.extra, "clones foreign member without aliasing");
+  t.ok(out.properties.createdAt instanceof Date, "preserves Date instance");
+  t.notEqual(out.properties.createdAt, createdAt, "clones Date instance");
+  t.equal(
+    out.properties.createdAt.getTime(),
+    createdAt.getTime(),
+    "preserves Date timestamp"
+  );
+  t.equal(out.properties.bigId, bigId, "preserves BigInt value");
+  t.ok(out.properties.pattern instanceof RegExp, "preserves RegExp");
+  t.notEqual(out.properties.pattern, feat.properties.pattern, "clones RegExp");
+  t.ok(out.properties.bytes instanceof Uint8Array, "preserves Uint8Array");
+  t.notEqual(out.properties.bytes, feat.properties.bytes, "clones Uint8Array");
+  t.ok(out.properties.lookup instanceof Map, "preserves Map");
+  t.notEqual(out.properties.lookup, feat.properties.lookup, "clones Map");
+  t.ok(out.properties.unique instanceof Set, "preserves Set");
+  t.notEqual(out.properties.unique, feat.properties.unique, "clones Set");
+
+  // Verify zero aliasing on nested properties and foreign members
+  out.properties.meta.tags.push("c");
+  out.properties.meta.nested.count = 99;
+  out.extra.weights.push(30);
+  out.bbox![0] = 999;
+  t.deepEqual(nestedMeta.tags, ["a", "b"], "caller nested array unmutated");
+  t.equal(nestedMeta.nested.count, 1, "caller nested object unmutated");
+  t.deepEqual(foreignObj.weights, [10, 20], "caller foreign member unmutated");
+  t.equal(bbox[0], 1, "caller bbox unmutated");
+
+  // properties: null preserved
+  const nullPropsFeat: GeoJSON.Feature<GeoJSON.Point> = {
+    type: "Feature",
+    properties: null,
+    geometry: { type: "Point", coordinates: [1.2345678, 2.3456789] },
+  };
+  const nullPropsOut = truncate(nullPropsFeat, { precision: 3 });
+  t.equal(nullPropsOut.properties, null, "preserves properties: null");
+
+  // Deeply frozen input works when mutate is false
+  const frozenCoords = Object.freeze([1.2345678, 2.3456789, 3.456789]);
+  const frozenGeom = Object.freeze({
+    type: "Point" as const,
+    coordinates: frozenCoords as unknown as number[],
+  });
+  const frozenProps = Object.freeze({ nested: Object.freeze({ a: 1 }) });
+  const frozenFeat = Object.freeze({
+    type: "Feature" as const,
+    properties: frozenProps,
+    geometry: frozenGeom,
+  });
+  const frozenOut = truncate(frozenFeat, { precision: 2, coordinates: 2 });
+  t.deepEqual(
+    frozenOut.geometry.coordinates,
+    [1.23, 2.35],
+    "deeply frozen GeoJSON succeeds when mutate: false"
+  );
+  t.notOk(Object.isFrozen(frozenOut), "output clone is not frozen");
+
+  // __proto__ own property does not pollute prototype
+  const protoProps = JSON.parse('{"__proto__": {"polluted": true}, "ok": 1}');
+  const protoFeat = {
+    type: "Feature" as const,
+    properties: protoProps,
+    geometry: { type: "Point" as const, coordinates: [1.1234567, 2.1234567] },
+  };
+  const protoOut = truncate(protoFeat, { precision: 2 });
+  t.equal(
+    ({} as Record<string, unknown>).polluted,
+    undefined,
+    "no global prototype pollution"
+  );
+  t.ok(
+    Object.prototype.hasOwnProperty.call(protoOut.properties, "__proto__"),
+    "preserves own __proto__ property safely"
+  );
+
+  // Circular properties object clones safely without stack overflow
+  const cyclicProps: Record<string, unknown> = { name: "cycle" };
+  cyclicProps.self = cyclicProps;
+  const cyclicPropsFeat = point([1.2345678, 2.3456789], cyclicProps);
+  const cyclicPropsOut = truncate(cyclicPropsFeat, { precision: 2 });
+  t.notEqual(
+    cyclicPropsOut.properties,
+    cyclicProps,
+    "cyclic properties cloned"
+  );
+  t.equal(
+    cyclicPropsOut.properties.self,
+    cyclicPropsOut.properties,
+    "cyclic properties self-link preserved on clone"
+  );
+
+  // Empty RFC 7946 geometries
+  const emptyGeoms: GeoJSON.Geometry[] = [
+    { type: "Point", coordinates: [] },
+    { type: "MultiPoint", coordinates: [] },
+    { type: "LineString", coordinates: [] },
+    { type: "MultiLineString", coordinates: [] },
+    { type: "Polygon", coordinates: [] },
+    { type: "MultiPolygon", coordinates: [] },
+    { type: "GeometryCollection", geometries: [] },
+  ];
+  for (const g of emptyGeoms) {
+    t.deepEqual(truncate(g), g, `empty ${g.type} (mutate: false)`);
+    const clonedForMutate = JSON.parse(JSON.stringify(g)) as GeoJSON.Geometry;
+    t.deepEqual(
+      truncate(clonedForMutate, { mutate: true }),
+      g,
+      `empty ${g.type} (mutate: true)`
+    );
+  }
+  t.end();
+});
+
+test("turf-truncate - nested GeometryCollection, null geometries, DAG vs cycle", (t) => {
+  // Depth-6 nested GeometryCollection
+  let nested: GeoJSON.Geometry = {
+    type: "Point",
+    coordinates: [1.23456789, 2.34567891, 3.45678912],
+  };
+  for (let d = 0; d < 6; d++) {
+    nested = { type: "GeometryCollection", geometries: [nested] };
+  }
+  const nestedOut = truncate(nested, { precision: 3, coordinates: 2 });
+  let cursor: GeoJSON.Geometry = nestedOut;
+  for (let d = 0; d < 6; d++) {
+    t.equal(cursor.type, "GeometryCollection", `depth ${d} preserved`);
+    cursor = (cursor as GeoJSON.GeometryCollection).geometries[0];
+  }
+  t.deepEqual(
+    (cursor as GeoJSON.Point).coordinates,
+    [1.235, 2.346],
+    "depth-6 nested GeometryCollection leaf truncated"
+  );
+
+  // Deep nesting (depth 500) verifies iterative traversal without recursion overflow
+  let deep: GeoJSON.Geometry = {
+    type: "Point",
+    coordinates: [10.987654321, -20.123456789],
+  };
+  for (let d = 0; d < 500; d++) {
+    deep = { type: "GeometryCollection", geometries: [deep] };
+  }
+  const deepOut = truncate(deep, { precision: 4 });
+  let deepCursor: GeoJSON.Geometry = deepOut;
+  for (let d = 0; d < 500; d++) {
+    deepCursor = (deepCursor as GeoJSON.GeometryCollection).geometries[0];
+  }
+  t.deepEqual(
+    (deepCursor as GeoJSON.Point).coordinates,
+    [10.9877, -20.1235],
+    "depth-500 nested GeometryCollection truncated iteratively"
+  );
+
+  // Feature(null) and FeatureCollection containing Feature(null)
+  const nullFeat: GeoJSON.Feature = {
+    type: "Feature",
+    id: "null-geom",
+    properties: { tag: "unlocated" },
+    geometry: null as unknown as GeoJSON.Geometry,
+  };
+  const nullFeatOut = truncate(nullFeat, { precision: 3 });
+  t.deepEqual(nullFeatOut, nullFeat, "Feature(null) preserved (mutate: false)");
+  t.notEqual(nullFeatOut, nullFeat, "Feature(null) cloned");
+  t.equal(
+    truncate(nullFeat, { precision: 3, mutate: true }),
+    nullFeat,
+    "Feature(null) preserved (mutate: true)"
+  );
+
+  const mixedFC: GeoJSON.FeatureCollection = {
+    type: "FeatureCollection",
+    features: [nullFeat, point([1.2345678, 2.3456789])],
+  };
+  const mixedFCOut = truncate(mixedFC, { precision: 3 });
+  t.equal(mixedFCOut.features[0].geometry, null, "FC keeps null geometry");
+  t.deepEqual(
+    (mixedFCOut.features[1].geometry as GeoJSON.Point).coordinates,
+    [1.235, 2.346],
+    "FC truncates located sibling"
+  );
+
+  // GeometryCollection containing null elements
+  const gcWithNull = {
+    type: "GeometryCollection" as const,
+    geometries: [
+      null as unknown as GeoJSON.Geometry,
+      { type: "Point" as const, coordinates: [1.2345678, 2.3456789] },
+      null as unknown as GeoJSON.Geometry,
+    ],
+  };
+  const gcWithNullOut = truncate(gcWithNull, { precision: 2 });
+  t.equal(gcWithNullOut.geometries[0], null, "GC preserves leading null");
+  t.deepEqual(
+    (gcWithNullOut.geometries[1] as GeoJSON.Point).coordinates,
+    [1.23, 2.35],
+    "GC truncates non-null sibling"
+  );
+  t.equal(gcWithNullOut.geometries[2], null, "GC preserves trailing null");
+
+  // DAG-shared geometries: independent clones on mutate:false, single mutation on mutate:true
+  const sharedPt: GeoJSON.Point = {
+    type: "Point",
+    coordinates: [1.2345678, 2.3456789, 3.456789],
+  };
+  const sharedSubGC: GeoJSON.GeometryCollection = {
+    type: "GeometryCollection",
+    geometries: [sharedPt],
+  };
+  const dagGC: GeoJSON.GeometryCollection = {
+    type: "GeometryCollection",
+    geometries: [sharedSubGC, sharedSubGC, sharedPt],
+  };
+
+  const dagOut = truncate(dagGC, { precision: 3, coordinates: 2 });
+  t.notEqual(
+    dagOut.geometries[0],
+    dagOut.geometries[1],
+    "DAG sub-collections cloned independently"
+  );
+  const ptA = (dagOut.geometries[0] as GeoJSON.GeometryCollection)
+    .geometries[0] as GeoJSON.Point;
+  const ptB = (dagOut.geometries[1] as GeoJSON.GeometryCollection)
+    .geometries[0] as GeoJSON.Point;
+  const ptC = dagOut.geometries[2] as GeoJSON.Point;
+  t.notEqual(ptA, ptB, "DAG shared point cloned independently");
+  t.notEqual(ptA.coordinates, ptC.coordinates, "DAG coordinates not aliased");
+  t.deepEqual(ptA.coordinates, [1.235, 2.346], "DAG branch A truncated");
+  t.deepEqual(ptB.coordinates, [1.235, 2.346], "DAG branch B truncated");
+  t.deepEqual(ptC.coordinates, [1.235, 2.346], "DAG branch C truncated");
+  t.deepEqual(
+    sharedPt.coordinates,
+    [1.2345678, 2.3456789, 3.456789],
+    "DAG mutate:false preserves caller input"
+  );
+
+  truncate(dagGC, { precision: 3, coordinates: 2, mutate: true });
+  t.deepEqual(
+    sharedPt.coordinates,
+    [1.235, 2.346],
+    "DAG mutate:true truncates shared point cleanly"
+  );
+
+  // Cyclic GeometryCollection throws cleanly (self-cycle and 2-node cycle)
+  const siblingBeforeCycle: GeoJSON.Point = {
+    type: "Point",
+    coordinates: [9.8765432, 8.7654321],
+  };
+  const selfCycle: GeoJSON.GeometryCollection = {
+    type: "GeometryCollection",
+    geometries: [siblingBeforeCycle],
+  };
+  selfCycle.geometries.push(selfCycle);
+
+  t.throws(
+    () => truncate(selfCycle, { precision: 2 }),
+    /circular/i,
+    "rejects self-cyclic GeometryCollection (mutate: false)"
+  );
+  t.throws(
+    () => truncate(selfCycle, { precision: 2, mutate: true }),
+    /circular/i,
+    "rejects self-cyclic GeometryCollection (mutate: true)"
+  );
+  t.deepEqual(
+    siblingBeforeCycle.coordinates,
+    [9.8765432, 8.7654321],
+    "atomic mutate leaves sibling untouched when cycle detected"
+  );
+
+  const gcA: GeoJSON.GeometryCollection = {
+    type: "GeometryCollection",
+    geometries: [],
+  };
+  const gcB: GeoJSON.GeometryCollection = {
+    type: "GeometryCollection",
+    geometries: [gcA],
+  };
+  gcA.geometries.push(gcB);
+  t.throws(
+    () => truncate(gcA, { precision: 2 }),
+    /circular/i,
+    "rejects 2-node cyclic GeometryCollection"
+  );
+  t.end();
+});
