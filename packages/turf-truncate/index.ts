@@ -79,7 +79,7 @@ function truncate<T extends AllGeoJSON>(
   return cloneAndTruncateGeoJSON(rootRecord, round, coordinates) as T;
 }
 
-const FAST_EXACT_SCALED = 1125899906842624; // 2 ** 50
+const FAST_EXACT_SCALED = 35184372088832; // 2 ** 45
 const MAX_EXACT_SCALED = 9007199254740992; // 2 ** 53
 const DEKKER_SPLIT = 134217729; // 2 ** 27 + 1
 const LOG2_10_LO = 3.321928;
@@ -105,7 +105,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === null || Object.getPrototypeOf(proto) === null;
 }
 
-// Round exact product val * factor half-towards-+Infinity via Dekker twoProd (1 <= precision <= 22, 2^50 <= |hi| < 2^53)
+// Round exact product val * factor half-towards-+Infinity via Dekker twoProd (1 <= precision <= 22, 2^45 <= |hi| < 2^53)
 function roundExactProductDekker(
   val: number,
   factor: number,

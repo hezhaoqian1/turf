@@ -916,3 +916,182 @@ test("turf-truncate - exact Dekker and BigInt rounding prevents double-rounding 
   );
   t.end();
 });
+
+test("turf-truncate - exact rounding in [2^45, 2^50) eliminates double-rounding cliff (C86-F1)", (t) => {
+  // Positive-precision non-midpoint coordinates right below 2^50 (WGS84 & WebMercator)
+  const posCases: Array<[number, number, number, string]> = [
+    [
+      9.999999999996454,
+      14,
+      9.99999999999645,
+      "WGS84 lat ~10 deg at p=14 (exact frac +0.439) rounds down",
+    ],
+    [
+      -99.99999999997306,
+      13,
+      -99.9999999999731,
+      "WGS84 lon ~-100 deg at p=13 (exact frac -0.562) rounds away from 0",
+    ],
+    [
+      -9999999.999996426,
+      8,
+      -9999999.99999643,
+      "WebMercator -10,000 km at p=8 (exact frac -0.558) rounds away from 0",
+    ],
+    [
+      999999.9999997684,
+      9,
+      999999.999999768,
+      "WebMercator +1,000 km at p=9 (exact frac +0.450) rounds down",
+    ],
+    [
+      112589990684262.34,
+      1,
+      112589990684262.3,
+      "p=1 right below 2^50 (exact frac +0.4375) rounds down",
+    ],
+    [
+      28147497671075.547,
+      1,
+      28147497671075.5,
+      "p=1 in [2^48, 2^49) (exact frac +0.46875) rounds down",
+    ],
+    [
+      7036874417776.449,
+      1,
+      7036874417776.4,
+      "p=1 in [2^46, 2^47) (exact frac +0.4921875) rounds down",
+    ],
+    [
+      3518437.2088932497,
+      7,
+      3518437.2088932,
+      "WebMercator at p=7 right above 2^45 (exact frac +0.4974) rounds down",
+    ],
+  ];
+  for (const [val, precision, expected, label] of posCases) {
+    const out = truncate(point([val, 0]), { precision }).geometry
+      .coordinates[0];
+    t.equal(out, expected, label);
+    t.equal(
+      truncate(point([out, 0]), { precision }).geometry.coordinates[0],
+      out,
+      `${label} (idempotent)`
+    );
+  }
+
+  // Negative-precision double-rounding in [2^45, 2^50) routed to exact BigInt
+  const negCases: Array<[number, number, number, string]> = [
+    [
+      5.6294995342254744e16,
+      -2,
+      5.62949953422547e16,
+      "p=-2 in [2^49, 2^50) (exact frac +0.44) rounds down",
+    ],
+    [
+      -5.6294995342254656e17,
+      -3,
+      -5.62949953422547e17,
+      "p=-3 in [2^49, 2^50) (exact frac -0.56) rounds away from 0",
+    ],
+    [
+      2.814749767105545e20,
+      -6,
+      2.81474976710554e20,
+      "p=-6 in [2^48, 2^49) (exact frac +0.4847) rounds down",
+    ],
+    [
+      7.03687441775635e23,
+      -10,
+      7.0368744177563e23,
+      "p=-10 in [2^45, 2^46) (exact frac +0.4978) rounds down",
+    ],
+    [
+      1.1258999068425214e29,
+      -14,
+      1.125899906842521e29,
+      "p=-14 right below 2^50 (exact frac +0.4376) rounds down",
+    ],
+    [
+      -5.629499534225486e36,
+      -22,
+      -5.62949953422549e36,
+      "p=-22 in [2^49, 2^50) (exact frac -0.5517) rounds away from 0",
+    ],
+  ];
+  for (const [val, precision, expected, label] of negCases) {
+    const out = truncate(point([val, 0]), { precision }).geometry
+      .coordinates[0];
+    t.equal(out, expected, label);
+    t.equal(
+      truncate(point([out, 0]), { precision }).geometry.coordinates[0],
+      out,
+      `${label} (idempotent)`
+    );
+  }
+
+  // Upstream 0-bit fast-path parity across full WGS84 p=0..11 and WebMercator p=0..6
+  t.equal(
+    truncate(point([179.000000000035, 0]), { precision: 11 }).geometry
+      .coordinates[0],
+    179.00000000004,
+    "WGS84 p=11 near +-180 deg preserves upstream fast-path midpoint parity"
+  );
+  t.equal(
+    truncate(point([18000000.0000005, 0]), { precision: 6 }).geometry
+      .coordinates[0],
+    18000000.000001,
+    "WebMercator default p=6 near +-20,037 km preserves upstream fast-path midpoint parity"
+  );
+
+  // Idempotence and monotonicity across +-2^45, +-2^50, and +-2^53 boundaries
+  const buf = new ArrayBuffer(8);
+  const f64 = new Float64Array(buf);
+  const u64 = new BigUint64Array(buf);
+  const stepUlp = (x: number, delta: number): number => {
+    f64[0] = x;
+    const bits = u64[0];
+    u64[0] = x >= 0 ? bits + BigInt(delta) : bits - BigInt(delta);
+    return f64[0];
+  };
+
+  let boundaryIdempFail = 0;
+  let boundaryMonoFail = 0;
+  const scales = [2 ** 45, 2 ** 50, 2 ** 53];
+  for (const precision of [1, 8, 9, 13, 14, 22, -1, -2, -6, -14, -22]) {
+    const mult = Math.pow(10, Math.abs(precision));
+    for (const s of scales) {
+      const anchorMag = precision > 0 ? s / mult : s * mult;
+      for (const sgn of [1, -1]) {
+        const base = sgn * anchorMag;
+        const vals: number[] = [];
+        for (let d = -8; d <= 8; d++) {
+          const v = stepUlp(base, d);
+          if (Number.isFinite(v)) vals.push(v);
+        }
+        vals.sort((a, b) => a - b);
+        let prev = -Infinity;
+        for (const v of vals) {
+          const r1 = truncate(point([v, 0]), { precision }).geometry
+            .coordinates[0];
+          const r2 = truncate(point([r1, 0]), { precision }).geometry
+            .coordinates[0];
+          if (!Object.is(r1, r2)) boundaryIdempFail++;
+          if (r1 < prev) boundaryMonoFail++;
+          prev = r1;
+        }
+      }
+    }
+  }
+  t.equal(
+    boundaryIdempFail,
+    0,
+    "idempotent across +-2^45, +-2^50, and +-2^53 for positive and negative precisions"
+  );
+  t.equal(
+    boundaryMonoFail,
+    0,
+    "monotonic across +-2^45, +-2^50, and +-2^53 for positive and negative precisions"
+  );
+  t.end();
+});
