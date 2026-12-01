@@ -17,14 +17,23 @@ interface ParsedGeoJsonInput {
   geometry: Geometry | null;
 }
 
-interface CleanCache {
-  ulpRing?: Map<Position[], Position[]>;
-  tolRing?: Map<Position[], Position[]>;
-  ulpLine?: Map<Position[], Position[]>;
-  tolLine?: Map<Position[], Position[]>;
+interface BBoxInfo {
+  dim: number;
+  mixed: boolean;
+  min: number[];
+  max: number[];
 }
 
-const ULP_COLLINEAR_FACTOR = 64 * Number.EPSILON;
+interface CompareCache {
+  bboxes?: Map<Position[], BBoxInfo>;
+}
+
+interface FreeSpaceFront {
+  j: number[];
+  lo: number[];
+  hi: number[];
+}
+
 const SPLITTER = 134217729;
 const F64_VIEW = new DataView(new ArrayBuffer(8));
 const INVALID_COORDS =
@@ -737,117 +746,493 @@ function positionKey(pos: Position): string {
   return parts.join(",");
 }
 
-function isPointNearSegment(
-  b: Position,
-  a: Position,
-  c: Position,
-  tol: number
-): boolean {
-  if (a.length !== b.length || b.length !== c.length) {
-    return false;
+function cleanExactClosedLineSeam(ring: Position[]): Position[] {
+  const m = ring.length - 1;
+  if (
+    m <= 3 ||
+    (!isExactPointOnSegmentND(ring[0], ring[m - 1], ring[1]) &&
+      !isExactPointOnSegmentND(ring[m - 1], ring[m - 2], ring[0]))
+  ) {
+    return ring;
   }
-  // Canonicalize (a, c) order for bit-exact directional symmetry.
-  if (comparePositionsLex(a, c) > 0) {
-    const tmp = a;
-    a = c;
-    c = tmp;
-  }
-
-  const ax = a[0];
-  const ay = a[1];
-  const bx = b[0];
-  const by = b[1];
-  const cx = c[0];
-  const cy = c[1];
-
-  const dx = cx - ax;
-  const dy = cy - ay;
-  const len = Math.hypot(dx, dy);
-  if (len === 0) {
-    return coordsEqual(a, b, tol) || coordsEqual(c, b, tol);
-  }
-  if (bx === ax && by === ay) {
-    return coordsEqual(a, b, tol);
-  }
-  if (bx === cx && by === cy) {
-    return coordsEqual(c, b, tol);
-  }
-
-  const ux = bx - ax;
-  const uy = by - ay;
-  const nx = dx / len;
-  const ny = dy / len;
-  const proj = ux * nx + uy * ny;
-  if (!(proj >= 0 && proj <= len)) {
-    return false;
-  }
-
-  const perp = Math.abs(ux * ny - uy * nx);
-  if (!(perp < tol)) {
-    return false;
-  }
-
-  // Keep extra dimensions (e.g., Z) consistent so Z-spikes are not dropped.
-  if (a.length > 2) {
-    const t = proj / len;
-    for (let k = 2; k < a.length; k++) {
-      const interp = a[k] + t * (c[k] - a[k]);
-      if (b[k] === interp) continue;
-      if (!(Math.abs(b[k] - interp) < tol)) {
-        return false;
-      }
+  const open = ring.slice(0, m);
+  let changed = true;
+  while (changed && open.length > 3) {
+    changed = false;
+    if (isExactPointOnSegmentND(open[0], open[open.length - 1], open[1])) {
+      open.shift();
+      changed = true;
+    } else if (
+      isExactPointOnSegmentND(
+        open[open.length - 1],
+        open[open.length - 2],
+        open[0]
+      )
+    ) {
+      open.pop();
+      changed = true;
     }
   }
-  return true;
+  open.push(open[0].slice());
+  return open;
 }
 
-function allIntermediateNear(
-  pts: Position[],
-  a: number,
-  c: number,
-  tol: number
+function cleanExactLine(coords: Position[]): Position[] {
+  if (
+    coords.length >= 4 &&
+    coordsExactEqual(coords[0], coords[coords.length - 1])
+  ) {
+    return cleanExactClosedLineSeam(coords);
+  }
+  return coords;
+}
+
+function computeBBox(coords: Position[]): BBoxInfo {
+  const len = coords.length;
+  if (len === 0) {
+    return { dim: 0, mixed: false, min: [], max: [] };
+  }
+  const first = coords[0];
+  const dim = first.length;
+  const min = first.slice();
+  const max = first.slice();
+  for (let i = 1; i < len; i++) {
+    const pos = coords[i];
+    if (pos.length !== dim) {
+      return { dim, mixed: true, min, max };
+    }
+    for (let d = 0; d < dim; d++) {
+      const v = pos[d];
+      if (v < min[d]) min[d] = v;
+      if (v > max[d]) max[d] = v;
+    }
+  }
+  return { dim, mixed: false, min, max };
+}
+
+function getCachedBBox(coords: Position[], cache: CompareCache): BBoxInfo {
+  const map = (cache.bboxes ??= new Map());
+  let info = map.get(coords);
+  if (info === undefined) {
+    info = computeBBox(coords);
+    map.set(coords, info);
+  }
+  return info;
+}
+
+function bboxesWithinTol(
+  p1: Position[],
+  p2: Position[],
+  tol: number,
+  cache: CompareCache
 ): boolean {
-  const pa = pts[a];
-  const pc = pts[c];
-  for (let k = a + 1; k < c; k++) {
-    if (!isPointNearSegment(pts[k], pa, pc, tol)) {
+  const b1 = getCachedBBox(p1, cache);
+  const b2 = getCachedBBox(p2, cache);
+  if (b1.mixed || b2.mixed || b1.dim !== b2.dim || b1.dim < 2) {
+    return false;
+  }
+  for (let d = 0; d < b1.dim; d++) {
+    if (!(
+      Math.abs(b1.min[d] - b2.min[d]) < tol &&
+      Math.abs(b1.max[d] - b2.max[d]) < tol
+    )) {
       return false;
     }
   }
   return true;
 }
 
-function findMaxCollinearEnd(
-  pts: Position[],
-  a: number,
-  maxC: number,
-  tol: number
-): number {
-  if (a + 2 > maxC || !allIntermediateNear(pts, a, a + 2, tol)) {
-    return a + 1;
+function distND(a: Position, b: Position, scale: number): number {
+  const dim = a.length;
+  if (dim === 2) {
+    const dx = scale === 1 ? a[0] - b[0] : a[0] * scale - b[0] * scale;
+    const dy = scale === 1 ? a[1] - b[1] : a[1] * scale - b[1] * scale;
+    return Math.hypot(dx, dy);
   }
-  let lo = a + 2;
-  let step = 1;
-  let hi = Math.min(maxC, lo + step);
-  while (lo < maxC && allIntermediateNear(pts, a, hi, tol)) {
-    lo = hi;
-    step *= 2;
-    hi = Math.min(maxC, lo + step);
+  if (dim === 3) {
+    const dx = scale === 1 ? a[0] - b[0] : a[0] * scale - b[0] * scale;
+    const dy = scale === 1 ? a[1] - b[1] : a[1] * scale - b[1] * scale;
+    const dz = scale === 1 ? a[2] - b[2] : a[2] * scale - b[2] * scale;
+    return Math.hypot(dx, dy, dz);
   }
-  if (lo < hi) {
-    let left = lo;
-    let right = hi;
-    while (left + 1 < right) {
-      const mid = left + ((right - left) >> 1);
-      if (allIntermediateNear(pts, a, mid, tol)) {
-        left = mid;
+  if (dim === 4) {
+    const dx = scale === 1 ? a[0] - b[0] : a[0] * scale - b[0] * scale;
+    const dy = scale === 1 ? a[1] - b[1] : a[1] * scale - b[1] * scale;
+    const dz = scale === 1 ? a[2] - b[2] : a[2] * scale - b[2] * scale;
+    const dm = scale === 1 ? a[3] - b[3] : a[3] * scale - b[3] * scale;
+    return Math.hypot(dx, dy, dz, dm);
+  }
+  let maxAbs = 0;
+  for (let k = 0; k < dim; k++) {
+    const d = Math.abs(scale === 1 ? a[k] - b[k] : a[k] * scale - b[k] * scale);
+    if (!Number.isFinite(d)) return Infinity;
+    if (d > maxAbs) maxAbs = d;
+  }
+  if (maxAbs === 0) return 0;
+  let sumSq = 0;
+  for (let k = 0; k < dim; k++) {
+    const q =
+      (scale === 1 ? a[k] - b[k] : a[k] * scale - b[k] * scale) / maxAbs;
+    sumSq += q * q;
+  }
+  return maxAbs * Math.sqrt(sumSq);
+}
+
+function distWithinTol(a: Position, b: Position, tol: number): boolean {
+  const dim = a.length;
+  if (b.length !== dim) return false;
+  if (dim === 2) {
+    const dx = a[0] - b[0];
+    const dy = a[1] - b[1];
+    if (!(Math.abs(dx) < tol && Math.abs(dy) < tol)) return false;
+    return Math.hypot(dx, dy) < tol;
+  }
+  for (let k = 0; k < dim; k++) {
+    if (!(Math.abs(a[k] - b[k]) < tol)) return false;
+  }
+  return distND(a, b, 1) < tol;
+}
+
+// Computes the strict open interval (out[0], out[1]) intersected with [0, 1] where
+// ||a + t*(c - a) - p||_2 < tol. Uses -1 to represent 0 strictly inside and 2 for 1 strictly inside.
+function segmentFreeInterval(
+  p: Position,
+  a: Position,
+  c: Position,
+  tol: number,
+  out: [number, number]
+): boolean {
+  const dim = a.length;
+  if (p.length !== dim || c.length !== dim) return false;
+
+  for (let k = 0; k < dim; k++) {
+    const ak = a[k];
+    const ck = c[k];
+    const pk = p[k];
+    const lo = ak <= ck ? ak : ck;
+    const hi = ak >= ck ? ak : ck;
+    if (pk < lo && !(lo - pk < tol)) return false;
+    if (pk > hi && !(pk - hi < tol)) return false;
+  }
+
+  let swapped = false;
+  if (comparePositionsLex(a, c) > 0) {
+    const tmp = a;
+    a = c;
+    c = tmp;
+    swapped = true;
+  }
+
+  const inA = distWithinTol(p, a, tol);
+  const inC = distWithinTol(p, c, tol);
+
+  let scale = 1;
+  let len = distND(a, c, 1);
+  if (!Number.isFinite(len)) {
+    scale = 0.25;
+    len = distND(a, c, scale);
+  }
+
+  if (len === 0) {
+    if (!inA && !inC) return false;
+    out[0] = -1;
+    out[1] = 2;
+    return true;
+  }
+
+  const tolS = tol * scale;
+  let tLo: number;
+  let tHi: number;
+  let strictOverlap = false;
+
+  if (dim === 2) {
+    const dx = scale === 1 ? c[0] - a[0] : c[0] * scale - a[0] * scale;
+    const dy = scale === 1 ? c[1] - a[1] : c[1] * scale - a[1] * scale;
+    const nx = dx / len;
+    const ny = dy / len;
+    const ux = scale === 1 ? p[0] - a[0] : p[0] * scale - a[0] * scale;
+    const uy = scale === 1 ? p[1] - a[1] : p[1] * scale - a[1] * scale;
+    const sPar = ux * nx + uy * ny;
+    if (sPar <= len * 0.5) {
+      const dPerp = Math.abs(ux * ny - uy * nx);
+      if (!(dPerp < tolS)) {
+        if (!inA && !inC) return false;
+        tLo = sPar / len;
+        tHi = tLo;
       } else {
-        right = mid;
+        const deltaS = Math.sqrt((tolS - dPerp) * (tolS + dPerp));
+        strictOverlap = deltaS > 0 && sPar + deltaS > 0 && sPar - deltaS < len;
+        tLo = (sPar - deltaS) / len;
+        tHi = (sPar + deltaS) / len;
+      }
+    } else {
+      const vx = scale === 1 ? p[0] - c[0] : p[0] * scale - c[0] * scale;
+      const vy = scale === 1 ? p[1] - c[1] : p[1] * scale - c[1] * scale;
+      const sFromC = vx * nx + vy * ny;
+      const dPerp = Math.abs(vx * ny - vy * nx);
+      if (!(dPerp < tolS)) {
+        if (!inA && !inC) return false;
+        tLo = 1 + sFromC / len;
+        tHi = tLo;
+      } else {
+        const deltaS = Math.sqrt((tolS - dPerp) * (tolS + dPerp));
+        strictOverlap =
+          deltaS > 0 && sFromC + deltaS > -len && sFromC - deltaS < 0;
+        tLo = 1 + (sFromC - deltaS) / len;
+        tHi = 1 + (sFromC + deltaS) / len;
       }
     }
-    lo = left;
+  } else {
+    let sPar = 0;
+    for (let k = 0; k < dim; k++) {
+      const dk = scale === 1 ? c[k] - a[k] : c[k] * scale - a[k] * scale;
+      const uk = scale === 1 ? p[k] - a[k] : p[k] * scale - a[k] * scale;
+      sPar += uk * (dk / len);
+    }
+    const useC = sPar > len * 0.5;
+    let sRef = sPar;
+    if (useC) {
+      sRef = 0;
+      for (let k = 0; k < dim; k++) {
+        const dk = scale === 1 ? c[k] - a[k] : c[k] * scale - a[k] * scale;
+        const vk = scale === 1 ? p[k] - c[k] : p[k] * scale - c[k] * scale;
+        sRef += vk * (dk / len);
+      }
+    }
+    let maxAbs = 0;
+    for (let k = 0; k < dim; k++) {
+      const dk = scale === 1 ? c[k] - a[k] : c[k] * scale - a[k] * scale;
+      const rkBase = useC
+        ? scale === 1
+          ? p[k] - c[k]
+          : p[k] * scale - c[k] * scale
+        : scale === 1
+          ? p[k] - a[k]
+          : p[k] * scale - a[k] * scale;
+      const rk = Math.abs(rkBase - sRef * (dk / len));
+      if (rk > maxAbs) maxAbs = rk;
+    }
+    let dPerp = 0;
+    if (maxAbs > 0) {
+      let sumSq = 0;
+      for (let k = 0; k < dim; k++) {
+        const dk = scale === 1 ? c[k] - a[k] : c[k] * scale - a[k] * scale;
+        const rkBase = useC
+          ? scale === 1
+            ? p[k] - c[k]
+            : p[k] * scale - c[k] * scale
+          : scale === 1
+            ? p[k] - a[k]
+            : p[k] * scale - a[k] * scale;
+        const q = (rkBase - sRef * (dk / len)) / maxAbs;
+        sumSq += q * q;
+      }
+      dPerp = maxAbs * Math.sqrt(sumSq);
+    }
+    if (!(dPerp < tolS)) {
+      if (!inA && !inC) return false;
+      tLo = useC ? 1 + sRef / len : sRef / len;
+      tHi = tLo;
+    } else {
+      const deltaS = Math.sqrt((tolS - dPerp) * (tolS + dPerp));
+      if (useC) {
+        strictOverlap = deltaS > 0 && sRef + deltaS > -len && sRef - deltaS < 0;
+        tLo = 1 + (sRef - deltaS) / len;
+        tHi = 1 + (sRef + deltaS) / len;
+      } else {
+        strictOverlap = deltaS > 0 && sRef + deltaS > 0 && sRef - deltaS < len;
+        tLo = (sRef - deltaS) / len;
+        tHi = (sRef + deltaS) / len;
+      }
+    }
   }
-  return lo;
+
+  if (!strictOverlap && !inA && !inC) return false;
+
+  if (inA) {
+    tLo = -1;
+    if (!(tHi > 0)) tHi = Number.MIN_VALUE;
+  } else if (tLo < 0) {
+    tLo = 0;
+  }
+  if (inC) {
+    tHi = 2;
+    if (!(tLo < 1)) tLo = 1 - Number.EPSILON;
+  } else if (tHi > 1) {
+    tHi = 1;
+  }
+
+  if (strictOverlap && !(tLo < tHi && tHi > 0 && tLo < 1)) {
+    if (tLo >= 1) {
+      tLo = 1 - Number.EPSILON;
+      tHi = inC ? 2 : 1;
+    } else if (tHi <= 0) {
+      tLo = inA ? -1 : 0;
+      tHi = Number.MIN_VALUE;
+    } else {
+      tHi = tLo + Math.max(Number.MIN_VALUE, tLo * Number.EPSILON);
+      if (!inC && tHi > 1) tHi = 1;
+    }
+  }
+
+  if (!(tLo < tHi && tHi > 0 && tLo < 1)) return false;
+
+  if (swapped) {
+    let sLo = inC ? -1 : 1 - tHi;
+    let sHi = inA ? 2 : 1 - tLo;
+    if (!inC && sLo < 0) sLo = 0;
+    if (!inA && sHi > 1) sHi = 1;
+    if (inC && !(sHi > 0)) sHi = Number.MIN_VALUE;
+    if (inA && !(sLo < 1)) sLo = 1 - Number.EPSILON;
+    if (!(sLo < sHi && sHi > 0 && sLo < 1)) {
+      if (sLo >= 1) {
+        sLo = 1 - Number.EPSILON;
+        sHi = inA ? 2 : 1;
+      } else if (sHi <= 0) {
+        sLo = inC ? -1 : 0;
+        sHi = Number.MIN_VALUE;
+      } else {
+        sHi = sLo + Math.max(Number.MIN_VALUE, sLo * Number.EPSILON);
+        if (!inA && sHi > 1) sHi = 1;
+      }
+    }
+    if (!(sLo < sHi && sHi > 0 && sLo < 1)) return false;
+    out[0] = sLo;
+    out[1] = sHi;
+    return true;
+  }
+
+  out[0] = tLo;
+  out[1] = tHi;
+  return true;
+}
+
+function propagateFreeSpace(
+  p: Position[],
+  q: Position[],
+  qMod: number,
+  maxJ: number,
+  tol: number,
+  initJ: number[],
+  initLo: number[],
+  initHi: number[]
+): FreeSpaceFront | null {
+  const m = p.length - 1;
+  let curJ = initJ;
+  let curLo = initLo;
+  let curHi = initHi;
+  let nxtJ: number[] = [];
+  let nxtLo: number[] = [];
+  let nxtHi: number[] = [];
+  const iv: [number, number] = [0, 0];
+
+  for (let i = 0; i < m; i++) {
+    const pi = p[i];
+    const pi1 = p[i + 1];
+    nxtJ.length = 0;
+    nxtLo.length = 0;
+    nxtHi.length = 0;
+
+    const activeLen = curJ.length;
+    let idx = 0;
+    let hasBot = false;
+    let botLo = 0;
+    let j = curJ[0];
+
+    while (true) {
+      let hasLeft = false;
+      let lLo = 0;
+      if (idx < activeLen && curJ[idx] === j) {
+        hasLeft = true;
+        lLo = curLo[idx];
+        idx++;
+      }
+
+      if (!hasLeft && !hasBot) {
+        if (idx >= activeLen) break;
+        j = curJ[idx];
+        continue;
+      }
+
+      const qj = q[j % qMod];
+      const qj1 = q[(j + 1) % qMod];
+
+      if (segmentFreeInterval(pi1, qj, qj1, tol, iv)) {
+        const r0 = iv[0];
+        const r1 = iv[1];
+        if (hasBot) {
+          nxtJ.push(j);
+          nxtLo.push(r0);
+          nxtHi.push(r1);
+        } else {
+          const rLo = r0 > lLo ? r0 : lLo;
+          if (rLo < r1 && rLo < 1) {
+            nxtJ.push(j);
+            nxtLo.push(rLo);
+            nxtHi.push(r1);
+          }
+        }
+      }
+
+      const prevBotLo = botLo;
+      hasBot = false;
+      if (j < maxJ && segmentFreeInterval(qj1, pi, pi1, tol, iv)) {
+        const t0 = iv[0];
+        const t1 = iv[1];
+        if (hasLeft) {
+          hasBot = true;
+          botLo = t0;
+        } else {
+          const tLo = t0 > prevBotLo ? t0 : prevBotLo;
+          if (tLo < t1 && tLo < 1) {
+            hasBot = true;
+            botLo = tLo;
+          }
+        }
+      }
+
+      if (hasBot) {
+        j++;
+      } else if (idx < activeLen) {
+        j = curJ[idx];
+      } else {
+        break;
+      }
+    }
+
+    if (nxtJ.length === 0) return null;
+    const tmpJ = curJ;
+    curJ = nxtJ;
+    nxtJ = tmpJ;
+    const tmpLo = curLo;
+    curLo = nxtLo;
+    nxtLo = tmpLo;
+    const tmpHi = curHi;
+    curHi = nxtHi;
+    nxtHi = tmpHi;
+  }
+
+  return { j: curJ, lo: curLo, hi: curHi };
+}
+
+function canonicalizeOpenLine(line: Position[]): Position[] {
+  const len = line.length;
+  for (let i = 0; i < len >> 1; i++) {
+    const cmp = comparePositionsLex(line[i], line[len - 1 - i]);
+    if (cmp !== 0) {
+      return cmp > 0 ? line.slice().reverse() : line;
+    }
+  }
+  return line;
+}
+
+function comparePositionArraysLex(a: Position[], b: Position[]): number {
+  if (a.length !== b.length) return b.length - a.length;
+  for (let i = 0; i < a.length; i++) {
+    const cmp = comparePositionsLex(a[i], b[i]);
+    if (cmp !== 0) return cmp;
+  }
+  return 0;
 }
 
 function compareCyclicOrder(
@@ -896,199 +1281,187 @@ function canonicalizeRingOpen(open: Position[]): Position[] {
   return res;
 }
 
-function cleanExactClosedLineSeam(ring: Position[]): Position[] {
-  const m = ring.length - 1;
-  if (
-    m <= 3 ||
-    (!isExactPointOnSegmentND(ring[0], ring[m - 1], ring[1]) &&
-      !isExactPointOnSegmentND(ring[m - 1], ring[m - 2], ring[0]))
-  ) {
-    return ring;
-  }
-  const open = ring.slice(0, m);
-  let changed = true;
-  while (changed && open.length > 3) {
-    changed = false;
-    if (isExactPointOnSegmentND(open[0], open[open.length - 1], open[1])) {
-      open.shift();
-      changed = true;
-    } else if (
-      isExactPointOnSegmentND(
-        open[open.length - 1],
-        open[open.length - 2],
-        open[0]
-      )
-    ) {
-      open.pop();
-      changed = true;
-    }
-  }
-  open.push(open[0].slice());
-  return open;
-}
-
-function cleanExactLine(coords: Position[]): Position[] {
-  if (
-    coords.length >= 4 &&
-    coordsExactEqual(coords[0], coords[coords.length - 1])
-  ) {
-    return cleanExactClosedLineSeam(coords);
-  }
-  return coords;
-}
-
-function allCyclicSpanNear(
-  open: Position[],
-  startIdx: number,
-  endIdx: number,
-  tol: number
-): boolean {
-  const m = open.length;
-  const pa = open[startIdx];
-  const pc = open[endIdx];
-  let idx = (startIdx + 1) % m;
-  while (idx !== endIdx) {
-    if (!isPointNearSegment(open[idx], pa, pc, tol)) {
-      return false;
-    }
-    idx = (idx + 1) % m;
-  }
-  return true;
-}
-
-function cleanRingTol(ring: Position[], tol: number): Position[] {
-  const n = ring.length;
-  if (n <= 4 || !coordsExactEqual(ring[0], ring[n - 1])) {
-    return ring;
-  }
-  const open = canonicalizeRingOpen(ring.slice(0, n - 1));
-  const m = open.length;
-  const loop = [...open, open[0]];
-  const out: Position[] = [loop[0]];
-  const outIdx: number[] = [0];
-  let a = 0;
-
-  while (a < m) {
-    // Preserve invariant: out.length + (m - 1 - a) >= 3 so ring stays >= 4 positions.
-    const maxC = out.length >= 3 ? m : Math.min(m - 1, out.length + m - 3);
-    const best = findMaxCollinearEnd(loop, a, maxC, tol);
-    if (best < m) {
-      out.push(loop[best]);
-      outIdx.push(best);
-    }
-    a = best;
+function frechetOpenOneDir(p: Position[], q: Position[], tol: number): boolean {
+  const m = p.length - 1;
+  const n = q.length - 1;
+  if (!distWithinTol(p[0], q[0], tol) || !distWithinTol(p[m], q[n], tol)) {
+    return false;
   }
 
-  // Seam cleanup checks the full cyclic span of original vertices so no
-  // dropped vertex can ever accumulate drift >= tol from the replacement edge.
-  let changed = true;
-  while (changed && out.length > 3) {
-    changed = false;
-    if (allCyclicSpanNear(open, outIdx[outIdx.length - 1], outIdx[1], tol)) {
-      out.shift();
-      outIdx.shift();
-      changed = true;
-    } else if (
-      allCyclicSpanNear(open, outIdx[outIdx.length - 2], outIdx[0], tol)
-    ) {
-      out.pop();
-      outIdx.pop();
-      changed = true;
-    }
-  }
-
-  if (out.length === m) {
-    return ring;
-  }
-  out.push(out[0].slice());
-  return out;
-}
-
-function cleanOpenLineTol(line: Position[], tol: number): Position[] {
-  const len = line.length;
-  if (len <= 2) return line;
-
-  // Canonicalize open-line direction so L and L.reverse() clean identically.
-  let useReverse = false;
-  for (let i = 0; i < len >> 1; i++) {
-    const cmp = comparePositionsLex(line[i], line[len - 1 - i]);
-    if (cmp !== 0) {
-      useReverse = cmp > 0;
+  const initJ: number[] = [];
+  const initLo: number[] = [];
+  const initHi: number[] = [];
+  const iv: [number, number] = [0, 0];
+  for (let j = 0; j < n; j++) {
+    if (!segmentFreeInterval(p[0], q[j], q[j + 1], tol, iv) || !(iv[0] < 0)) {
       break;
     }
+    initJ.push(j);
+    initLo.push(iv[0]);
+    initHi.push(iv[1]);
+    if (!(iv[1] > 1)) break;
   }
-  const pts = useReverse ? line.slice().reverse() : line;
-  const last = len - 1;
-  const out: Position[] = [pts[0]];
-  let a = 0;
+  if (initJ.length === 0) return false;
 
-  while (a < last) {
-    const best = findMaxCollinearEnd(pts, a, last, tol);
-    out.push(pts[best]);
-    a = best;
-  }
-  return out.length === len ? line : out;
+  const res = propagateFreeSpace(
+    p,
+    q,
+    n + 1,
+    n - 1,
+    tol,
+    initJ,
+    initLo,
+    initHi
+  );
+  if (res === null) return false;
+  const last = res.j.length - 1;
+  return res.j[last] === n - 1 && res.hi[last] > 1;
 }
 
-function computeUlpTol(coords: Position[], tol: number): number {
-  let maxMag = 0;
-  for (let i = 0; i < coords.length; i++) {
-    const pos = coords[i];
-    const ax = Math.abs(pos[0]);
-    const ay = Math.abs(pos[1]);
-    if (ax > maxMag) maxMag = ax;
-    if (ay > maxMag) maxMag = ay;
-  }
-  const scaled = maxMag * ULP_COLLINEAR_FACTOR;
-  return scaled < tol ? scaled : tol;
-}
-
-function cleanLineTol(line: Position[], cleanTol: number): Position[] {
-  if (cleanTol === 0) return line;
-  if (line.length >= 4 && coordsExactEqual(line[0], line[line.length - 1])) {
-    return cleanRingTol(line, cleanTol);
-  }
-  return cleanOpenLineTol(line, cleanTol);
-}
-
-function getCachedRingClean(
-  ring: Position[],
+function frechetOpenLessThan(
+  p1: Position[],
+  p2: Position[],
   tol: number,
-  isUlp: boolean,
-  cache: CleanCache
-): Position[] {
-  const map = isUlp
-    ? (cache.ulpRing ??= new Map())
-    : (cache.tolRing ??= new Map());
-  const cached = map.get(ring);
-  if (cached !== undefined) return cached;
-  const cleanTol = isUlp ? computeUlpTol(ring, tol) : tol;
-  const cleaned = cleanTol === 0 ? ring : cleanRingTol(ring, cleanTol);
-  map.set(ring, cleaned);
-  if (isUlp && cleanTol === tol) {
-    (cache.tolRing ??= new Map()).set(ring, cleaned);
+  cache: CompareCache
+): boolean {
+  if (p1.length < 2 || p2.length < 2) return false;
+  if (!bboxesWithinTol(p1, p2, tol, cache)) return false;
+
+  // Canonicalize orientation and curve order for bit-exact symmetry and reversal invariance.
+  let p = canonicalizeOpenLine(p1);
+  let q = canonicalizeOpenLine(p2);
+  if (comparePositionArraysLex(p, q) > 0) {
+    const tmp = p;
+    p = q;
+    q = tmp;
   }
-  return cleaned;
+
+  if (frechetOpenOneDir(p, q, tol)) return true;
+  return frechetOpenOneDir(p, q.slice().reverse(), tol);
 }
 
-function getCachedLineClean(
-  line: Position[],
-  tol: number,
-  isUlp: boolean,
-  cache: CleanCache
-): Position[] {
-  const map = isUlp
-    ? (cache.ulpLine ??= new Map())
-    : (cache.tolLine ??= new Map());
-  const cached = map.get(line);
-  if (cached !== undefined) return cached;
-  const cleanTol = isUlp ? computeUlpTol(line, tol) : tol;
-  const cleaned = cleanLineTol(line, cleanTol);
-  map.set(line, cleaned);
-  if (isUlp && cleanTol === tol) {
-    (cache.tolLine ??= new Map()).set(line, cleaned);
+function frechetClosedOneDir(
+  p: Position[],
+  q: Position[],
+  tol: number
+): boolean {
+  const n = q.length - 1;
+  const p0 = p[0];
+  const edgeLo = new Float64Array(n);
+  const edgeHi = new Float64Array(n);
+  const edgeFree = new Uint8Array(n);
+  const iv: [number, number] = [0, 0];
+  let anyFree = false;
+
+  for (let j = 0; j < n; j++) {
+    if (segmentFreeInterval(p0, q[j], q[(j + 1) % n], tol, iv)) {
+      edgeFree[j] = 1;
+      edgeLo[j] = iv[0];
+      edgeHi[j] = iv[1];
+      anyFree = true;
+    }
   }
-  return cleaned;
+  if (!anyFree) return false;
+
+  let rStart = 0;
+  while (rStart < n) {
+    if (!edgeFree[rStart]) {
+      rStart++;
+      continue;
+    }
+    let rEnd = rStart;
+    while (
+      rEnd + 1 < n &&
+      edgeFree[rEnd + 1] &&
+      edgeHi[rEnd] > 1 &&
+      edgeLo[rEnd + 1] < 0
+    ) {
+      rEnd++;
+    }
+
+    let curStartJ = rStart;
+    let curStartLo = edgeLo[rStart];
+    const maxJ = rEnd + n;
+    const targetMinJ = rStart + n;
+    const targetMaxJ = rEnd + n;
+
+    while (true) {
+      const initJ: number[] = [curStartJ];
+      const initLo: number[] = [curStartLo];
+      const initHi: number[] = [edgeHi[curStartJ]];
+      let prevHi = edgeHi[curStartJ];
+      for (let j = curStartJ + 1; j <= maxJ && prevHi > 1; j++) {
+        const jm = j % n;
+        if (!edgeFree[jm] || !(edgeLo[jm] < 0)) break;
+        initJ.push(j);
+        initLo.push(edgeLo[jm]);
+        initHi.push(edgeHi[jm]);
+        prevHi = edgeHi[jm];
+      }
+
+      const res = propagateFreeSpace(p, q, n, maxJ, tol, initJ, initLo, initHi);
+      if (res === null) break;
+
+      let foundIdx = -1;
+      for (let k = 0; k < res.j.length; k++) {
+        const rj = res.j[k];
+        if (rj >= targetMinJ && rj <= targetMaxJ) {
+          foundIdx = k;
+          break;
+        }
+      }
+      if (foundIdx === -1) break;
+
+      const nextStartJ = res.j[foundIdx] - n;
+      const nextStartLo = res.lo[foundIdx];
+      if (
+        nextStartJ < curStartJ ||
+        (nextStartJ === curStartJ && nextStartLo <= curStartLo)
+      ) {
+        return true;
+      }
+      curStartJ = nextStartJ;
+      curStartLo = nextStartLo;
+    }
+
+    rStart = rEnd + 1;
+  }
+  return false;
+}
+
+function frechetClosedLessThan(
+  r1: Position[],
+  r2: Position[],
+  tol: number,
+  cache: CompareCache
+): boolean {
+  if (r1.length < 4 || r2.length < 4) return false;
+  if (
+    !coordsExactEqual(r1[0], r1[r1.length - 1]) ||
+    !coordsExactEqual(r2[0], r2[r2.length - 1])
+  ) {
+    return false;
+  }
+  if (!bboxesWithinTol(r1, r2, tol, cache)) return false;
+
+  // Canonicalize ring order so (r1, r2) and (r2, r1) evaluate identically,
+  // preferring the longer ring as p and shorter ring as q (smaller 2n grid).
+  let p = r1;
+  let q = r2;
+  if (r1.length < r2.length) {
+    p = r2;
+    q = r1;
+  } else if (r1.length === r2.length) {
+    const c1 = canonicalizeRingOpen(r1.slice(0, r1.length - 1));
+    const c2 = canonicalizeRingOpen(r2.slice(0, r2.length - 1));
+    if (comparePositionArraysLex(c1, c2) > 0) {
+      p = r2;
+      q = r1;
+    }
+  }
+
+  if (frechetClosedOneDir(p, q, tol)) return true;
+  return frechetClosedOneDir(p, q.slice().reverse(), tol);
 }
 
 function comparePathForward(
@@ -1152,27 +1525,11 @@ function compareRings(
   r1: Position[],
   r2: Position[],
   tol: number,
-  cache: CleanCache
+  cache: CompareCache
 ): boolean {
   if (compareRingsDirect(r1, r2, tol)) return true;
   if (tol === 0) return false;
-
-  const u1 = getCachedRingClean(r1, tol, true, cache);
-  const u2 = getCachedRingClean(r2, tol, true, cache);
-  if ((u1 !== r1 || u2 !== r2) && compareRingsDirect(u1, u2, tol)) {
-    return true;
-  }
-
-  const t1 = getCachedRingClean(r1, tol, false, cache);
-  const t2 = getCachedRingClean(r2, tol, false, cache);
-  if (
-    (t1 !== u1 || t2 !== u2) &&
-    (t1 !== r1 || t2 !== r2) &&
-    compareRingsDirect(t1, t2, tol)
-  ) {
-    return true;
-  }
-  return false;
+  return frechetClosedLessThan(r1, r2, tol, cache);
 }
 
 function compareLineStringsDirect(
@@ -1203,34 +1560,24 @@ function compareLineStrings(
   p1: Position[],
   p2: Position[],
   tol: number,
-  cache: CleanCache
+  cache: CompareCache
 ): boolean {
   if (compareLineStringsDirect(p1, p2, tol)) return true;
   if (tol === 0) return false;
 
-  const u1 = getCachedLineClean(p1, tol, true, cache);
-  const u2 = getCachedLineClean(p2, tol, true, cache);
-  if ((u1 !== p1 || u2 !== p2) && compareLineStringsDirect(u1, u2, tol)) {
-    return true;
+  const p1Closed = p1.length >= 4 && coordsExactEqual(p1[0], p1[p1.length - 1]);
+  const p2Closed = p2.length >= 4 && coordsExactEqual(p2[0], p2[p2.length - 1]);
+  if (p1Closed && p2Closed) {
+    return frechetClosedLessThan(p1, p2, tol, cache);
   }
-
-  const t1 = getCachedLineClean(p1, tol, false, cache);
-  const t2 = getCachedLineClean(p2, tol, false, cache);
-  if (
-    (t1 !== u1 || t2 !== u2) &&
-    (t1 !== p1 || t2 !== p2) &&
-    compareLineStringsDirect(t1, t2, tol)
-  ) {
-    return true;
-  }
-  return false;
+  return frechetOpenLessThan(p1, p2, tol, cache);
 }
 
 function comparePolygons(
   poly1: Position[][],
   poly2: Position[][],
   tol: number,
-  cache: CleanCache
+  cache: CompareCache
 ): boolean {
   if (poly1.length !== poly2.length) return false;
   if (poly1.length === 0) return true;
@@ -1369,7 +1716,7 @@ function compareCleanedGeometries(
   g1: CleanedGeometry,
   g2: CleanedGeometry,
   tol: number,
-  cache: CleanCache
+  cache: CompareCache
 ): boolean {
   if (g1.type !== g2.type) return false;
   switch (g1.type) {

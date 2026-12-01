@@ -1754,3 +1754,482 @@ test("turf-boolean-equal -- C92-F2 open near-closed LineString endpoint checking
   );
   t.end();
 });
+
+function transformCoords(
+  coords: number[][],
+  fn: (pos: number[]) => number[]
+): number[][] {
+  return coords.map(fn);
+}
+
+function pointToSegmentDistND(p: number[], a: number[], b: number[]): number {
+  const dim = a.length;
+  let lenSq = 0;
+  let dot = 0;
+  for (let k = 0; k < dim; k++) {
+    const dk = b[k] - a[k];
+    lenSq += dk * dk;
+    dot += (p[k] - a[k]) * dk;
+  }
+  const t = lenSq === 0 ? 0 : Math.max(0, Math.min(1, dot / lenSq));
+  let distSq = 0;
+  for (let k = 0; k < dim; k++) {
+    const r = p[k] - (a[k] + t * (b[k] - a[k]));
+    distSq += r * r;
+  }
+  return Math.sqrt(distSq);
+}
+
+function vertexHausdorffDist(p: number[][], q: number[][]): number {
+  let maxD = 0;
+  for (let i = 0; i < p.length; i++) {
+    let minD = Infinity;
+    for (let j = 0; j < q.length - 1; j++) {
+      const d = pointToSegmentDistND(p[i], q[j], q[j + 1]);
+      if (d < minD) minD = d;
+    }
+    if (minD > maxD) maxD = minD;
+  }
+  for (let i = 0; i < q.length; i++) {
+    let minD = Infinity;
+    for (let j = 0; j < p.length - 1; j++) {
+      const d = pointToSegmentDistND(q[i], p[j], p[j + 1]);
+      if (d < minD) minD = d;
+    }
+    if (minD > maxD) maxD = minD;
+  }
+  return maxD;
+}
+
+test("turf-boolean-equal -- F4 strict tolerance bound and reflection/rotation invariance", (t) => {
+  const tol = 1e-6;
+
+  // Repro 4A: 2.97x, 1.5x, 1.01x, 1.001x tol stacking must all be rejected (Line & Polygon)
+  for (const mult of [2.97, 1.5, 1.01, 1.001]) {
+    const shift = (mult / 3) * tol;
+    const l1 = lineString([
+      [0, 0],
+      [5, shift],
+      [10, 0],
+    ]);
+    const l2 = lineString([
+      [0, -shift],
+      [5, -2 * shift],
+      [10, -shift],
+    ]);
+    t.false(
+      equal(l1, l2, { precision: 6 }),
+      `F4A Line ${mult}x tol stacking rejected AB`
+    );
+    t.false(
+      equal(l2, l1, { precision: 6 }),
+      `F4A Line ${mult}x tol stacking rejected BA`
+    );
+
+    const p1 = polygon([
+      [
+        [0, 0],
+        [5, shift],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+    ]);
+    const p2 = polygon([
+      [
+        [0, -shift],
+        [5, -2 * shift],
+        [10, -shift],
+        [10, 10],
+        [0, 10],
+        [0, -shift],
+      ],
+    ]);
+    t.false(
+      equal(p1, p2, { precision: 6 }),
+      `F4A Polygon ${mult}x tol stacking rejected AB`
+    );
+    t.false(
+      equal(p2, p1, { precision: 6 }),
+      `F4A Polygon ${mult}x tol stacking rejected BA`
+    );
+  }
+
+  // Positive control: total separation 0.96x tol < tol is accepted
+  const sPos = 0.32e-6;
+  t.true(
+    equal(
+      lineString([
+        [0, 0],
+        [5, sPos],
+        [10, 0],
+      ]),
+      lineString([
+        [0, -sPos],
+        [5, -2 * sPos],
+        [10, -sPos],
+      ]),
+      { precision: 6 }
+    ),
+    "F4A positive control 0.96x tol accepted"
+  );
+  t.false(
+    equal(
+      lineString([
+        [0, 0],
+        [5, tol],
+        [10, 0],
+      ]),
+      lineString([
+        [0, 0],
+        [10, 0],
+      ]),
+      { precision: 6 }
+    ),
+    "F4 exact 1.0x tol boundary rejected"
+  );
+
+  // Repro 4B: non-monotonic intermediate vertices must be reflection, rotation, and reversal invariant
+  const qACoords = [
+    [0, 0],
+    [5, 1.15e-6],
+    [6, 0.35e-6],
+    [10, 2.2e-6],
+  ];
+  const qBCoords = [
+    [0, 0],
+    [10, 2.2e-6],
+  ];
+  const pACoords = [
+    [0, 0],
+    [5, 1.5e-6],
+    [6, 0.5e-6],
+    [10, 2.2e-6],
+  ];
+  const pBCoords = [
+    [0, 0],
+    [10, 2.2e-6],
+  ];
+
+  const transforms: Array<[string, (pos: number[]) => number[]]> = [
+    ["identity", (p) => [p[0], p[1]]],
+    ["reflectX", (p) => [-p[0], p[1]]],
+    ["reflectY", (p) => [p[0], -p[1]]],
+    ["swapXY", (p) => [p[1], p[0]]],
+    [
+      "rotate37deg",
+      (p) => {
+        const a = (37 * Math.PI) / 180;
+        const c = Math.cos(a);
+        const s = Math.sin(a);
+        return [p[0] * c - p[1] * s, p[0] * s + p[1] * c];
+      },
+    ],
+    [
+      "rotate143deg",
+      (p) => {
+        const a = (143 * Math.PI) / 180;
+        const c = Math.cos(a);
+        const s = Math.sin(a);
+        return [p[0] * c - p[1] * s, p[0] * s + p[1] * c];
+      },
+    ],
+  ];
+
+  for (const [label, fn] of transforms) {
+    const qa = lineString(transformCoords(qACoords, fn));
+    const qb = lineString(transformCoords(qBCoords, fn));
+    const pa = lineString(transformCoords(pACoords, fn));
+    const pb = lineString(transformCoords(pBCoords, fn));
+    t.true(equal(qa, qb, { precision: 6 }), `F4B qA vs qB (${label}) AB`);
+    t.true(equal(qb, qa, { precision: 6 }), `F4B qA vs qB (${label}) BA`);
+    t.true(equal(pa, pb, { precision: 6 }), `F4B pA vs pB (${label}) AB`);
+    t.true(equal(pb, pa, { precision: 6 }), `F4B pA vs pB (${label}) BA`);
+  }
+
+  // Polygon analogue of F4B under reflection
+  const poly4BA = [...pACoords, [10, 10], [0, 10], [0, 0]];
+  const poly4BB = [...pBCoords, [10, 10], [0, 10], [0, 0]];
+  t.true(
+    equal(polygon([poly4BA]), polygon([poly4BB]), { precision: 6 }),
+    "F4B Polygon pA vs pB"
+  );
+  t.true(
+    equal(
+      polygon([transformCoords(poly4BA, (p) => [-p[0], p[1]])]),
+      polygon([transformCoords(poly4BB, (p) => [-p[0], p[1]])]),
+      { precision: 6 }
+    ),
+    "F4B Polygon pA vs pB reflectX"
+  );
+
+  // Mutual different extra vertices on both curves & different mid-edge seams on both rings
+  t.true(
+    equal(
+      lineString([
+        [0, 0],
+        [3, 0.2e-6],
+        [10, 0],
+      ]),
+      lineString([
+        [0, 0],
+        [7, -0.2e-6],
+        [10, 0],
+      ]),
+      { precision: 6 }
+    ),
+    "F4 extra vertices at distinct positions on both open lines"
+  );
+  const seamRing1 = [
+    [3, 0.2e-6],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+    [3, 0.2e-6],
+  ];
+  const seamRing2 = [
+    [7, -0.2e-6],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+    [7, -0.2e-6],
+  ];
+  t.true(
+    equal(polygon([seamRing1]), polygon([seamRing2]), { precision: 6 }),
+    "F4 distinct mid-edge seams on both polygon rings"
+  );
+  t.true(
+    equal(polygon([seamRing1]), polygon([seamRing2.slice().reverse()]), {
+      precision: 6,
+    }),
+    "F4 distinct mid-edge seams reversed"
+  );
+
+  // Interior backtracking and cyclic bottleneck fixed-point verification
+  t.false(
+    equal(
+      lineString([
+        [0, 0],
+        [2, 0],
+        [1, 0],
+        [3, 0],
+      ]),
+      lineString([
+        [0, 0],
+        [3, 0],
+      ]),
+      { precision: 6 }
+    ),
+    "F4 interior backtracking along line rejected"
+  );
+  const unitBox = polygon([
+    [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+      [0, 0],
+    ],
+  ]);
+  const cyclicBottleneckFail = polygon([
+    [
+      [5, 0],
+      [3.99, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+      [0, 0],
+      [6.01, 0],
+      [5, 0],
+    ],
+  ]);
+  const cyclicBottleneckPass = polygon([
+    [
+      [5, 0],
+      [4.05, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+      [0, 0],
+      [5.95, 0],
+      [5, 0],
+    ],
+  ]);
+  t.false(
+    equal(cyclicBottleneckFail, unitBox, { precision: 0 }),
+    "F4 cyclic bottleneck d_F=1.01 > 1.0 rejected"
+  );
+  t.true(
+    equal(cyclicBottleneckPass, unitBox, { precision: 0 }),
+    "F4 cyclic bottleneck d_F=0.95 < 1.0 accepted"
+  );
+
+  // Randomized invariance & Hausdorff separation fuzz (300 LineString + Polygon cases)
+  const rng = mulberry32(20261205);
+  let violations = 0;
+  for (let i = 0; i < 150; i++) {
+    const base: number[][] = [
+      [0, 0],
+      [4 + rng() * 6, (rng() - 0.5) * 4],
+      [10 + rng() * 6, (rng() - 0.5) * 4],
+    ];
+    const exceed = i % 2 === 0;
+    const mid1 = [
+      0.5 * (base[0][0] + base[1][0]),
+      0.5 * (base[0][1] + base[1][1]) + (exceed ? 0.55e-6 : 0.2e-6),
+    ];
+    const mid2 = [
+      0.5 * (base[0][0] + base[1][0]),
+      0.5 * (base[0][1] + base[1][1]) - (exceed ? 0.55e-6 : 0.2e-6),
+    ];
+    const lA = [base[0], mid1, base[1], base[2]];
+    const lB = exceed
+      ? [
+          [base[0][0], base[0][1] - 0.2e-6],
+          mid2,
+          [base[1][0], base[1][1] - 0.2e-6],
+          [base[2][0], base[2][1] - 0.2e-6],
+        ]
+      : [base[0], base[1], base[2]];
+    const fA = lineString(lA);
+    const fB = lineString(lB);
+    const ab = equal(fA, fB, { precision: 6 });
+    const ba = equal(fB, fA, { precision: 6 });
+    const rx = equal(
+      lineString(transformCoords(lA, (p) => [-p[0], p[1]])),
+      lineString(transformCoords(lB, (p) => [-p[0], p[1]])),
+      { precision: 6 }
+    );
+    const rev = equal(lineString(lA.slice().reverse()), fB, { precision: 6 });
+    const h = vertexHausdorffDist(lA, lB);
+    if (ab !== ba || rx !== ab || rev !== ab || (h >= 1.001 * tol && ab)) {
+      violations++;
+    }
+
+    const rA = [...lA, [base[2][0], 12], [0, 12], base[0].slice()];
+    const rB = [...lB, [base[2][0], 12], [0, 12], lB[0].slice()];
+    const pAB = equal(polygon([rA]), polygon([rB]), { precision: 6 });
+    const pBA = equal(polygon([rB]), polygon([rA]), { precision: 6 });
+    const pRX = equal(
+      polygon([transformCoords(rA, (p) => [-p[0], p[1]])]),
+      polygon([transformCoords(rB, (p) => [-p[0], p[1]])]),
+      { precision: 6 }
+    );
+    const pH = vertexHausdorffDist(rA, rB);
+    if (pAB !== pBA || pRX !== pAB || (pH >= 1.001 * tol && pAB)) {
+      violations++;
+    }
+  }
+  t.equal(
+    violations,
+    0,
+    "0/300 randomized F4 symmetry/reflection/Hausdorff violations"
+  );
+  t.end();
+});
+
+test("turf-boolean-equal -- F5 full N-D vertical and near-vertical 3D/4D projection", (t) => {
+  // Repro 5A: vertical 3D LineString with tiny XY perturbation at interior Z
+  const v1 = lineString([
+    [0, 0, 0],
+    [0, 0, 10],
+  ]);
+  const v2 = lineString([
+    [0, 0, 0],
+    [1e-9, 0, 5],
+    [0, 0, 10],
+  ]);
+  t.true(equal(v1, v2, { precision: 6 }), "F5A vertical 3D prec=6 AB");
+  t.true(equal(v2, v1, { precision: 6 }), "F5A vertical 3D prec=6 BA");
+  t.true(equal(v1, v2, { precision: 8 }), "F5A vertical 3D prec=8");
+  t.false(equal(v1, v2, { precision: 9 }), "F5A vertical 3D prec=9 rejected");
+
+  // Repro 5B: near-vertical 3D LineString (no XY-only len amplification)
+  const nv1 = lineString([
+    [0, 0, 0],
+    [0, 1e-8, 10],
+  ]);
+  const nv2 = lineString([
+    [0, 0, 0],
+    [0, 0.5e-8 + 1e-12, 5],
+    [0, 1e-8, 10],
+  ]);
+  t.true(equal(nv1, nv2, { precision: 6 }), "F5B near-vertical 3D prec=6 AB");
+  t.true(equal(nv2, nv1, { precision: 6 }), "F5B near-vertical 3D prec=6 BA");
+  t.true(equal(nv1, nv2, { precision: 11 }), "F5B near-vertical 3D prec=11");
+  t.false(
+    equal(nv1, nv2, { precision: 12 }),
+    "F5B near-vertical 3D prec=12 rejected"
+  );
+
+  // Vertical 3D Polygon & 4D LineString
+  const vp1 = polygon([
+    [
+      [0, 0, 0],
+      [0, 0, 10],
+      [10, 0, 10],
+      [10, 0, 0],
+      [0, 0, 0],
+    ],
+  ]);
+  const vp2 = polygon([
+    [
+      [0, 0, 0],
+      [1e-9, 0, 5],
+      [0, 0, 10],
+      [10, 0, 10],
+      [10, 0, 0],
+      [0, 0, 0],
+    ],
+  ]);
+  t.true(equal(vp1, vp2, { precision: 6 }), "F5A vertical 3D Polygon AB");
+  t.true(equal(vp2, vp1, { precision: 6 }), "F5A vertical 3D Polygon BA");
+
+  const v4d1 = lineString([
+    [0, 0, 0, 0],
+    [0, 0, 0, 100],
+  ]);
+  const v4d2 = lineString([
+    [0, 0, 0, 0],
+    [1e-9, -1e-9, 1e-9, 50],
+    [0, 0, 0, 100],
+  ]);
+  t.true(equal(v4d1, v4d2, { precision: 6 }), "F5A vertical 4D LineString AB");
+  t.true(equal(v4d2, v4d1, { precision: 6 }), "F5A vertical 4D LineString BA");
+
+  // Extreme coordinate scale safety (1e12 and 1e308)
+  t.true(
+    equal(
+      lineString([
+        [0, 0],
+        [1e12, 0],
+      ]),
+      lineString([
+        [0, 0],
+        [5e11, 0.5e-6],
+        [1e12, 0],
+      ]),
+      { precision: 6 }
+    ),
+    "F5 extreme 1e12 segment sub-ULP safety"
+  );
+  t.true(
+    equal(
+      lineString([
+        [-1e308, 0],
+        [1e308, 0],
+      ]),
+      lineString([
+        [-1e308, 0],
+        [0, 0.5e-6],
+        [1e308, 0],
+      ]),
+      { precision: 6 }
+    ),
+    "F5 extreme 1e308 overflow safety"
+  );
+  t.end();
+});
