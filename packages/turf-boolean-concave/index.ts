@@ -62,7 +62,7 @@ function booleanConcave(polygon: Feature<Polygon> | Polygon): boolean {
 
   for (let h = 1; h < rings.length; h++) {
     const holePts = buildDeduplicatedRing(rings[h], amEast);
-    if (holePts.length >= 3 && ringSignedAreaSign(holePts) !== 0) {
+    if (holePts.length >= 3 && hasNonCollinearPoint(holePts)) {
       return true;
     }
   }
@@ -406,92 +406,15 @@ function isOuterRingConcave(dedup: Pt[]): boolean {
   return false;
 }
 
-function ringSignedAreaBigSign(pts: Pt[]): -1 | 0 | 1 {
-  const m = pts.length;
-  const xm = new Array<bigint>(m);
-  const xe = new Array<number>(m);
-  const ym = new Array<bigint>(m);
-  const ye = new Array<number>(m);
-  let minEx = Infinity;
-  let minEy = Infinity;
-
-  for (let i = 0; i < m; i++) {
-    const [mx, ex] = toDyadicShifted(pts[i].x, pts[i].sx);
-    const [my, ey] = floatToDyadic(pts[i].y);
-    xm[i] = mx;
-    xe[i] = ex;
-    ym[i] = my;
-    ye[i] = ey;
-    if (mx !== 0n && ex < minEx) minEx = ex;
-    if (my !== 0n && ey < minEy) minEy = ey;
-  }
-
-  if (minEx === Infinity || minEy === Infinity) {
-    return 0;
-  }
-
-  const x0 = scaleDyadic(xm[0], xe[0], minEx);
-  const y0 = scaleDyadic(ym[0], ye[0], minEy);
-  let prevDx = scaleDyadic(xm[1], xe[1], minEx) - x0;
-  let prevDy = scaleDyadic(ym[1], ye[1], minEy) - y0;
-  let sum = 0n;
-
-  for (let i = 2; i < m; i++) {
-    const currDx = scaleDyadic(xm[i], xe[i], minEx) - x0;
-    const currDy = scaleDyadic(ym[i], ye[i], minEy) - y0;
-    sum += prevDx * currDy - prevDy * currDx;
-    prevDx = currDx;
-    prevDy = currDy;
-  }
-
-  return sum > 0n ? 1 : sum < 0n ? -1 : 0;
-}
-
-function ringSignedAreaSign(pts: Pt[]): -1 | 0 | 1 {
-  const m = pts.length;
-  if (m < 3) {
-    return 0;
-  }
-
-  let allSafe = true;
-  for (let i = 0; i < m; i++) {
-    if (!isSafeFloatCoord(pts[i].x) || !isSafeFloatCoord(pts[i].y)) {
-      allSafe = false;
-      break;
+// Requires a deduplicated ring with pts.length >= 3 (so pts[0] !== pts[1]);
+// returns true iff the hole spans 2D rather than collapsing onto a line.
+function hasNonCollinearPoint(pts: Pt[]): boolean {
+  for (let i = 2; i < pts.length; i++) {
+    if (orient2dSign(pts[0], pts[1], pts[i]) !== 0) {
+      return true;
     }
   }
-
-  if (allSafe) {
-    const p0 = pts[0];
-    let sum = 0;
-    let absBound = 0;
-    for (let i = 1; i < m - 1; i++) {
-      const a = pts[i];
-      const b = pts[i + 1];
-      const ds1 = a.sx - p0.sx;
-      const ds2 = b.sx - p0.sx;
-      const ux = a.x - p0.x + ds1;
-      const uy = a.y - p0.y;
-      const vx = b.x - p0.x + ds2;
-      const vy = b.y - p0.y;
-      sum += ux * vy - uy * vx;
-      const mux = Math.abs(p0.x) + Math.abs(a.x) + Math.abs(ds1);
-      const muy = Math.abs(p0.y) + Math.abs(a.y);
-      const mvx = Math.abs(p0.x) + Math.abs(b.x) + Math.abs(ds2);
-      const mvy = Math.abs(p0.y) + Math.abs(b.y);
-      absBound += mux * mvy + muy * mvx;
-    }
-    const errBound = (16 + 4 * m) * Number.EPSILON * absBound;
-    if (
-      Number.isFinite(sum) &&
-      Number.isFinite(errBound) &&
-      Math.abs(sum) > errBound
-    ) {
-      return sum > 0 ? 1 : -1;
-    }
-  }
-
-  return ringSignedAreaBigSign(pts);
+  return false;
 }
 
 export { booleanConcave };

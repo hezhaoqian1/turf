@@ -1076,3 +1076,333 @@ test("isConcave -- BC-6 explicit RFC 7946 antimeridian bbox unwrapping", (t) => 
 
   t.end();
 });
+
+test("isConcave -- C83-F1 zero-signed-area 2D holes vs 0D/1D collinear holes (rotations & reversals)", (t) => {
+  const sqOuter: Position[] = [
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+  ];
+
+  const nonCollinearZeroAreaHoles: Array<[string, Position[]]> = [
+    [
+      "Z-order rectangular bowtie hole [SW, SE, NW, NE, SW]",
+      [
+        [3, 3],
+        [7, 3],
+        [3, 7],
+        [7, 7],
+        [3, 3],
+      ],
+    ],
+    [
+      "asymmetric Z-order trapezoidal bowtie hole",
+      [
+        [3, 3],
+        [7, 3],
+        [3, 5],
+        [7, 9],
+        [3, 3],
+      ],
+    ],
+    [
+      "vertically perturbed Z-order bowtie hole (signed area still 0)",
+      [
+        [3, 3],
+        [7, 3],
+        [3, 7],
+        [7, 7 + 1e-12],
+        [3, 3],
+      ],
+    ],
+    [
+      "figure-8 balanced opposite-wound cancelling-area hole",
+      [
+        [2, 2],
+        [5, 2],
+        [5, 5],
+        [2, 5],
+        [2, 2],
+        [5, 5],
+        [5, 8],
+        [8, 8],
+        [8, 5],
+        [5, 5],
+        [2, 2],
+      ],
+    ],
+    [
+      "non-adjacent duplicate with non-collinear vertex hole",
+      [
+        [2, 2],
+        [5, 2],
+        [2, 2],
+        [5, 5],
+        [2, 2],
+      ],
+    ],
+    [
+      "L-shaped non-collinear slit hole",
+      [
+        [2, 2],
+        [5, 2],
+        [5, 5],
+        [5, 2],
+        [2, 2],
+      ],
+    ],
+  ];
+
+  // Frozen check on Z-order rectangular hole (Feature and Geometry)
+  const frozenZPoly = deepFreeze(
+    polygon([sqOuter, nonCollinearZeroAreaHoles[0][1]])
+  );
+  t.equal(isConcave(frozenZPoly), true, "frozen Z-order hole Feature");
+  t.equal(
+    isConcave(frozenZPoly.geometry),
+    true,
+    "frozen Z-order hole Geometry"
+  );
+
+  for (const [label, hole] of nonCollinearZeroAreaHoles) {
+    const n = hole.length - 1;
+    for (let s = 0; s < n; s++) {
+      const rot = rotateRing(hole, s);
+      t.equal(isConcave(polygon([sqOuter, rot])), true, `${label} rot=${s}`);
+      t.equal(
+        isConcave(polygon([reverseRing(sqOuter), reverseRing(rot)])),
+        true,
+        `${label} rot=${s} reversed`
+      );
+    }
+  }
+
+  // Antimeridian Z-order hole with 4D and 6D RFC 7946 AM bboxes
+  const amOuter: Position[] = [
+    [170, -10],
+    [-170, -10],
+    [-170, 10],
+    [170, 10],
+    [170, -10],
+  ];
+  const amZHole: Position[] = [
+    [175, -5],
+    [-175, -5],
+    [175, 5],
+    [-175, 5],
+    [175, -5],
+  ];
+  const amBBoxes: Array<
+    [
+      string,
+      (
+        | [number, number, number, number]
+        | [number, number, number, number, number, number]
+      ),
+    ]
+  > = [
+    ["4D AM bbox", [170, -10, -170, 10]],
+    ["6D AM bbox", [170, -10, 0, -170, 10, 100]],
+  ];
+
+  for (const [bboxLabel, bbox] of amBBoxes) {
+    const n = amZHole.length - 1;
+    for (let s = 0; s < n; s++) {
+      const rot = rotateRing(amZHole, s);
+      t.equal(
+        isConcave(polygon([amOuter, rot], {}, { bbox })),
+        true,
+        `AM Z-order hole (${bboxLabel}) rot=${s}`
+      );
+      t.equal(
+        isConcave(
+          polygon([reverseRing(amOuter), reverseRing(rot)], {}, { bbox })
+        ),
+        true,
+        `AM Z-order hole (${bboxLabel}) rot=${s} reversed`
+      );
+    }
+  }
+
+  // Degenerate 0D point & 1D collinear holes must still return false
+  const degenerateHoles: Array<[string, Position[]]> = [
+    [
+      "0D collapsed point hole",
+      [
+        [5, 5],
+        [5, 5],
+        [5, 5],
+        [5, 5],
+      ],
+    ],
+    [
+      "1D collinear back-and-forth hole",
+      [
+        [2, 2],
+        [5, 2],
+        [8, 2],
+        [5, 2],
+        [2, 2],
+      ],
+    ],
+    [
+      "1D collinear diagonal hole with non-adjacent duplicate",
+      [
+        [2, 2],
+        [4, 4],
+        [2, 2],
+        [6, 6],
+        [2, 2],
+      ],
+    ],
+  ];
+
+  for (const [label, hole] of degenerateHoles) {
+    const n = hole.length - 1;
+    for (let s = 0; s < n; s++) {
+      const rot = rotateRing(hole, s);
+      t.equal(isConcave(polygon([sqOuter, rot])), false, `${label} rot=${s}`);
+      t.equal(
+        isConcave(polygon([reverseRing(sqOuter), reverseRing(rot)])),
+        false,
+        `${label} rot=${s} reversed`
+      );
+    }
+  }
+
+  // AM 1D collinear seam hole must still return false
+  const amCollinearHole: Position[] = [
+    [175, 0],
+    [180, 0],
+    [-180, 0],
+    [-175, 0],
+    [175, 0],
+  ];
+  for (let s = 0; s < amCollinearHole.length - 1; s++) {
+    const rot = rotateRing(amCollinearHole, s);
+    t.equal(
+      isConcave(polygon([amOuter, rot], {}, { bbox: [170, -10, -170, 10] })),
+      false,
+      `AM 1D collinear seam hole rot=${s}`
+    );
+    t.equal(
+      isConcave(
+        polygon(
+          [reverseRing(amOuter), reverseRing(rot)],
+          {},
+          { bbox: [170, -10, -170, 10] }
+        )
+      ),
+      false,
+      `AM 1D collinear seam hole rot=${s} reversed`
+    );
+  }
+
+  // Tiny Shewchuk 2^-27 hole still returns true across all rotations & reversals
+  const e27 = 2 ** -27;
+  const e26 = 2 ** -26;
+  const bigOuter: Position[] = [
+    [-10, -10],
+    [10, -10],
+    [10, 10],
+    [-10, 10],
+    [-10, -10],
+  ];
+  const shewchukHole: Position[] = [
+    [0, 0],
+    [1 + e27, 1],
+    [1 + e26, 1 + e27],
+    [0, 0],
+  ];
+  for (let s = 0; s < shewchukHole.length - 1; s++) {
+    const rot = rotateRing(shewchukHole, s);
+    t.equal(
+      isConcave(polygon([bigOuter, rot])),
+      true,
+      `Shewchuk 2^-27 hole rot=${s}`
+    );
+    t.equal(
+      isConcave(polygon([reverseRing(bigOuter), reverseRing(rot)])),
+      true,
+      `Shewchuk 2^-27 hole rot=${s} reversed`
+    );
+  }
+
+  // Extreme scales (1e308 overflow & 5e-324 subnormal) for Z-order and 1D holes
+  const extremeCases: Array<[string, Position[], Position[], Position[]]> = [
+    [
+      "1e308",
+      [
+        [0, 0],
+        [1e308, 0],
+        [1e308, 1e308],
+        [0, 1e308],
+        [0, 0],
+      ],
+      [
+        [3e307, 3e307],
+        [7e307, 3e307],
+        [3e307, 7e307],
+        [7e307, 7e307],
+        [3e307, 3e307],
+      ],
+      [
+        [2e307, 5e307],
+        [5e307, 5e307],
+        [8e307, 5e307],
+        [2e307, 5e307],
+      ],
+    ],
+    [
+      "5e-324",
+      [
+        [-5e-323, -5e-323],
+        [5e-323, -5e-323],
+        [5e-323, 5e-323],
+        [-5e-323, 5e-323],
+        [-5e-323, -5e-323],
+      ],
+      [
+        [0, 0],
+        [5e-324, 0],
+        [0, 5e-324],
+        [5e-324, 5e-324],
+        [0, 0],
+      ],
+      [
+        [0, 0],
+        [5e-324, 0],
+        [1e-323, 0],
+        [5e-324, 0],
+        [0, 0],
+      ],
+    ],
+  ];
+
+  for (const [label, outer, zHole, colHole] of extremeCases) {
+    t.equal(
+      isConcave(polygon([outer, zHole])),
+      true,
+      `extreme scale ${label} Z-order hole`
+    );
+    t.equal(
+      isConcave(polygon([reverseRing(outer), reverseRing(zHole)])),
+      true,
+      `extreme scale ${label} Z-order hole reversed`
+    );
+    t.equal(
+      isConcave(polygon([outer, colHole])),
+      false,
+      `extreme scale ${label} 1D collinear hole`
+    );
+    t.equal(
+      isConcave(polygon([reverseRing(outer), reverseRing(colHole)])),
+      false,
+      `extreme scale ${label} 1D collinear hole reversed`
+    );
+  }
+
+  t.end();
+});
