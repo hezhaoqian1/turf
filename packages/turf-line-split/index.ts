@@ -10,7 +10,6 @@ import {
   point as turfPoint,
 } from "@turf/helpers";
 import {
-  BBox,
   Feature,
   FeatureCollection,
   GeoJsonProperties,
@@ -22,6 +21,13 @@ import {
   Polygon,
   Position,
 } from "geojson";
+
+const SPLITTER = 134217729;
+const EXP_A = new Float64Array(24);
+const EXP_B = new Float64Array(24);
+const F64_VIEW = new DataView(new ArrayBuffer(8));
+const POW2_512 = 2 ** 512;
+const POW2_NEG512 = 2 ** -512;
 
 type SplitterGeometry =
   Point | MultiPoint | LineString | MultiLineString | Polygon | MultiPolygon;
@@ -71,6 +77,7 @@ function lineSplit<T extends LineString>(
         lineFeature,
         truncatedSplitter as Feature<Point>,
         false,
+        1,
         1
       ) as FeatureCollection<T>;
     case "MultiPoint": {
@@ -82,6 +89,7 @@ function lineSplit<T extends LineString>(
         cloneLineFeature(lineFeature),
         points,
         false,
+        1,
         1
       ) as FeatureCollection<T>;
     }
@@ -103,7 +111,8 @@ function lineSplit<T extends LineString>(
         workingLine,
         intersections.features,
         true,
-        coordScale
+        coordScale,
+        splitterScale
       ) as FeatureCollection<T>;
     }
   }
@@ -327,7 +336,7 @@ function cloneProperties(properties: GeoJsonProperties): GeoJsonProperties {
 function createLineFeature(
   coordinates: Position[],
   properties: GeoJsonProperties,
-  options?: { bbox?: BBox; id?: string | number }
+  options?: { id?: string | number }
 ): Feature<LineString> {
   const clonedProps = cloneProperties(properties);
   const feat: Feature<LineString> = lineString<GeoJsonProperties>(
@@ -341,21 +350,39 @@ function createLineFeature(
   return feat;
 }
 
-// Deep-clone a LineString Feature (coordinates, properties, id, bbox)
+// Deep-clone a LineString Feature without copying bbox so rbush computes a fresh 2D bbox
 function cloneLineFeature(line: Feature<LineString>): Feature<LineString> {
   const coords = (getCoords(line) as Position[]).map((pos) => [...pos]);
-  const options: { bbox?: BBox; id?: string | number } = {};
+  const options: { id?: string | number } = {};
   if (line.id !== undefined) options.id = line.id;
-  if (line.bbox !== undefined) options.bbox = [...line.bbox] as BBox;
   return createLineFeature(coords, line.properties, options);
 }
 
-// Scale-aware ULP tolerance for 2D planar intersection matching
-function ulpTolerance(px: number, py: number, coordScale = 1): number {
-  return Math.max(
-    1e-12,
-    64 * Number.EPSILON * Math.max(1, Math.abs(px), Math.abs(py), coordScale)
+// Scale-aware ULP tolerance for 2D planar point/intersection matching
+function ulpTolerance(scale: number, multiplier = 8): number {
+  return Math.max(1e-12, multiplier * Number.EPSILON * Math.max(1, scale));
+}
+
+// Per-segment tolerance: local segment + splitter scale for intersections, segment scale for Points
+function segmentTolerance(
+  pt: Position,
+  a: Position,
+  b: Position,
+  fromIntersection: boolean,
+  splitterScale: number
+): number {
+  const segScale = Math.max(
+    Math.abs(pt[0]),
+    Math.abs(pt[1]),
+    Math.abs(a[0]),
+    Math.abs(a[1]),
+    Math.abs(b[0]),
+    Math.abs(b[1])
   );
+  if (!fromIntersection) {
+    return ulpTolerance(segScale, 4);
+  }
+  return ulpTolerance(Math.max(segScale, splitterScale), 8);
 }
 
 // Split LineString with an ordered list of Point Features
@@ -363,7 +390,8 @@ function splitLineWithPoints(
   line: Feature<LineString>,
   points: Feature<Point>[],
   fromIntersection: boolean,
-  coordScale = 1
+  coordScale = 1,
+  splitterScale = 1
 ): FeatureCollection<LineString> {
   let results: Feature<LineString>[] = [];
   const tree = rbush<LineString>();
@@ -380,7 +408,8 @@ function splitLineWithPoints(
         line,
         pt,
         fromIntersection,
-        coordScale
+        coordScale,
+        splitterScale
       ).features;
       tree.load(featureCollection(results));
       // Split with remaining points - lines might need to be split multiple times
@@ -388,20 +417,26 @@ function splitLineWithPoints(
       const ptCoords = getCoord(pt);
       const px = ptCoords[0];
       const py = ptCoords[1];
-      const tol = ulpTolerance(px, py, fromIntersection ? coordScale : 1);
-      const tolSq = tol * tol;
+      const searchTol = fromIntersection
+        ? ulpTolerance(Math.max(Math.abs(px), Math.abs(py), coordScale))
+        : 0;
 
-      // Find all lines within the splitter's bbox (ULP-padded for intersection points)
+      // Always search with an explicit 4-element 2D bbox to ignore 6D/antimeridian Feature.bbox
       const search = fromIntersection
-        ? tree.search([px - tol, py - tol, px + tol, py + tol])
-        : tree.search(pt);
+        ? tree.search([
+            px - searchTol,
+            py - searchTol,
+            px + searchTol,
+            py + searchTol,
+          ])
+        : tree.search([px, py, px, py]);
 
       if (search.features.length) {
         const targetLines = findMatchingLines(
           ptCoords,
           search,
           fromIntersection,
-          tolSq
+          splitterScale
         );
 
         if (targetLines.length === 1) {
@@ -413,7 +448,8 @@ function splitLineWithPoints(
             targetLine,
             pt,
             fromIntersection,
-            coordScale
+            coordScale,
+            splitterScale
           ).features) {
             results.push(piece);
             tree.insert(piece);
@@ -424,7 +460,8 @@ function splitLineWithPoints(
               targetLine,
               pt,
               fromIntersection,
-              coordScale
+              coordScale,
+              splitterScale
             ).features;
             if (splitPieces.length > 1) {
               results = results.filter((feat) => feat.id !== targetLine.id);
@@ -447,24 +484,31 @@ function splitLineWithPoint(
   line: Feature<LineString>,
   splitter: Feature<Point>,
   fromIntersection = false,
-  coordScale = 1
+  coordScale = 1,
+  splitterScale = 1
 ): FeatureCollection<LineString> {
   const coords = getCoords(line) as Position[];
   const splitterCoords = getCoord(splitter);
   const px = splitterCoords[0];
   const py = splitterCoords[1];
-  const tol = ulpTolerance(px, py, fromIntersection ? coordScale : 1);
-  const tolSq = tol * tol;
+  const searchTol = fromIntersection
+    ? ulpTolerance(Math.max(Math.abs(px), Math.abs(py), coordScale))
+    : 0;
 
   // Create spatial index of 2-vertex segments
   const tree = rbush<LineString>();
   const segments = lineSegment(line);
   tree.load(segments);
 
-  // Find candidate segments within bbox (ULP-padded for intersection points)
+  // Always search with an explicit 4-element 2D bbox to ignore 6D/antimeridian Feature.bbox
   const search = fromIntersection
-    ? tree.search([px - tol, py - tol, px + tol, py + tol])
-    : tree.search(splitter);
+    ? tree.search([
+        px - searchTol,
+        py - searchTol,
+        px + searchTol,
+        py + searchTol,
+      ])
+    : tree.search([px, py, px, py]);
 
   // Return input line if point is not within spatial index
   if (!search.features.length) {
@@ -475,19 +519,19 @@ function splitLineWithPoint(
     splitterCoords,
     search,
     fromIntersection,
-    tolSq
+    splitterScale
   );
 
   if (!matchedEntries.length) {
     return featureCollection([line]);
   }
 
-  const splitIndices = new Set<number>();
+  const splitTolSqByIndex = new Map<number, number>();
   const skippedZeroLenIndices = new Set<number>();
 
   if (!onLine) {
     for (const entry of matchedEntries) {
-      splitIndices.add(entry.id);
+      splitTolSqByIndex.set(entry.id, entry.tolSq);
     }
   } else {
     let clusterStart = 0;
@@ -500,7 +544,11 @@ function splitLineWithPoint(
         pointDistanceSq(
           splitterCoords,
           coords[matchedEntries[clusterEnd + 1].id]
-        ) <= tolSq
+        ) <=
+          Math.max(
+            matchedEntries[clusterEnd].tolSq,
+            matchedEntries[clusterEnd + 1].tolSq
+          )
       ) {
         clusterEnd++;
       }
@@ -524,7 +572,7 @@ function splitLineWithPoint(
         }
       }
 
-      splitIndices.add(bestEntry.id);
+      splitTolSqByIndex.set(bestEntry.id, bestEntry.tolSq);
       for (let k = clusterStart; k <= clusterEnd; k++) {
         const id = matchedEntries[k].id;
         if (id !== bestEntry.id && pointsEquals(coords[id], coords[id + 1])) {
@@ -536,6 +584,8 @@ function splitLineWithPoint(
     }
   }
 
+  const pointSnapTol = ulpTolerance(Math.max(Math.abs(px), Math.abs(py)), 4);
+  const pointSnapTolSq = pointSnapTol * pointSnapTol;
   const results: Feature<LineString>[] = [];
   let currentPiece: Position[] = [[...coords[0]]];
 
@@ -547,7 +597,8 @@ function splitLineWithPoint(
     const segStart = coords[i];
     const segEnd = coords[i + 1];
 
-    if (!splitIndices.has(i)) {
+    const segTolSq = splitTolSqByIndex.get(i);
+    if (segTolSq === undefined) {
       currentPiece.push([...segEnd]);
       continue;
     }
@@ -555,15 +606,22 @@ function splitLineWithPoint(
     const dx = segEnd[0] - segStart[0];
     const dy = segEnd[1] - segStart[1];
     const segLenSq = dx * dx + dy * dy;
-    const nearTolSq = onLine ? Math.min(tolSq, segLenSq * 0.01) : 0;
-    const dot = (px - segStart[0]) * dx + (py - segStart[1]) * dy;
+    const snapTolSq = fromIntersection ? segTolSq : pointSnapTolSq;
+    const nearTolSq = onLine ? Math.min(snapTolSq, segLenSq * 0.01) : 0;
 
     const exactStart = pointsEquals(splitterCoords, segStart);
     const atStart =
       exactStart ||
       (onLine &&
-        (segLenSq === 0 ||
-          dot <= 0 ||
+        (pointsEquals(segStart, segEnd) ||
+          dotProductSign(
+            px,
+            py,
+            segStart[0],
+            segStart[1],
+            segEnd[0],
+            segEnd[1]
+          ) <= 0 ||
           pointDistanceSq(splitterCoords, segStart) <= nearTolSq));
 
     const exactEnd = !atStart && pointsEquals(splitterCoords, segEnd);
@@ -571,11 +629,21 @@ function splitLineWithPoint(
       !atStart &&
       (exactEnd ||
         (onLine &&
-          (dot >= segLenSq ||
+          (dotProductSign(
+            px,
+            py,
+            segEnd[0],
+            segEnd[1],
+            segStart[0],
+            segStart[1]
+          ) <= 0 ||
             pointDistanceSq(splitterCoords, segEnd) <= nearTolSq)));
 
     if (atStart) {
-      const splitVertex = exactStart ? [...splitterCoords] : [...segStart];
+      const splitVertex =
+        exactStart && splitterCoords.length >= segStart.length
+          ? [...splitterCoords]
+          : [...segStart];
       if (hasDistinctPosition(currentPiece)) {
         results.push(createLineFeature(currentPiece, line.properties));
       }
@@ -584,7 +652,10 @@ function splitLineWithPoint(
         currentPiece.push([...segEnd]);
       }
     } else if (atEnd) {
-      const splitVertex = exactEnd ? [...splitterCoords] : [...segEnd];
+      const splitVertex =
+        exactEnd && splitterCoords.length >= segEnd.length
+          ? [...splitterCoords]
+          : [...segEnd];
       if (!pointsEquals(currentPiece[currentPiece.length - 1], splitVertex)) {
         currentPiece.push(splitVertex);
       }
@@ -611,12 +682,35 @@ function splitLineWithPoint(
   return featureCollection(results);
 }
 
+// Check whether any segment of a polyline lies within its per-segment tolerance
+function matchesPolyline(
+  pt: Position,
+  coords: Position[],
+  fromIntersection: boolean,
+  splitterScale: number
+): boolean {
+  const px = pt[0];
+  const py = pt[1];
+  for (let i = 0; i < coords.length - 1; i++) {
+    const a = coords[i];
+    const b = coords[i + 1];
+    const segTol = segmentTolerance(pt, a, b, fromIntersection, splitterScale);
+    if (
+      pointToSegmentDistanceSq(px, py, a[0], a[1], b[0], b[1]) <=
+      segTol * segTol
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Find all candidate lines matching a split point in 2D planar space
 function findMatchingLines(
   pt: Position,
   lines: FeatureCollection<LineString>,
   fromIntersection: boolean,
-  tolSq: number
+  splitterScale: number
 ): Feature<LineString>[] {
   if (!lines.features.length) return [];
 
@@ -624,7 +718,12 @@ function findMatchingLines(
     const matched: Feature<LineString>[] = [];
     for (const candidate of lines.features) {
       if (
-        pointToLineDistanceSq(pt, getCoords(candidate) as Position[]) <= tolSq
+        matchesPolyline(
+          pt,
+          getCoords(candidate) as Position[],
+          true,
+          splitterScale
+        )
       ) {
         matched.push(candidate);
       }
@@ -638,24 +737,22 @@ function findMatchingLines(
 
   let closestFeature: Feature<LineString> | undefined;
   let minDistSq = Infinity;
-  const dists: Array<{ feature: Feature<LineString>; distSq: number }> = [];
+  const withinTol: Feature<LineString>[] = [];
 
   for (const candidate of lines.features) {
-    const distSq = pointToLineDistanceSq(
-      pt,
-      getCoords(candidate) as Position[]
-    );
-    dists.push({ feature: candidate, distSq });
+    const coords = getCoords(candidate) as Position[];
+    if (matchesPolyline(pt, coords, false, 1)) {
+      withinTol.push(candidate);
+    }
+    const distSq = pointToLineDistanceSq(pt, coords);
     if (distSq < minDistSq) {
       minDistSq = distSq;
       closestFeature = candidate;
     }
   }
 
-  if (minDistSq <= tolSq) {
-    return dists
-      .filter((entry) => entry.distSq <= tolSq)
-      .map((entry) => entry.feature);
+  if (withinTol.length > 0) {
+    return withinTol;
   }
   return closestFeature ? [closestFeature] : [];
 }
@@ -665,26 +762,35 @@ function findMatchingSegments(
   pt: Position,
   segments: FeatureCollection<LineString>,
   fromIntersection: boolean,
-  tolSq: number
-): { matchedEntries: Array<{ id: number; distSq: number }>; onLine: boolean } {
-  let closestEntry: { id: number; distSq: number } | undefined;
+  splitterScale: number
+): {
+  matchedEntries: Array<{ id: number; distSq: number; tolSq: number }>;
+  onLine: boolean;
+} {
+  let closestEntry: { id: number; distSq: number; tolSq: number } | undefined;
   let minDistSq = Infinity;
-  const distById: Array<{ id: number; distSq: number }> = [];
+  let hasWithinTol = false;
+  const distById: Array<{ id: number; distSq: number; tolSq: number }> = [];
 
   for (const segment of segments.features) {
     const coords = getCoords(segment) as Position[];
+    const a = coords[0];
+    const b = coords[1];
+    const segTol = segmentTolerance(pt, a, b, fromIntersection, splitterScale);
+    const tolSq = segTol * segTol;
     const distSq = pointToSegmentDistanceSq(
       pt[0],
       pt[1],
-      coords[0][0],
-      coords[0][1],
-      coords[1][0],
-      coords[1][1]
+      a[0],
+      a[1],
+      b[0],
+      b[1]
     );
     const id = typeof segment.id === "number" ? segment.id : -1;
     if (id >= 0) {
-      const entry = { id, distSq };
+      const entry = { id, distSq, tolSq };
       distById.push(entry);
+      if (distSq <= tolSq) hasWithinTol = true;
       if (distSq < minDistSq) {
         minDistSq = distSq;
         closestEntry = entry;
@@ -692,8 +798,10 @@ function findMatchingSegments(
     }
   }
 
-  if (fromIntersection || minDistSq <= tolSq) {
-    const matchedEntries = distById.filter((entry) => entry.distSq <= tolSq);
+  if (fromIntersection || hasWithinTol) {
+    const matchedEntries = distById.filter(
+      (entry) => entry.distSq <= entry.tolSq
+    );
     matchedEntries.sort((a, b) => a.id - b.id);
     return { matchedEntries, onLine: true };
   }
@@ -711,7 +819,276 @@ function pointDistanceSq(pt1: Position, pt2: Position): number {
   return dx * dx + dy * dy;
 }
 
-// Exact 2D planar squared distance from point (px, py) to segment (x1, y1)-(x2, y2)
+// Check whether x is zero or safely inside Dekker twoProd normal range (no overflow/underflow)
+function isSafeFloatCoord(x: number): boolean {
+  const ax = Math.abs(x);
+  return ax === 0 || (ax >= 1e-70 && ax <= 1e70);
+}
+
+// Error term of Dekker twoProd(a, b) given x = a * b (exact: a * b === x + err)
+function twoProdErr(a: number, b: number, x: number): number {
+  const ca = SPLITTER * a;
+  const ahi = ca - (ca - a);
+  const alo = a - ahi;
+  const cb = SPLITTER * b;
+  const bhi = cb - (cb - b);
+  const blo = b - bhi;
+  return alo * blo - (x - ahi * bhi - alo * bhi - ahi * blo);
+}
+
+// Shewchuk Grow-Expansion: exact non-overlapping sum of src[0..len) and scalar b into dst
+function growExpBuf(
+  src: Float64Array,
+  len: number,
+  dst: Float64Array,
+  b: number
+): number {
+  if (b === 0) {
+    for (let i = 0; i < len; i++) dst[i] = src[i];
+    return len;
+  }
+  let outLen = 0;
+  let q = b;
+  for (let i = 0; i < len; i++) {
+    const a = src[i];
+    const sum = q + a;
+    const bv = sum - q;
+    const err = q - (sum - bv) + (a - bv);
+    if (err !== 0) dst[outLen++] = err;
+    q = sum;
+  }
+  if (q !== 0) dst[outLen++] = q;
+  return outLen;
+}
+
+// Add sign * (a * b) exactly into EXP_A[0..len) using Dekker twoProd + Grow-Expansion
+function addProdBuf(len: number, a: number, b: number, sign: 1 | -1): number {
+  if (a === 0 || b === 0) return len;
+  const x = a * b;
+  const err = twoProdErr(a, b, x);
+  const midLen = growExpBuf(EXP_A, len, EXP_B, sign * err);
+  return growExpBuf(EXP_B, midLen, EXP_A, sign * x);
+}
+
+// Shewchuk Compress (Theorem 23): compress non-overlapping EXP_A[0..len) so top terms match exact sum to <= 1 ULP
+function compressExpBuf(len: number): number {
+  if (len <= 1) return len;
+  let q = EXP_A[len - 1];
+  let bottom = len - 1;
+  for (let i = len - 2; i >= 0; i--) {
+    const a = EXP_A[i];
+    const sum = q + a;
+    const bv = sum - q;
+    const err = q - (sum - bv) + (a - bv);
+    if (err !== 0) {
+      EXP_B[bottom--] = sum;
+      q = err;
+    } else {
+      q = sum;
+    }
+  }
+  EXP_B[bottom] = q;
+
+  let top = 0;
+  q = EXP_B[bottom];
+  for (let i = bottom + 1; i < len; i++) {
+    const a = EXP_B[i];
+    const sum = a + q;
+    const bv = sum - a;
+    const err = a - (sum - bv) + (q - bv);
+    if (err !== 0) EXP_A[top++] = err;
+    q = sum;
+  }
+  if (q !== 0 || top === 0) EXP_A[top++] = q;
+  return top;
+}
+
+// Exact IEEE-754 dyadic rational [mantissa, exp2] representing m * 2^e for finite x
+function floatToDyadic(x: number): [bigint, number] {
+  if (x === 0) return [0n, 0];
+  F64_VIEW.setFloat64(0, x, false);
+  const bits = F64_VIEW.getBigUint64(0, false);
+  const neg = bits >> 63n !== 0n;
+  const expBits = Number((bits >> 52n) & 0x7ffn);
+  const frac = bits & 0xfffffffffffffn;
+  const mag = expBits === 0 ? frac : (1n << 52n) | frac;
+  const exp = expBits === 0 ? -1074 : expBits - 1075;
+  return [neg ? -mag : mag, exp];
+}
+
+// Align 6 finite float64 values to a common binary exponent [v0..v5, minE]
+function align6(
+  v0: number,
+  v1: number,
+  v2: number,
+  v3: number,
+  v4: number,
+  v5: number
+): [bigint, bigint, bigint, bigint, bigint, bigint, number] {
+  const [m0, e0] = floatToDyadic(v0);
+  const [m1, e1] = floatToDyadic(v1);
+  const [m2, e2] = floatToDyadic(v2);
+  const [m3, e3] = floatToDyadic(v3);
+  const [m4, e4] = floatToDyadic(v4);
+  const [m5, e5] = floatToDyadic(v5);
+  let minE = Infinity;
+  if (m0 !== 0n && e0 < minE) minE = e0;
+  if (m1 !== 0n && e1 < minE) minE = e1;
+  if (m2 !== 0n && e2 < minE) minE = e2;
+  if (m3 !== 0n && e3 < minE) minE = e3;
+  if (m4 !== 0n && e4 < minE) minE = e4;
+  if (m5 !== 0n && e5 < minE) minE = e5;
+  if (minE === Infinity) return [0n, 0n, 0n, 0n, 0n, 0n, 0];
+  return [
+    m0 === 0n ? 0n : m0 << BigInt(e0 - minE),
+    m1 === 0n ? 0n : m1 << BigInt(e1 - minE),
+    m2 === 0n ? 0n : m2 << BigInt(e2 - minE),
+    m3 === 0n ? 0n : m3 << BigInt(e3 - minE),
+    m4 === 0n ? 0n : m4 << BigInt(e4 - minE),
+    m5 === 0n ? 0n : m5 << BigInt(e5 - minE),
+    minE,
+  ];
+}
+
+// Exact bit length of a positive BigInt
+function bigBitLength(n: bigint): number {
+  const hex = n.toString(16);
+  const first = parseInt(hex[0], 16);
+  const leadBits = first >= 8 ? 4 : first >= 4 ? 3 : first >= 2 ? 2 : 1;
+  return (hex.length - 1) * 4 + leadBits;
+}
+
+// Multiply finite val by 2^exp safely in steps avoiding intermediate overflow/underflow
+function ldexp(val: number, exp: number): number {
+  if (val === 0 || exp === 0) return val;
+  let out = val;
+  let rem = exp;
+  while (rem > 512) {
+    out *= POW2_512;
+    if (!Number.isFinite(out)) return out;
+    rem -= 512;
+  }
+  while (rem < -512) {
+    out *= POW2_NEG512;
+    if (out === 0) return 0;
+    rem += 512;
+  }
+  return out * 2 ** rem;
+}
+
+// Convert exact non-negative rational (num / den) * 2^exp2 to float64 accurate to <= 1 ULP
+function bigScaledRatioToFloat(num: bigint, den: bigint, exp2: number): number {
+  if (num === 0n) return 0;
+  const shift = bigBitLength(num) - bigBitLength(den);
+  const k = 56 - shift;
+  let scaledNum = num;
+  let scaledDen = den;
+  if (k > 0) {
+    scaledNum = num << BigInt(k);
+  } else if (k < 0) {
+    scaledDen = den << BigInt(-k);
+  }
+  const q = scaledNum / scaledDen;
+  return ldexp(Number(q), exp2 - k);
+}
+
+// Exact sign of (px - ax) * (bx - ax) + (py - ay) * (by - ay) across all finite float64
+function dotProductSign(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): -1 | 0 | 1 {
+  if (
+    isSafeFloatCoord(px) &&
+    isSafeFloatCoord(py) &&
+    isSafeFloatCoord(ax) &&
+    isSafeFloatCoord(ay) &&
+    isSafeFloatCoord(bx) &&
+    isSafeFloatCoord(by)
+  ) {
+    const ux = px - ax;
+    const uy = py - ay;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const approx = ux * dx + uy * dy;
+    const errBound =
+      16 *
+      Number.EPSILON *
+      ((Math.abs(px) + Math.abs(ax)) * (Math.abs(bx) + Math.abs(ax)) +
+        (Math.abs(py) + Math.abs(ay)) * (Math.abs(by) + Math.abs(ay)));
+    if (Math.abs(approx) > errBound) {
+      return approx > 0 ? 1 : -1;
+    }
+    let len = addProdBuf(0, px, bx, 1);
+    len = addProdBuf(len, px, ax, -1);
+    len = addProdBuf(len, ax, bx, -1);
+    len = addProdBuf(len, ax, ax, 1);
+    len = addProdBuf(len, py, by, 1);
+    len = addProdBuf(len, py, ay, -1);
+    len = addProdBuf(len, ay, by, -1);
+    len = addProdBuf(len, ay, ay, 1);
+    if (len === 0) return 0;
+    const top = compressExpBuf(len);
+    const val = EXP_A[top - 1];
+    return val > 0 ? 1 : val < 0 ? -1 : 0;
+  }
+
+  const [PX, PY, AX, AY, BX, BY] = align6(px, py, ax, ay, bx, by);
+  const dot = (PX - AX) * (BX - AX) + (PY - AY) * (BY - AY);
+  return dot > 0n ? 1 : dot < 0n ? -1 : 0;
+}
+
+// Exact float64 value (<= 1 ULP) of (ax - px) * (by - py) - (ay - py) * (bx - px) in safe range
+function exactCrossSafe(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  px: number,
+  py: number
+): number {
+  let len = addProdBuf(0, ax, by, 1);
+  len = addProdBuf(len, ax, py, -1);
+  len = addProdBuf(len, px, by, -1);
+  len = addProdBuf(len, ay, bx, -1);
+  len = addProdBuf(len, ay, px, 1);
+  len = addProdBuf(len, py, bx, 1);
+  if (len === 0) return 0;
+  const top = compressExpBuf(len);
+  return top > 1 ? EXP_A[top - 1] + EXP_A[top - 2] : EXP_A[0];
+}
+
+// Overflow/underflow-proof exact squared distance via IEEE-754 dyadic BigInt arithmetic
+function pointToSegmentDistanceSqBig(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const [PX, PY, AX, AY, BX, BY, minE] = align6(px, py, ax, ay, bx, by);
+  const DX = BX - AX;
+  const DY = BY - AY;
+  const lenSq = DX * DX + DY * DY;
+  const ux = PX - AX;
+  const uy = PY - AY;
+  if (lenSq === 0n || ux * DX + uy * DY <= 0n) {
+    return bigScaledRatioToFloat(ux * ux + uy * uy, 1n, 2 * minE);
+  }
+  const vx = PX - BX;
+  const vy = PY - BY;
+  if (vx * -DX + vy * -DY <= 0n) {
+    return bigScaledRatioToFloat(vx * vx + vy * vy, 1n, 2 * minE);
+  }
+  const cross = (AX - PX) * (BY - PY) - (AY - PY) * (BX - PX);
+  return bigScaledRatioToFloat(cross * cross, lenSq, 2 * minE);
+}
+
+// Exact, reversal-symmetric 2D planar squared distance from (px, py) to segment (x1, y1)-(x2, y2)
 function pointToSegmentDistanceSq(
   px: number,
   py: number,
@@ -720,57 +1097,52 @@ function pointToSegmentDistanceSq(
   x2: number,
   y2: number
 ): number {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const wx = px - x1;
-  const wy = py - y1;
-  const maxMag = Math.max(
-    Math.abs(dx),
-    Math.abs(dy),
-    Math.abs(wx),
-    Math.abs(wy)
-  );
-  if (maxMag === 0) return 0;
-
-  if (maxMag > 1e75 || maxMag < 1e-75) {
-    const inv = 1 / maxMag;
-    const sdx = dx * inv;
-    const sdy = dy * inv;
-    const swx = wx * inv;
-    const swy = wy * inv;
-    const slenSq = sdx * sdx + sdy * sdy;
-    if (slenSq === 0) {
-      const d = Math.hypot(swx, swy) * maxMag;
-      return d * d;
-    }
-    const sdot = swx * sdx + swy * sdy;
-    if (sdot <= 0) {
-      const d = Math.hypot(swx, swy) * maxMag;
-      return d * d;
-    }
-    if (sdot >= slenSq) {
-      const d = Math.hypot((px - x2) * inv, (py - y2) * inv) * maxMag;
-      return d * d;
-    }
-    const perp = (Math.abs(swx * sdy - swy * sdx) / Math.sqrt(slenSq)) * maxMag;
-    return perp * perp;
+  // Canonicalize endpoints lexicographically for bit-exact symmetry under segment reversal
+  let ax = x1;
+  let ay = y1;
+  let bx = x2;
+  let by = y2;
+  if (ax > bx || (ax === bx && ay > by)) {
+    ax = x2;
+    ay = y2;
+    bx = x1;
+    by = y1;
   }
 
+  if (
+    !isSafeFloatCoord(px) ||
+    !isSafeFloatCoord(py) ||
+    !isSafeFloatCoord(ax) ||
+    !isSafeFloatCoord(ay) ||
+    !isSafeFloatCoord(bx) ||
+    !isSafeFloatCoord(by)
+  ) {
+    return pointToSegmentDistanceSqBig(px, py, ax, ay, bx, by);
+  }
+
+  const dx = bx - ax;
+  const dy = by - ay;
   const lenSq = dx * dx + dy * dy;
   if (lenSq === 0) {
-    return wx * wx + wy * wy;
+    const ux = px - ax;
+    const uy = py - ay;
+    return ux * ux + uy * uy;
   }
-  const dot = wx * dx + wy * dy;
-  if (dot <= 0) {
-    return wx * wx + wy * wy;
+
+  if (dotProductSign(px, py, ax, ay, bx, by) <= 0) {
+    const ux = px - ax;
+    const uy = py - ay;
+    return ux * ux + uy * uy;
   }
-  if (dot >= lenSq) {
-    const ex = px - x2;
-    const ey = py - y2;
-    return ex * ex + ey * ey;
+  if (dotProductSign(px, py, bx, by, ax, ay) <= 0) {
+    const vx = px - bx;
+    const vy = py - by;
+    return vx * vx + vy * vy;
   }
-  const cross = wx * dy - wy * dx;
-  return (cross * cross) / lenSq;
+
+  const cross = exactCrossSafe(ax, ay, bx, by, px, py);
+  const dist = Math.abs(cross) / Math.sqrt(lenSq);
+  return dist * dist;
 }
 
 // Exact 2D planar squared distance from point to polyline

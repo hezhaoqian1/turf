@@ -1347,3 +1347,434 @@ function colorize(geojson: FeatureCollection) {
   });
   return featureCollection(results);
 }
+
+test("turf-line-split -- projected Point/MultiPoint cancellation & reversal symmetry (C76-F1)", (t) => {
+  for (const [label, scale] of [
+    ["10km", 1e4],
+    ["100km", 1e5],
+    ["1000km", 1e6],
+    ["10000km", 1e7],
+  ] as const) {
+    const fig8 = lineString([
+      [1.1 * scale, 0.7 * scale],
+      [0, 0],
+      [0.11, -scale],
+      [0.11, scale],
+    ]);
+    t.equal(
+      lineSplit(fig8, point([0.11, 0.07])).features.length,
+      3,
+      `${label} figure-8 split by exact collinear Point emits 3 pieces`
+    );
+
+    const retraceFwd = lineString([
+      [0, 0],
+      [1.1 * scale, 0.7 * scale],
+      [0, 0],
+    ]);
+    const retraceRev = lineString([
+      [1.1 * scale, 0.7 * scale],
+      [0, 0],
+      [1.1 * scale, 0.7 * scale],
+    ]);
+    t.equal(
+      lineSplit(retraceFwd, point([0.11, 0.07])).features.length,
+      3,
+      `${label} forward retracing line split by exact Point emits 3 pieces`
+    );
+    t.equal(
+      lineSplit(retraceRev, point([0.11, 0.07])).features.length,
+      3,
+      `${label} reversed retracing line split by exact Point emits 3 pieces`
+    );
+    t.equal(
+      lineSplit(
+        retraceRev,
+        multiPoint([
+          [0.11, 0.07],
+          [0.22, 0.14],
+        ])
+      ).features.length,
+      5,
+      `${label} retracing line split by MultiPoint emits 5 pieces`
+    );
+
+    let sweepFails = 0;
+    for (let i = 1; i <= 50; i++) {
+      const px = Number((0.0011 * i).toFixed(7));
+      const py = Number((0.0007 * i).toFixed(7));
+      if (lineSplit(retraceFwd, point([px, py])).features.length !== 3) {
+        sweepFails++;
+      }
+    }
+    t.equal(sweepFails, 0, `${label} 0/50 single-Point retracing sweep misses`);
+  }
+
+  let wmFig8Fails = 0;
+  let wmRetraceFails = 0;
+  for (let i = 1; i <= 50; i++) {
+    const a = 7000000 + i * 100000;
+    const b = 3000000 + i * 70000;
+    const px = Number((a * 1e-7).toFixed(7));
+    const py = Number((b * 1e-7).toFixed(7));
+    const fig8 = lineString([
+      [a, b],
+      [0, 0],
+      [px, -b],
+      [px, b],
+    ]);
+    if (lineSplit(fig8, point([px, py])).features.length !== 3) wmFig8Fails++;
+    const retrace = lineString([
+      [0, 0],
+      [a, b],
+      [0, 0],
+    ]);
+    if (lineSplit(retrace, point([px, py])).features.length !== 3) {
+      wmRetraceFails++;
+    }
+  }
+  t.equal(wmFig8Fails, 0, "WebMercator figure-8 exact Point 0/50 misses");
+  t.equal(wmRetraceFails, 0, "WebMercator retracing exact Point 0/50 misses");
+
+  const wmRetrace = lineString([
+    [-15000000, -10000000],
+    [15000000, 10000000],
+    [-15000000, -10000000],
+  ]);
+  t.equal(
+    lineSplit(
+      wmRetrace,
+      multiPoint([
+        [0.3, 0.2],
+        [0.6, 0.4],
+      ])
+    ).features.length,
+    5,
+    "WebMercator retracing diagonal + MultiPoint splits both legs cleanly"
+  );
+
+  const wmSymFig8 = lineString([
+    [-12345679, -8765431],
+    [12345679, 8765431],
+    [1.2345679, -8765431],
+    [1.2345679, 8765431],
+  ]);
+  t.equal(
+    lineSplit(wmSymFig8, point([1.2345679, 0.8765431])).features.length,
+    3,
+    "WebMercator symmetric figure-8 splits both legs at exact crossing"
+  );
+
+  const wmOffsetFig8 = lineString([
+    [-15000000 + 0.3, -10000000 + 0.2],
+    [15000000 + 0.3, 10000000 + 0.2],
+    [15000000 + 0.3, -10000000 + 0.2],
+    [-15000000 + 0.3, 10000000 + 0.2],
+  ]);
+  t.equal(
+    lineSplit(wmOffsetFig8, point([0.3, 0.2])).features.length,
+    3,
+    "WebMercator offset figure-8 splits both legs at [0.3, 0.2]"
+  );
+  t.end();
+});
+
+test("turf-line-split -- tight intersection tolerance prevents hairpin hallucination & preserves narrow crossings (C76-F1)", (t) => {
+  const wmHairpin = lineString([
+    [0, 0],
+    [15000000, 0],
+    [15000000, 2e-7],
+    [0, 2e-7],
+  ]);
+  const wmStopShort = lineString([
+    [7500000, -10],
+    [7500000, 1e-7],
+  ]);
+  const hairpinOut = lineSplit(wmHairpin, wmStopShort).features;
+  t.equal(
+    hairpinOut.length,
+    2,
+    "WebMercator hairpin with 2e-7 gap only splits crossed leg"
+  );
+  t.deepEqual(
+    hairpinOut[1].geometry.coordinates.slice(-2),
+    [
+      [15000000, 2e-7],
+      [0, 2e-7],
+    ],
+    "non-intersecting parallel leg at y=2e-7 is not deformed"
+  );
+
+  const wmHoriz = lineString([
+    [0, 0],
+    [15000000, 0],
+  ]);
+  for (const width of [1e-5, 1e-6, 4e-7, 2e-7, 1e-7]) {
+    const x0 = 5000000;
+    const x1 = Number((x0 + width).toFixed(7));
+    const narrowPoly = polygon([
+      [
+        [x0, -10],
+        [x1, -10],
+        [x1, 10],
+        [x0, 10],
+        [x0, -10],
+      ],
+    ]);
+    t.equal(
+      lineSplit(wmHoriz, narrowPoly).features.length,
+      3,
+      `WebMercator line + narrow polygon width ${width} preserves both crossings`
+    );
+  }
+
+  t.equal(
+    lineSplit(
+      lineString([
+        [-10, 0.33],
+        [10, 0.33],
+      ]),
+      lineString([
+        [0.1, -15000000],
+        [1.7, 15000000],
+      ])
+    ).features.length,
+    2,
+    "short line crossed by right-entering WebMercator splitter still splits cleanly"
+  );
+  t.end();
+});
+
+test("turf-line-split -- RFC 7946 6-element 3D bbox & antimeridian bbox safety (C76-F2)", (t) => {
+  const plainLine = lineString([
+    [0, 0],
+    [10, 0],
+  ]);
+  const negZPt: Feature<Point> = {
+    type: "Feature",
+    bbox: [5, 0, -50, 5, 0, -50],
+    properties: {},
+    geometry: { type: "Point", coordinates: [5, 0, -50] },
+  };
+  t.equal(
+    lineSplit(plainLine, negZPt).features.length,
+    2,
+    "3D Point with negative minZ 6-element bbox splits line"
+  );
+
+  const alpsLine = lineString([
+    [0, 45],
+    [20, 45],
+  ]);
+  const alpsPt: Feature<Point> = {
+    type: "Feature",
+    bbox: [10, 45, 500, 10, 45, 500],
+    properties: {},
+    geometry: { type: "Point", coordinates: [10, 45, 500] },
+  };
+  t.equal(
+    lineSplit(alpsLine, alpsPt).features.length,
+    2,
+    "Alps 3D Point [10,45,500] with 6-element bbox splits line"
+  );
+
+  const nycLine2d = lineString([
+    [-74.1, 40.7],
+    [-73.9, 40.7],
+  ]);
+  const nycPt3d: Feature<Point> = {
+    type: "Feature",
+    bbox: [-74.0, 40.7, 12, -74.0, 40.7, 12],
+    properties: {},
+    geometry: { type: "Point", coordinates: [-74.0, 40.7, 12] },
+  };
+  t.equal(
+    lineSplit(nycLine2d, nycPt3d).features.length,
+    2,
+    "NYC 3D Point [-74.0,40.7,12] with 6-element bbox splits 2D line"
+  );
+
+  const nycLine3d: Feature<LineString> = {
+    type: "Feature",
+    bbox: [-74.1, 40.7, 10, -73.9, 40.7, 15],
+    properties: { route: "A" },
+    geometry: {
+      type: "LineString",
+      coordinates: [
+        [-74.1, 40.7, 10],
+        [-73.9, 40.7, 15],
+      ],
+    },
+  };
+  const nycLineBefore = JSON.stringify(nycLine3d);
+  t.equal(
+    lineSplit(nycLine3d, nycPt3d).features.length,
+    2,
+    "NYC 3D LineString (6-element bbox) + 3D Point (6-element bbox) splits"
+  );
+  t.equal(
+    lineSplit(
+      nycLine3d,
+      multiPoint([
+        [-80, 30],
+        [-74.0, 40.7],
+      ])
+    ).features.length,
+    2,
+    "NYC 3D LineString (6-element bbox) + MultiPoint with leading miss splits"
+  );
+  t.equal(
+    lineSplit(
+      nycLine3d,
+      lineString([
+        [-74.1, 40.6],
+        [-74.1, 40.8],
+        [-74.0, 40.8],
+        [-74.0, 40.6],
+      ])
+    ).features.length,
+    2,
+    "NYC 3D LineString (6-element bbox) + LineString touching start & mid splits"
+  );
+  t.equal(
+    lineSplit(
+      nycLine3d,
+      polygon([
+        [
+          [-74.1, 40.6],
+          [-74.0, 40.6],
+          [-74.0, 40.8],
+          [-74.1, 40.8],
+          [-74.1, 40.6],
+        ],
+      ])
+    ).features.length,
+    2,
+    "NYC 3D LineString (6-element bbox) + Polygon touching start & mid splits"
+  );
+  t.equal(
+    JSON.stringify(nycLine3d),
+    nycLineBefore,
+    "caller 3D LineString 6-element bbox is not mutated"
+  );
+
+  const amLine: Feature<LineString> = {
+    type: "Feature",
+    bbox: [175, -10, -175, 10],
+    properties: {},
+    geometry: {
+      type: "LineString",
+      coordinates: [
+        [175, 0],
+        [185, 0],
+      ],
+    },
+  };
+  t.equal(
+    lineSplit(
+      amLine,
+      multiPoint([
+        [0, 0],
+        [180, 0],
+      ])
+    ).features.length,
+    2,
+    "antimeridian-bbox LineString + MultiPoint splits cleanly"
+  );
+  t.equal(
+    lineSplit(
+      amLine,
+      lineString([
+        [175, -1],
+        [175, 1],
+        [180, 1],
+        [180, -1],
+      ])
+    ).features.length,
+    2,
+    "antimeridian-bbox LineString + LineString touching start & mid splits"
+  );
+  t.end();
+});
+
+test("turf-line-split -- preserve 3D/4D vertex Z/M on exact vertex splits (C76-F3)", (t) => {
+  const line3d = lineString([
+    [0, 0, 100],
+    [5, 0, 200],
+    [10, 0, 300],
+  ]);
+  const expected3d = [
+    [
+      [0, 0, 100],
+      [5, 0, 200],
+    ],
+    [
+      [5, 0, 200],
+      [10, 0, 300],
+    ],
+  ];
+
+  const splitBy2dPt = lineSplit(line3d, point([5, 0])).features;
+  t.deepEqual(
+    splitBy2dPt.map((f) => f.geometry.coordinates),
+    expected3d,
+    "2D Point exact vertex split preserves line vertex Z"
+  );
+  t.notEqual(
+    splitBy2dPt[0].geometry.coordinates[1],
+    splitBy2dPt[1].geometry.coordinates[0],
+    "adjacent 3D pieces do not alias split vertex array"
+  );
+
+  const splitBy2dLine = lineSplit(
+    line3d,
+    lineString([
+      [5, -1],
+      [5, 1],
+    ])
+  ).features;
+  t.deepEqual(
+    splitBy2dLine.map((f) => f.geometry.coordinates),
+    expected3d,
+    "2D LineString exact vertex split preserves line vertex Z consistently with 1-ULP split"
+  );
+
+  const splitBy3dPt = lineSplit(line3d, point([5, 0, 999])).features;
+  t.deepEqual(
+    splitBy3dPt.map((f) => f.geometry.coordinates),
+    [
+      [
+        [0, 0, 100],
+        [5, 0, 999],
+      ],
+      [
+        [5, 0, 999],
+        [10, 0, 300],
+      ],
+    ],
+    "3D Point exact vertex split preserves explicit 3D splitter Z"
+  );
+
+  const line4d = lineString([
+    [0, 0, 10, 1000],
+    [5, 0, 20, 2000],
+    [10, 0, 30, 3000],
+  ]);
+  t.deepEqual(
+    lineSplit(line4d, point([5, 0])).features.map(
+      (f) => f.geometry.coordinates
+    ),
+    [
+      [
+        [0, 0, 10, 1000],
+        [5, 0, 20, 2000],
+      ],
+      [
+        [5, 0, 20, 2000],
+        [10, 0, 30, 3000],
+      ],
+    ],
+    "2D Point exact vertex split on 4D line preserves Z and M"
+  );
+  t.end();
+});
