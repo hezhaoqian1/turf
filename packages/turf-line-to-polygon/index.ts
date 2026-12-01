@@ -14,20 +14,32 @@ import { clone } from "@turf/clone";
 const PI_OVER_180 = Math.PI / 180;
 const TWO_PI = 2 * Math.PI;
 const FOUR_PI = 4 * Math.PI;
+const GEO_BOUNDARY_TOL = 1e-9;
 
 interface RingMeta {
   coords: Position[];
   n: number;
   bbox: BBox;
   allGeo360: boolean;
+  isFullLonSpan: boolean;
+  hasFullGlobeSpan: boolean;
+  hasOpposingWalls: boolean;
+  hasFullHeightOpposingWalls: boolean;
   isFullLonWorldRing: boolean;
   hasAntimeridianJump: boolean;
   isPolar: boolean;
+  polarPole: -1 | 0 | 1;
+  polarCapArea: number;
   netWrappedLon: number;
   minUnwrappedLon: number;
   maxUnwrappedLon: number;
   unwrappedLonSpan: number;
   latSpan: number;
+}
+
+interface OpposingOverlapInfo {
+  minOvLat: number;
+  maxOvLat: number;
 }
 
 type AreaRegime = "planar" | "antimeridian" | "polar";
@@ -374,6 +386,91 @@ function wrapLonDeltaDeg(rawDelta: number): number {
   return wrapped === -180 && rawDelta > 0 ? 180 : wrapped;
 }
 
+// Merge overlapping or contiguous latitude intervals within tol.
+function mergeIntervals(
+  intervals: Array<[number, number]>,
+  tol: number
+): Array<[number, number]> {
+  if (intervals.length <= 1) {
+    return intervals;
+  }
+  const sorted = intervals.slice().sort((a, b) => a[0] - b[0]);
+  const merged: Array<[number, number]> = [[sorted[0][0], sorted[0][1]]];
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = merged[merged.length - 1];
+    const curr = sorted[i];
+    if (curr[0] <= prev[1] + tol) {
+      if (curr[1] > prev[1]) {
+        prev[1] = curr[1];
+      }
+    } else {
+      merged.push([curr[0], curr[1]]);
+    }
+  }
+  return merged;
+}
+
+// Compute latitude overlap bounds between two opposing vertical wall sets, or null if disjoint.
+function opposingOverlapInfo(
+  a: Array<[number, number]> | null,
+  b: Array<[number, number]> | null,
+  tol: number
+): OpposingOverlapInfo | null {
+  if (!a || !b || a.length === 0 || b.length === 0) {
+    return null;
+  }
+  const ma = mergeIntervals(a, tol);
+  const mb = mergeIntervals(b, tol);
+  let i = 0;
+  let j = 0;
+  let hasOverlap = false;
+  let minOvLat = Infinity;
+  let maxOvLat = -Infinity;
+  while (i < ma.length && j < mb.length) {
+    const lo = ma[i][0] > mb[j][0] ? ma[i][0] : mb[j][0];
+    const hi = ma[i][1] < mb[j][1] ? ma[i][1] : mb[j][1];
+    if (hi > lo) {
+      hasOverlap = true;
+      if (lo < minOvLat) minOvLat = lo;
+      if (hi > maxOvLat) maxOvLat = hi;
+    }
+    if (ma[i][1] <= mb[j][1]) {
+      i++;
+    } else {
+      j++;
+    }
+  }
+  return hasOverlap ? { minOvLat, maxOvLat } : null;
+}
+
+// Check whether an opposing vertical wall overlap reaches the North or South Pole boundary.
+function isPoleCutOverlap(
+  ov: OpposingOverlapInfo | null,
+  minY: number,
+  maxY: number
+): boolean {
+  if (!ov) {
+    return false;
+  }
+  return (
+    (minY <= -90 + GEO_BOUNDARY_TOL && ov.minOvLat <= -90 + GEO_BOUNDARY_TOL) ||
+    (maxY >= 90 - GEO_BOUNDARY_TOL && ov.maxOvLat >= 90 - GEO_BOUNDARY_TOL)
+  );
+}
+
+// Check whether an opposing vertical wall overlap spans the ring's full latitude range.
+function isFullHeightOverlap(
+  ov: OpposingOverlapInfo | null,
+  minY: number,
+  maxY: number,
+  tol: number
+): boolean {
+  if (!ov) {
+    return false;
+  }
+  return ov.minOvLat <= minY + tol && ov.maxOvLat >= maxY - tol;
+}
+
 // Analyze a closed ring for planar bbox, world-box span, antimeridian unwrapping, and polar winding.
 function analyzeRing(coords: Position[]): RingMeta {
   const last = coords.length - 1;
@@ -393,8 +490,6 @@ function analyzeRing(coords: Position[]): RingMeta {
   let unwrappedLon = coords[0][0];
   let minUnwrappedLon = unwrappedLon;
   let maxUnwrappedLon = unwrappedLon;
-  let minVerticalEdgeLon = Infinity;
-  let maxVerticalEdgeLon = -Infinity;
 
   for (let i = 0; i < n; i++) {
     const curr = coords[i];
@@ -409,12 +504,6 @@ function analyzeRing(coords: Position[]): RingMeta {
       const next = coords[i + 1 === n ? 0 : i + 1];
       const nextLon = next[0];
       const nextLat = next[1];
-      if (Math.abs(currLon - nextLon) <= 1e-12 && currLat !== nextLat) {
-        const edgeMin = currLon < nextLon ? currLon : nextLon;
-        const edgeMax = currLon > nextLon ? currLon : nextLon;
-        if (edgeMin < minVerticalEdgeLon) minVerticalEdgeLon = edgeMin;
-        if (edgeMax > maxVerticalEdgeLon) maxVerticalEdgeLon = edgeMax;
-      }
 
       if (allGeo360) {
         if (
@@ -448,27 +537,98 @@ function analyzeRing(coords: Position[]): RingMeta {
   const rawLonSpan = maxX - minX;
   const latSpan = maxY - minY;
   const rawUnwrappedSpan = maxUnwrappedLon - minUnwrappedLon;
-  const hasVerticalLonWalls =
-    Math.abs(minVerticalEdgeLon - minX) <= 1e-12 &&
-    Math.abs(maxVerticalEdgeLon - maxX) <= 1e-12;
+  const isFullLonSpan =
+    allGeo360 && n >= 4 && rawLonSpan >= 360 - GEO_BOUNDARY_TOL && latSpan > 0;
+  const hasFullGlobeSpan =
+    rawUnwrappedSpan <= GEO_BOUNDARY_TOL ||
+    Math.abs(netWrappedLon) > 180 ||
+    rawUnwrappedSpan >= 360 - GEO_BOUNDARY_TOL;
+
+  let hasOpposingWalls = false;
+  let hasPoleCutOpposingWalls = false;
+  let hasFullHeightOpposingWalls = false;
+
+  if (isFullLonSpan) {
+    let westUp: Array<[number, number]> | null = null;
+    let westDown: Array<[number, number]> | null = null;
+    let eastUp: Array<[number, number]> | null = null;
+    let eastDown: Array<[number, number]> | null = null;
+
+    for (let i = 0; i < n; i++) {
+      const curr = coords[i];
+      const next = coords[i + 1 === n ? 0 : i + 1];
+      const currLon = curr[0];
+      const currLat = curr[1];
+      const nextLon = next[0];
+      const nextLat = next[1];
+      if (
+        Math.abs(nextLon - currLon) <= GEO_BOUNDARY_TOL &&
+        currLat !== nextLat
+      ) {
+        const edgeMinLon = currLon < nextLon ? currLon : nextLon;
+        const edgeMaxLon = currLon > nextLon ? currLon : nextLon;
+        const onWest = edgeMinLon <= minX + GEO_BOUNDARY_TOL;
+        const onEast = edgeMaxLon >= maxX - GEO_BOUNDARY_TOL;
+        if (onWest || onEast) {
+          const lo = currLat < nextLat ? currLat : nextLat;
+          const hi = currLat > nextLat ? currLat : nextLat;
+          const goingUp = nextLat > currLat;
+          if (onWest) {
+            if (goingUp) {
+              (westUp ??= []).push([lo, hi]);
+            } else {
+              (westDown ??= []).push([lo, hi]);
+            }
+          }
+          if (onEast) {
+            if (goingUp) {
+              (eastUp ??= []).push([lo, hi]);
+            } else {
+              (eastDown ??= []).push([lo, hi]);
+            }
+          }
+        }
+      }
+    }
+
+    const mergeTol =
+      latSpan * 0.25 < GEO_BOUNDARY_TOL ? latSpan * 0.25 : GEO_BOUNDARY_TOL;
+    const fullHeightTol =
+      latSpan * 1e-6 < GEO_BOUNDARY_TOL ? latSpan * 1e-6 : GEO_BOUNDARY_TOL;
+    const ov1 = opposingOverlapInfo(westUp, eastDown, mergeTol);
+    const ov2 = opposingOverlapInfo(eastUp, westDown, mergeTol);
+    hasOpposingWalls = ov1 !== null || ov2 !== null;
+    hasPoleCutOpposingWalls =
+      hasFullGlobeSpan &&
+      (isPoleCutOverlap(ov1, minY, maxY) || isPoleCutOverlap(ov2, minY, maxY));
+    hasFullHeightOpposingWalls =
+      isFullHeightOverlap(ov1, minY, maxY, fullHeightTol) ||
+      isFullHeightOverlap(ov2, minY, maxY, fullHeightTol);
+  }
+
   const isFullLonWorldRing =
-    allGeo360 &&
-    n >= 4 &&
-    rawLonSpan >= 360 - 1e-12 &&
-    latSpan > 0 &&
-    hasVerticalLonWalls &&
-    (rawUnwrappedSpan <= 1e-12 ||
-      Math.abs(netWrappedLon) > 180 ||
-      rawUnwrappedSpan >= 360 - 1e-9);
+    hasPoleCutOpposingWalls ||
+    (hasFullHeightOpposingWalls && rawUnwrappedSpan <= GEO_BOUNDARY_TOL);
+  const isPolar =
+    allGeo360 && !isFullLonWorldRing && Math.abs(netWrappedLon) > 180;
+  const polarMetrics = isPolar
+    ? polarCapMetrics(coords, n, netWrappedLon)
+    : null;
 
   return {
     coords,
     n,
     bbox: [minX, minY, maxX, maxY],
     allGeo360,
+    isFullLonSpan,
+    hasFullGlobeSpan,
+    hasOpposingWalls,
+    hasFullHeightOpposingWalls,
     isFullLonWorldRing,
     hasAntimeridianJump: isFullLonWorldRing ? false : hasAntimeridianJump,
-    isPolar: allGeo360 && !isFullLonWorldRing && Math.abs(netWrappedLon) > 180,
+    isPolar,
+    polarPole: polarMetrics ? polarMetrics.pole : 0,
+    polarCapArea: polarMetrics ? polarMetrics.area : 0,
     netWrappedLon: isFullLonWorldRing ? 0 : netWrappedLon,
     minUnwrappedLon: isFullLonWorldRing ? minX : minUnwrappedLon,
     maxUnwrappedLon: isFullLonWorldRing ? maxX : maxUnwrappedLon,
@@ -507,18 +667,24 @@ function erikssonTotal(coords: Position[], n: number, flip: 1 | -1): number {
   return total;
 }
 
-// Smaller spherical cap solid angle in [0, 2*pi] steradians for a pole-enclosing ring.
-function polarCapSolidAngle(
+// Smaller spherical cap solid angle in [0, 2*pi] steradians and its enclosed pole (+1 north, -1 south, 0 tie).
+function polarCapMetrics(
   coords: Position[],
   n: number,
   netWrappedLon: number
-): number {
+): { area: number; pole: -1 | 0 | 1 } {
   const flip = ringFlip(coords, n);
   let raw = (netWrappedLon > 0 ? 1 : -1) * erikssonTotal(coords, n, flip);
   raw = raw < 0 ? ((raw % FOUR_PI) + FOUR_PI) % FOUR_PI : raw % FOUR_PI;
+  if (raw >= FOUR_PI - 1e-12) {
+    raw = 0;
+  }
   const north = flip === 1 ? raw : FOUR_PI - raw;
   const south = flip === -1 ? raw : FOUR_PI - raw;
-  return north <= TWO_PI ? north : south;
+  if (Math.abs(north - south) <= 1e-9) {
+    return { area: north <= TWO_PI ? north : south, pole: 0 };
+  }
+  return north < south ? { area: north, pole: 1 } : { area: south, pole: -1 };
 }
 
 // Exact solid angle in [0, 4*pi] steradians for a non-polar spherical ring.
@@ -566,10 +732,237 @@ function antimeridianBboxContains(outer: RingMeta, inner: RingMeta): boolean {
   return false;
 }
 
+// Check whether outer's latitude range covers polarInner and extends strictly equatorward of its enclosed pole.
+function strictlyContainsEquatorwardOf(
+  outer: RingMeta,
+  polarInner: RingMeta
+): boolean {
+  if (
+    outer.bbox[1] > polarInner.bbox[1] ||
+    outer.bbox[3] < polarInner.bbox[3]
+  ) {
+    return false;
+  }
+  if (polarInner.polarPole === 1) {
+    return outer.bbox[1] < polarInner.bbox[1];
+  }
+  if (polarInner.polarPole === -1) {
+    return outer.bbox[3] > polarInner.bbox[3];
+  }
+  return (
+    outer.bbox[1] < polarInner.bbox[1] && outer.bbox[3] > polarInner.bbox[3]
+  );
+}
+
+// Evaluate [minLat, maxLat] where a ring's wrapped-longitude edges cross targetLon.
+function evalWrappedLatBounds(
+  coords: Position[],
+  n: number,
+  targetLon: number
+): [number, number] | null {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const p1 = coords[i];
+    const p2 = coords[i + 1 === n ? 0 : i + 1];
+    const x1 = p1[0];
+    const y1 = p1[1];
+    const x2 = p2[0];
+    const y2 = p2[1];
+    const d = wrapLonDeltaDeg(x2 - x1);
+    if (Math.abs(d) <= 1e-12) {
+      if (Math.abs(wrapLonDeltaDeg(targetLon - x1)) <= GEO_BOUNDARY_TOL) {
+        const eLo = y1 < y2 ? y1 : y2;
+        const eHi = y1 > y2 ? y1 : y2;
+        if (eLo < lo) lo = eLo;
+        if (eHi > hi) hi = eHi;
+      }
+      continue;
+    }
+    let dt = wrapLonDeltaDeg(targetLon - x1);
+    if (d > 0) {
+      if (dt < -GEO_BOUNDARY_TOL) {
+        dt += 360;
+      }
+      if (dt >= -GEO_BOUNDARY_TOL && dt <= d + GEO_BOUNDARY_TOL) {
+        const t = dt <= 0 ? 0 : dt >= d ? 1 : dt / d;
+        const y = y1 + t * (y2 - y1);
+        if (y < lo) lo = y;
+        if (y > hi) hi = y;
+      }
+    } else {
+      if (dt > GEO_BOUNDARY_TOL) {
+        dt -= 360;
+      }
+      if (dt <= GEO_BOUNDARY_TOL && dt >= d - GEO_BOUNDARY_TOL) {
+        const t = dt >= 0 ? 0 : dt <= d ? 1 : dt / d;
+        const y = y1 + t * (y2 - y1);
+        if (y < lo) lo = y;
+        if (y > hi) hi = y;
+      }
+    }
+  }
+  return lo <= hi ? [lo, hi] : null;
+}
+
+// Find canonical wrapped midpoint longitudes of a ring's min- and max-midLat antimeridian-wrapping edges.
+function extremeWrappedMidLons(coords: Position[], n: number): number[] {
+  let minLat = Infinity;
+  let minLon = Infinity;
+  let maxLat = -Infinity;
+  let maxLon = -Infinity;
+  let found = false;
+
+  for (let i = 0; i < n; i++) {
+    const p1 = coords[i];
+    const p2 = coords[i + 1 === n ? 0 : i + 1];
+    const x1 = p1[0];
+    const x2 = p2[0];
+    const rawDelta = x2 - x1;
+    if (wrapLonDeltaDeg(rawDelta) !== rawDelta) {
+      const aLon = x1 < x2 ? x1 : x2;
+      const bLon = x1 < x2 ? x2 : x1;
+      const midLat = 0.5 * (p1[1] + p2[1]);
+      let midLon = wrapLonDeltaDeg(aLon + 0.5 * wrapLonDeltaDeg(bLon - aLon));
+      if (midLon === -180) {
+        midLon = 180;
+      } else if (midLon === 0) {
+        midLon = 0;
+      }
+      if (!found || midLat < minLat || (midLat === minLat && midLon < minLon)) {
+        minLat = midLat;
+        minLon = midLon;
+      }
+      if (!found || midLat > maxLat || (midLat === maxLat && midLon > maxLon)) {
+        maxLat = midLat;
+        maxLon = midLon;
+      }
+      found = true;
+    }
+  }
+
+  if (!found) {
+    return [];
+  }
+  return minLon === maxLon ? [minLon] : [minLon, maxLon];
+}
+
+// Check whether outer extends strictly equatorward of polarInner along some meridian in wrapped coordinates.
+function exceedsPolarCapAtMeridian(
+  outer: RingMeta,
+  polarInner: RingMeta
+): boolean {
+  const bMin = polarInner.bbox[0];
+  const bMax = polarInner.bbox[2];
+  const bMid = 0.5 * (bMin + bMax);
+  const probes: number[] = [
+    bMin,
+    bMax,
+    bMid,
+    0.5 * (bMin + bMid),
+    0.5 * (bMid + bMax),
+    ...extremeWrappedMidLons(outer.coords, outer.n),
+    ...extremeWrappedMidLons(polarInner.coords, polarInner.n),
+  ];
+  let southOf = false;
+  let northOf = false;
+  for (let k = 0; k < probes.length; k++) {
+    const ra = evalWrappedLatBounds(outer.coords, outer.n, probes[k]);
+    if (ra === null) {
+      continue;
+    }
+    const rb = evalWrappedLatBounds(polarInner.coords, polarInner.n, probes[k]);
+    if (rb === null) {
+      continue;
+    }
+    if (ra[0] < rb[0] - GEO_BOUNDARY_TOL) {
+      southOf = true;
+    }
+    if (ra[1] > rb[1] + GEO_BOUNDARY_TOL) {
+      northOf = true;
+    }
+  }
+  if (polarInner.polarPole === 1) {
+    return southOf;
+  }
+  if (polarInner.polarPole === -1) {
+    return northOf;
+  }
+  return southOf && northOf;
+}
+
+// Promote full-longitude rings with opposing vertical walls whose latitude range encloses all other rings.
+function promoteFullLonWorldRings(metas: RingMeta[]): void {
+  const promoted: boolean[] = new Array<boolean>(metas.length).fill(false);
+
+  for (let i = 0; i < metas.length; i++) {
+    const cand = metas[i];
+    if (
+      !cand.isFullLonSpan ||
+      !cand.hasOpposingWalls ||
+      cand.isFullLonWorldRing
+    ) {
+      continue;
+    }
+    const isFullLonCandidate =
+      cand.hasFullGlobeSpan ||
+      (cand.hasFullHeightOpposingWalls &&
+        !cand.isPolar &&
+        nonPolarSphereSolidAngle(cand.coords, cand.n) <= GEO_BOUNDARY_TOL);
+    if (!isFullLonCandidate) {
+      continue;
+    }
+    let coversAll = true;
+    for (let j = 0; j < metas.length; j++) {
+      if (i === j) {
+        continue;
+      }
+      const other = metas[j];
+      if (other.isPolar) {
+        const covered =
+          strictlyContainsEquatorwardOf(cand, other) ||
+          (cand.hasFullHeightOpposingWalls &&
+            other.latSpan > 0 &&
+            cand.bbox[1] <= other.bbox[1] &&
+            cand.bbox[3] >= other.bbox[3] &&
+            ((cand.bbox[0] < other.bbox[0] && cand.bbox[2] > other.bbox[2]) ||
+              calculateArea(cand.bbox) > calculateArea(other.bbox)));
+        if (!covered) {
+          coversAll = false;
+          break;
+        }
+      } else if (cand.bbox[1] > other.bbox[1] || cand.bbox[3] < other.bbox[3]) {
+        coversAll = false;
+        break;
+      }
+    }
+    if (coversAll) {
+      promoted[i] = true;
+    }
+  }
+
+  for (let i = 0; i < metas.length; i++) {
+    if (!promoted[i]) {
+      continue;
+    }
+    const meta = metas[i];
+    meta.isFullLonWorldRing = true;
+    meta.hasAntimeridianJump = false;
+    meta.isPolar = false;
+    meta.polarPole = 0;
+    meta.polarCapArea = 0;
+    meta.netWrappedLon = 0;
+    meta.minUnwrappedLon = meta.bbox[0];
+    meta.maxUnwrappedLon = meta.bbox[2];
+    meta.unwrappedLonSpan = 360;
+  }
+}
+
 // Check whether some non-degenerate ring's planar bbox encloses all other rings' planar bboxes.
 function hasPlanarEnclosingRing(metas: RingMeta[]): boolean {
   for (let i = 0; i < metas.length; i++) {
-    if (calculateArea(metas[i].bbox) <= 0) {
+    const outerArea = calculateArea(metas[i].bbox);
+    if (outerArea <= 0) {
       continue;
     }
     let enclosesAll = true;
@@ -581,13 +974,21 @@ function hasPlanarEnclosingRing(metas: RingMeta[]): boolean {
         enclosesAll = false;
         break;
       }
-      if (
-        metas[j].isPolar &&
-        metas[j].latSpan === 0 &&
-        !(
-          metas[i].bbox[1] < metas[j].bbox[1] &&
-          metas[i].bbox[3] > metas[j].bbox[3]
-        )
+      if (metas[j].isPolar) {
+        const enclosesPolar =
+          strictlyContainsEquatorwardOf(metas[i], metas[j]) ||
+          (metas[j].latSpan > 0 &&
+            outerArea > calculateArea(metas[j].bbox) &&
+            ((metas[i].isFullLonWorldRing &&
+              metas[i].hasFullHeightOpposingWalls) ||
+              exceedsPolarCapAtMeridian(metas[i], metas[j])));
+        if (!enclosesPolar) {
+          enclosesAll = false;
+          break;
+        }
+      } else if (
+        metas[i].isPolar &&
+        outerArea <= calculateArea(metas[j].bbox)
       ) {
         enclosesAll = false;
         break;
@@ -631,7 +1032,7 @@ function computeRingOrderArea(meta: RingMeta, regime: AreaRegime): number {
       );
     }
     return meta.isPolar
-      ? polarCapSolidAngle(meta.coords, meta.n, meta.netWrappedLon)
+      ? meta.polarCapArea
       : nonPolarSphereSolidAngle(meta.coords, meta.n);
   }
   if (regime === "antimeridian") {
@@ -650,8 +1051,6 @@ function orderMultiLineRings(rings: Position[][]): Position[][] {
   }
   const metas: RingMeta[] = [];
   let allRingsGeo360 = true;
-  let anyPolar = false;
-  let anyAntimeridianJump = false;
   let globalMinX = Infinity;
   let globalMaxX = -Infinity;
 
@@ -661,8 +1060,17 @@ function orderMultiLineRings(rings: Position[][]): Position[][] {
     if (meta.bbox[0] < globalMinX) globalMinX = meta.bbox[0];
     if (meta.bbox[2] > globalMaxX) globalMaxX = meta.bbox[2];
     if (!meta.allGeo360) allRingsGeo360 = false;
-    if (meta.isPolar) anyPolar = true;
-    if (meta.hasAntimeridianJump) anyAntimeridianJump = true;
+  }
+
+  if (allRingsGeo360) {
+    promoteFullLonWorldRings(metas);
+  }
+
+  let anyPolar = false;
+  let anyAntimeridianJump = false;
+  for (let i = 0; i < metas.length; i++) {
+    if (metas[i].isPolar) anyPolar = true;
+    if (metas[i].hasAntimeridianJump) anyAntimeridianJump = true;
   }
 
   let regime: AreaRegime = "planar";

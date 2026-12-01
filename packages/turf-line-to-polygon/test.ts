@@ -1434,3 +1434,1853 @@ test("turf-line-to-polygon -- slanted/jittered wide polygons, AM seam walls, and
 
   t.end();
 });
+
+test("turf-line-to-polygon -- gridded polar caps, off-center world masks, and touching non-flat polar holes (74-1, 74-2)", (t) => {
+  const assertOuterFirstBothOrders = (
+    outer: Position[],
+    hole: Position[],
+    label: string
+  ): void => {
+    const fwd = lineToPolygon(multiLineString([outer, hole]));
+    t.deepEqual(
+      fwd.geometry.coordinates[0],
+      outer,
+      `${label} [outer, hole] keeps outer at index 0`
+    );
+    t.deepEqual(
+      fwd.geometry.coordinates[1],
+      hole,
+      `${label} [outer, hole] keeps hole coordinates untouched at index 1`
+    );
+
+    const rev = lineToPolygon(multiLineString([hole, outer]));
+    t.deepEqual(
+      rev.geometry.coordinates[0],
+      outer,
+      `${label} [hole, outer] moves outer to index 0`
+    );
+    t.deepEqual(
+      rev.geometry.coordinates[1],
+      hole,
+      `${label} [hole, outer] keeps hole coordinates untouched at index 1`
+    );
+  };
+
+  // 74-1: Gridded Arctic sea-ice polar cap (lat 70..71, 0.5-deg vertical seam steps at +-180)
+  const griddedArctic: Position[] = [
+    [-180, 70],
+    [-180, 70.5],
+  ];
+  for (let lon = -170; lon < 180; lon += 10) {
+    griddedArctic.push([
+      lon,
+      Math.round((70.5 + 0.5 * Math.cos((lon * Math.PI) / 180)) * 10000) /
+        10000,
+    ]);
+  }
+  griddedArctic.push([180, 70.5], [180, 70], [-180, 70]);
+
+  const polarHole78: Position[] = [];
+  for (let lon = -180; lon < 180; lon += 10) {
+    polarHole78.push([lon, 78]);
+  }
+  polarHole78.push([-180, 78]);
+
+  const polynyaNorth: Position[] = [
+    [-60, 75],
+    [0, 75],
+    [60, 75],
+    [60, 85],
+    [0, 85],
+    [-60, 85],
+    [-60, 75],
+  ];
+
+  const griddedPolarHoleNorth: Position[] = [
+    [-180, 80],
+    [-180, 80.5],
+  ];
+  for (let lon = -170; lon < 180; lon += 10) {
+    griddedPolarHoleNorth.push([
+      lon,
+      Math.round((81.25 + 1.25 * Math.cos((lon * Math.PI) / 180)) * 10000) /
+        10000,
+    ]);
+  }
+  griddedPolarHoleNorth.push([180, 80.5], [180, 80], [-180, 80]);
+
+  assertOuterFirstBothOrders(
+    griddedArctic,
+    polarHole78,
+    "griddedArctic (lat 70..71) + smooth polarHole78"
+  );
+  assertOuterFirstBothOrders(
+    griddedArctic,
+    polynyaNorth,
+    "griddedArctic (lat 70..71) + non-polar interior polynya"
+  );
+  assertOuterFirstBothOrders(
+    griddedArctic,
+    griddedPolarHoleNorth,
+    "griddedArctic (lat 70..71) + gridded polar hole (lat 80..82.5)"
+  );
+
+  // Flat gridded Arctic cap (lat 70..70.6, 0.5-deg seam step, coastline dipping into (70, 70.5))
+  const griddedArcticFlat: Position[] = [
+    [-180, 70],
+    [-180, 70.5],
+  ];
+  for (let lon = -170; lon < 180; lon += 10) {
+    griddedArcticFlat.push([
+      lon,
+      Math.round((70.35 + 0.25 * Math.cos((lon * Math.PI) / 180)) * 10000) /
+        10000,
+    ]);
+  }
+  griddedArcticFlat.push([180, 70.5], [180, 70], [-180, 70]);
+  assertOuterFirstBothOrders(
+    griddedArcticFlat,
+    polarHole78,
+    "flat griddedArctic (lat 70..70.6, dipping interior) + polarHole78"
+  );
+  assertOuterFirstBothOrders(
+    griddedArcticFlat,
+    polynyaNorth,
+    "flat griddedArctic (lat 70..70.6, dipping interior) + polynyaNorth"
+  );
+
+  // Gridded +-180, +-179.5, off-seam pole-touching, stepped EEZ, and seam-alias polar caps
+  assertOuterFirstBothOrders(
+    [
+      [-180, 70],
+      [-180, 70.5],
+      [-90, 71],
+      [0, 72],
+      [90, 71],
+      [180, 70.5],
+      [180, 70],
+      [-180, 70],
+    ],
+    polarHole78,
+    "gridded180 Arctic cap + polarHole78"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-179.5, 70],
+      [-179.5, 70.5],
+      [-90, 71],
+      [0, 72],
+      [90, 71],
+      [179.5, 70.5],
+      [179.5, 70],
+      [-179.5, 70],
+    ],
+    polarHole78,
+    "gridded1795 Arctic cap + polarHole78"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-180, 70],
+      [-180, 70.5],
+      [-90, 75],
+      [0, 90],
+      [90, 75],
+      [180, 70.5],
+      [180, 70],
+      [-180, 70],
+    ],
+    [
+      [-170, 75],
+      [-110, 75],
+      [-110, 85],
+      [-170, 85],
+      [-170, 75],
+    ],
+    "griddedTouchPole (off-seam +90) + interior polynya"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-170, 72],
+      [-170, 74],
+      [-90, 78],
+      [0, 82],
+      [90, 78],
+      [170, 70],
+      [170, 72],
+      [-170, 72],
+    ],
+    [
+      [0, 84],
+      [90, 84],
+      [180, 84],
+      [-90, 84],
+      [0, 84],
+    ],
+    "eezStepped polar cap + polar hole (lat 84)"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [0, 80],
+      [90, 75],
+      [180, 70],
+      [-180, 70],
+      [-90, 75],
+      [0, 80],
+    ],
+    [
+      [0, 84],
+      [90, 84],
+      [180, 84],
+      [-90, 84],
+      [0, 84],
+    ],
+    "offPoleNorthSeam + polar hole (lat 84)"
+  );
+
+  // South Pole gridded Antarctic cap + smooth, polynya, and gridded South holes
+  const griddedAntarctic: Position[] = [
+    [180, -70],
+    [180, -70.5],
+  ];
+  for (let lon = 170; lon > -180; lon -= 10) {
+    griddedAntarctic.push([
+      lon,
+      Math.round((-70.5 - 0.5 * Math.cos((lon * Math.PI) / 180)) * 10000) /
+        10000,
+    ]);
+  }
+  griddedAntarctic.push([-180, -70.5], [-180, -70], [180, -70]);
+
+  const southPolarHole78: Position[] = [];
+  for (let lon = 180; lon > -180; lon -= 10) {
+    southPolarHole78.push([lon, -78]);
+  }
+  southPolarHole78.push([180, -78]);
+
+  const polynyaSouth: Position[] = [
+    [-60, -85],
+    [0, -85],
+    [60, -85],
+    [60, -75],
+    [0, -75],
+    [-60, -75],
+    [-60, -85],
+  ];
+
+  const griddedPolarHoleSouth: Position[] = [
+    [180, -80],
+    [180, -80.5],
+  ];
+  for (let lon = 170; lon > -180; lon -= 10) {
+    griddedPolarHoleSouth.push([
+      lon,
+      Math.round((-81.25 - 1.25 * Math.cos((lon * Math.PI) / 180)) * 10000) /
+        10000,
+    ]);
+  }
+  griddedPolarHoleSouth.push([-180, -80.5], [-180, -80], [180, -80]);
+
+  assertOuterFirstBothOrders(
+    griddedAntarctic,
+    southPolarHole78,
+    "griddedAntarctic (lat -71..-70) + smooth southPolarHole78"
+  );
+  assertOuterFirstBothOrders(
+    griddedAntarctic,
+    polynyaSouth,
+    "griddedAntarctic (lat -71..-70) + polynyaSouth"
+  );
+  assertOuterFirstBothOrders(
+    griddedAntarctic,
+    griddedPolarHoleSouth,
+    "griddedAntarctic (lat -71..-70) + griddedPolarHoleSouth"
+  );
+
+  // Off-center 5-vtx, 1-ULP jittered, bowed, world-minus-Arctic, near-world, and pole-cut masks
+  const polarHoleAtTop85: Position[] = [
+    [0, 85],
+    [90, 85],
+    [180, 85],
+    [-90, 85],
+    [0, 85],
+  ];
+  const polarHoleAtBottom85: Position[] = [
+    [0, -85],
+    [-90, -85],
+    [180, -85],
+    [90, -85],
+    [0, -85],
+  ];
+
+  assertOuterFirstBothOrders(
+    [
+      [-180, -85],
+      [50, -85],
+      [180, -85],
+      [180, 85],
+      [-180, 85],
+      [-180, -85],
+    ],
+    polarHoleAtTop85,
+    "world5_offcenter (-85..85) + top-touching polar hole (lat 85)"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-180, -85],
+      [50, -85],
+      [179.99999999999997, -85],
+      [179.99999999999997, 85],
+      [-180, 85],
+      [-180, -85],
+    ],
+    polarHoleAtTop85,
+    "nearWorld5_offcenter (1-ULP) + top-touching polar hole (lat 85)"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-179.99, -86],
+      [0, -86],
+      [179.99, -86],
+      [179.99, 85],
+      [-179.99, 85],
+      [-179.99, -86],
+    ],
+    [
+      [0, 85],
+      [90, 85],
+      [179, 85],
+      [-90, 85],
+      [0, 85],
+    ],
+    "5-vtx near-world mask [-179.99..179.99]x[-86..85] + top-touching polar hole"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-180, -85],
+      [-60, -85.5],
+      [60, -85.5],
+      [180, -85],
+      [180, 85],
+      [-180, 85],
+      [-180, -85],
+    ],
+    polarHoleAtTop85,
+    "world6Bowed (-85.5..85) + top-touching polar hole (lat 85)"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-180, -85],
+      [180, -85],
+      [180, 65],
+      [90, 72],
+      [0, 75],
+      [-90, 70],
+      [-180, 65],
+      [-180, -85],
+    ],
+    polarHoleAtBottom85,
+    "worldMinusArctic (-85..75) + bottom-touching South polar hole (lat -85)"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [180, -72],
+      [120, -67],
+      [60, -68],
+      [0, -70],
+      [-60, -64],
+      [-120, -73],
+      [-180, -72],
+      [-180, -90],
+      [180, -90],
+      [180, -72],
+    ],
+    polarHoleAtBottom85,
+    "Natural Earth pole-cut Antarctica + South polar hole (lat -85)"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-180, 75],
+      [-90, 76],
+      [0, 74],
+      [90, 77],
+      [180, 75],
+      [180, 90],
+      [-180, 90],
+      [-180, 75],
+    ],
+    polarHoleAtTop85,
+    "pole-cut Arctic + North polar hole (lat 85)"
+  );
+
+  // 74-2: Non-flat polar outer caps + OGC single-vertex touching polar holes (36-vtx & 4-vtx, N & S, [0..360])
+  const wavyPolar36: Position[] = [];
+  for (let lon = -180; lon < 180; lon += 10) {
+    wavyPolar36.push([
+      lon,
+      Math.round((75.5 - 0.5 * Math.cos((lon * Math.PI) / 180)) * 10000) /
+        10000,
+    ]);
+  }
+  wavyPolar36.push(wavyPolar36[0]);
+
+  const touchingHole36: Position[] = [];
+  for (let lon = -180; lon < 180; lon += 10) {
+    touchingHole36.push([lon, lon === 0 ? 75.0 : 85.0]);
+  }
+  touchingHole36.push(touchingHole36[0]);
+
+  assertOuterFirstBothOrders(
+    wavyPolar36,
+    touchingHole36,
+    "36-vtx wavyPolar (lat 75..76) + OGC single-vertex touching polar hole (lat 75..85)"
+  );
+
+  assertOuterFirstBothOrders(
+    [
+      [0, 75],
+      [90, 76],
+      [180, 75],
+      [-90, 76],
+      [0, 75],
+    ],
+    [
+      [0, 75],
+      [90, 85],
+      [180, 85],
+      [-90, 85],
+      [0, 75],
+    ],
+    "4-vtx wavyPolar (lat 75..76) + OGC single-vertex touching polar hole (lat 75..85)"
+  );
+
+  const wavySouth36: Position[] = [];
+  for (let lon = 180; lon > -180; lon -= 10) {
+    wavySouth36.push([
+      lon,
+      Math.round((-75.5 + 0.5 * Math.cos((lon * Math.PI) / 180)) * 10000) /
+        10000,
+    ]);
+  }
+  wavySouth36.push(wavySouth36[0]);
+
+  const touchingSouth36: Position[] = [];
+  for (let lon = 180; lon > -180; lon -= 10) {
+    touchingSouth36.push([lon, lon === 0 ? -75.0 : -85.0]);
+  }
+  touchingSouth36.push(touchingSouth36[0]);
+
+  assertOuterFirstBothOrders(
+    wavySouth36,
+    touchingSouth36,
+    "36-vtx South wavyPolar (-76..-75) + OGC single-vertex touching South polar hole (-85..-75)"
+  );
+
+  assertOuterFirstBothOrders(
+    [
+      [0, -75],
+      [-90, -76],
+      [180, -75],
+      [90, -76],
+      [0, -75],
+    ],
+    [
+      [0, -75],
+      [-90, -85],
+      [180, -85],
+      [90, -85],
+      [0, -75],
+    ],
+    "4-vtx South wavyPolar (-76..-75) + OGC single-vertex touching South polar hole (-85..-75)"
+  );
+
+  assertOuterFirstBothOrders(
+    [
+      [0, 75],
+      [90, 76],
+      [180, 75],
+      [270, 76],
+      [0, 75],
+    ],
+    [
+      [0, 75],
+      [90, 85],
+      [180, 85],
+      [270, 85],
+      [0, 75],
+    ],
+    "[0..360] 4-vtx wavyPolar (75..76) + OGC single-vertex touching polar hole (75..85)"
+  );
+
+  t.end();
+});
+
+test("turf-line-to-polygon -- wide-in-wide planar pairs, near-world touching polar holes, narrow bumped bands, and coarse/monotone/tiny gridded polar caps", (t) => {
+  const assertOuterFirstBothOrders = (
+    outer: Position[],
+    holes: Position[][],
+    label: string
+  ): void => {
+    const fwd = lineToPolygon(multiLineString([outer, ...holes]));
+    t.deepEqual(
+      fwd.geometry.coordinates[0],
+      outer,
+      `${label} [outer, ...holes] keeps outer at index 0`
+    );
+    t.equal(
+      fwd.geometry.coordinates.length,
+      1 + holes.length,
+      `${label} [outer, ...holes] preserves ring count`
+    );
+    for (let i = 0; i < holes.length; i++) {
+      t.deepEqual(
+        fwd.geometry.coordinates[i + 1],
+        holes[i],
+        `${label} [outer, ...holes] preserves hole ${i} untouched`
+      );
+    }
+
+    const rev = lineToPolygon(multiLineString([...holes, outer]));
+    t.deepEqual(
+      rev.geometry.coordinates[0],
+      outer,
+      `${label} [...holes, outer] moves outer to index 0`
+    );
+    t.equal(
+      rev.geometry.coordinates.length,
+      1 + holes.length,
+      `${label} [...holes, outer] preserves ring count`
+    );
+    for (let i = 0; i < holes.length; i++) {
+      t.deepEqual(
+        rev.geometry.coordinates[i + 1],
+        holes[i],
+        `${label} [...holes, outer] preserves hole ${i} untouched`
+      );
+    }
+  };
+
+  const rotateRing = (ring: Position[], deg: number): Position[] => {
+    const rad = (deg * Math.PI) / 180;
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    return ring.map(([x, y]) => [x * c - y * s, x * s + y * c]);
+  };
+
+  const makePolarCircle = (
+    hemi: 1 | -1,
+    lat: number,
+    n = 36,
+    offset360 = false
+  ): Position[] => {
+    const pts: Position[] = [];
+    for (let i = 0; i < n; i++) {
+      const lon =
+        hemi === 1
+          ? offset360
+            ? (i * 360) / n
+            : -180 + (i * 360) / n
+          : offset360
+            ? (360 - (i * 360) / n) % 360
+            : 180 - (i * 360) / n;
+      pts.push([lon, hemi * lat]);
+    }
+    pts.push(pts[0]);
+    return pts;
+  };
+
+  const makeWavyTopCircle = (
+    hemi: 1 | -1,
+    baseLat: number,
+    touchLat: number,
+    n = 36,
+    offset360 = false
+  ): Position[] => {
+    const pts: Position[] = [];
+    for (let i = 0; i < n; i++) {
+      const lon = offset360 ? (i * 360) / n : -180 + (i * 360) / n;
+      const isTouch = Math.abs(lon) < 1e-6;
+      pts.push([lon, hemi * (isTouch ? touchLat : baseLat)]);
+    }
+    pts.push(pts[0]);
+    return pts;
+  };
+
+  // Wide (>180 deg) planar non-wall polygons + wide planar holes
+  assertOuterFirstBothOrders(
+    [
+      [-170, -60],
+      [0, -60],
+      [170, -60],
+      [165, 70],
+      [-165, 70],
+      [-170, -60],
+    ],
+    [
+      [
+        [-150, -50],
+        [0, -50],
+        [150, -50],
+        [145, 50],
+        [-145, 50],
+        [-150, -50],
+      ],
+    ],
+    "5-vtx wide trapezoid [-170..170]x[-60..70] + 5-vtx wide trapezoid hole"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-175, -70],
+      [0, -70],
+      [175, -70],
+      [170, 70],
+      [-170, 70],
+      [-175, -70],
+    ],
+    [
+      [
+        [-150, -60],
+        [0, -60],
+        [150, -60],
+        [145, 60],
+        [-145, 60],
+        [-150, -60],
+      ],
+    ],
+    "5-vtx wide trapezoid [-175..175]x[-70..70] + 5-vtx wide trapezoid hole [-150..150]"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-180, -85],
+      [0, -85],
+      [180, -85],
+      [179.9, 85],
+      [-179.9, 85],
+      [-180, -85],
+    ],
+    [
+      [
+        [-150, -60],
+        [0, -60],
+        [150, -60],
+        [145, 60],
+        [-145, 60],
+        [-150, -60],
+      ],
+    ],
+    "slanted 5-vtx custom mask [-180..180]x[-85..85] + 5-vtx wide trapezoid hole"
+  );
+  assertOuterFirstBothOrders(
+    rotateRing(
+      [
+        [-170, -60],
+        [0, -60],
+        [170, -60],
+        [170, 70],
+        [-170, 70],
+        [-170, -60],
+      ],
+      1
+    ),
+    [
+      rotateRing(
+        [
+          [-150, -50],
+          [0, -50],
+          [150, -50],
+          [150, 50],
+          [-150, 50],
+          [-150, -50],
+        ],
+        1
+      ),
+    ],
+    "1-deg rotated 5-vtx wide box + 1-deg rotated 5-vtx wide hole"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-170, 80],
+      [170, 80],
+      [0, -60],
+      [-170, 80],
+    ],
+    [
+      [
+        [-120, 70],
+        [120, 70],
+        [0, -40],
+        [-120, 70],
+      ],
+    ],
+    "3-vtx wide triangle [-170..170] + 3-vtx wide triangle hole [-120..120]"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [0, -80],
+      [175, -80],
+      [350, -80],
+      [345, 80],
+      [5, 80],
+      [0, -80],
+    ],
+    [
+      [
+        [20, -60],
+        [175, -60],
+        [330, -60],
+        [325, 60],
+        [25, 60],
+        [20, -60],
+      ],
+    ],
+    "unwrapped [0..360] 5-vtx trapezoid + [0..360] 5-vtx trapezoid hole"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-170, -60],
+      [170, -60],
+      [160, 20],
+      [120, 65],
+      [60, 70],
+      [0, 60],
+      [-60, 68],
+      [-120, 55],
+      [-160, 10],
+      [-170, -60],
+    ],
+    [
+      [
+        [-140, -50],
+        [0, -50],
+        [140, -50],
+        [130, 30],
+        [-130, 30],
+        [-140, -50],
+      ],
+    ],
+    "multi-vtx clipped wide polygon + 5-vtx wide trapezoid hole"
+  );
+
+  // Near-world 4-vtx, off-center 5-vtx, and slanted masks + flat & wavy top/bottom-touching polar holes
+  const wavyTop179: Position[] = [
+    [0, 85],
+    [90, 80],
+    [179, 80],
+    [-90, 80],
+    [0, 85],
+  ];
+  const flatTop179: Position[] = [
+    [0, 85],
+    [90, 85],
+    [179, 85],
+    [-90, 85],
+    [0, 85],
+  ];
+  const wavyBot179: Position[] = [
+    [0, -85],
+    [-90, -80],
+    [179, -80],
+    [90, -80],
+    [0, -85],
+  ];
+  const flatBot179: Position[] = [
+    [0, -85],
+    [-90, -85],
+    [179, -85],
+    [90, -85],
+    [0, -85],
+  ];
+  const nearWorld4: Position[] = [
+    [-179.99, -85],
+    [179.99, -85],
+    [179.99, 85],
+    [-179.99, 85],
+    [-179.99, -85],
+  ];
+  const nearWorld4Asym: Position[] = [
+    [-179.99, -86],
+    [179.99, -86],
+    [179.99, 85],
+    [-179.99, 85],
+    [-179.99, -86],
+  ];
+  const nearWorld5Off: Position[] = [
+    [-179.99, -85],
+    [50, -85],
+    [179.99, -85],
+    [179.99, 85],
+    [-179.99, 85],
+    [-179.99, -85],
+  ];
+  const nearWorld5OffAsym: Position[] = [
+    [-179.99, -86],
+    [50, -86],
+    [179.99, -86],
+    [179.99, 85],
+    [-179.99, 85],
+    [-179.99, -86],
+  ];
+
+  assertOuterFirstBothOrders(
+    nearWorld4,
+    [wavyTop179],
+    "4-vtx [-179.99..179.99]x[-85..85] + wavy top-touching polarHole179"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-179.99, -85, 10, 1],
+      [179.99, -85, 20, 2],
+      [179.99, 85, 30, 3],
+      [-179.99, 85, 40, 4],
+      [-179.99, -85, 10, 1],
+    ],
+    [
+      [
+        [0, 85, 5, 9],
+        [90, 80, 6, 9],
+        [179, 80, 7, 9],
+        [-90, 80, 8, 9],
+        [0, 85, 5, 9],
+      ],
+    ],
+    "4-vtx 4D [-179.99..179.99]x[-85..85] + wavy top-touching 4D polarHole179"
+  );
+  assertOuterFirstBothOrders(
+    nearWorld4Asym,
+    [flatTop179],
+    "4-vtx [-179.99..179.99]x[-86..85] + flat top-touching polarHole179"
+  );
+  assertOuterFirstBothOrders(
+    nearWorld5Off,
+    [wavyTop179],
+    "5-vtx off-center [-179.99..179.99] (mid=50) + wavy top-touching polarHole179"
+  );
+  assertOuterFirstBothOrders(
+    nearWorld5OffAsym,
+    [flatTop179],
+    "5-vtx off-center [-179.99..179.99] (mid=50) + flat top-touching polarHole179"
+  );
+  assertOuterFirstBothOrders(
+    nearWorld4,
+    [wavyBot179],
+    "4-vtx [-179.99..179.99]x[-85..85] + wavy bottom-touching South polarHole179"
+  );
+  assertOuterFirstBothOrders(
+    nearWorld4,
+    [flatBot179],
+    "4-vtx [-179.99..179.99]x[-85..85] + flat bottom-touching South polarHole179"
+  );
+  assertOuterFirstBothOrders(
+    nearWorld5Off,
+    [wavyTop179, wavyBot179],
+    "5-vtx off-center near-world + simultaneous North and South touching polar holes"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-179, -85],
+      [179, -85],
+      [179, 85],
+      [-179, 85],
+      [-179, -85],
+    ],
+    [
+      makeWavyTopCircle(1, 78, 85, 36).map(([x, y]) => [
+        x === -180 ? -178 : x,
+        y,
+      ]),
+    ],
+    "4-vtx [-179..179]x[-85..85] + 36-vtx wavy top-touching polar hole"
+  );
+  const wavyTop360 = makeWavyTopCircle(1, 80, 85, 36, true).map(([x, y]) => [
+    x === 0 ? 1 : x,
+    y,
+  ]);
+  assertOuterFirstBothOrders(
+    [
+      [0.01, -85],
+      [359.99, -85],
+      [359.99, 85],
+      [0.01, 85],
+      [0.01, -85],
+    ],
+    [wavyTop360],
+    "4-vtx [0.01..359.99]x[-85..85] + wavy top-touching [0..360] polar hole"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [0.01, -85],
+      [230, -85],
+      [359.99, -85],
+      [359.99, 85],
+      [0.01, 85],
+      [0.01, -85],
+    ],
+    [wavyTop360],
+    "5-vtx off-center [0.01..359.99] (mid=230) + wavy top-touching [0..360] polar hole"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-180, -85],
+      [0, -85],
+      [180, -85],
+      [179.9, 85],
+      [-179.9, 85],
+      [-180, -85],
+    ],
+    [wavyTop179],
+    "slanted 5-vtx custom mask [-180..180]x[-85..85] + wavy top-touching polarHole179"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [0, -85],
+      [230, -85],
+      [360, -85],
+      [360, 85],
+      [0, 85],
+      [0, -85],
+    ],
+    [makePolarCircle(1, 85, 4, true)],
+    "[0..360] off-center 5-vtx world mask + top-touching [0..360] polar hole"
+  );
+
+  // <5-deg tall single-hemisphere full-lon bands with 2e-9 inward bumps
+  assertOuterFirstBothOrders(
+    [
+      [0, 10],
+      [180, 10 + 2e-9],
+      [360, 10],
+      [360, 14],
+      [0, 14],
+      [0, 10],
+    ],
+    [
+      [
+        [-10, 11],
+        [10, 11],
+        [10, 13],
+        [-10, 13],
+        [-10, 11],
+      ],
+    ],
+    "4-deg tall [0..360]x[10..14] 5-vtx band with 2e-9 bump + mixed-frame [-10..10] hole"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-180, 10],
+      [0, 10 + 2e-9],
+      [180, 10],
+      [180, 14],
+      [-180, 14],
+      [-180, 10],
+    ],
+    [
+      [
+        [-150, 11],
+        [0, 11],
+        [150, 11],
+        [145, 13],
+        [-145, 13],
+        [-150, 11],
+      ],
+    ],
+    "4-deg tall [-180..180]x[10..14] 5-vtx band with 2e-9 bump + 5-vtx wide trapezoid hole"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-180, 70],
+      [180, 70],
+      [180, 74],
+      [60, 74 - 2e-9],
+      [-60, 74 - 2e-9],
+      [-180, 74],
+      [-180, 70],
+    ],
+    [
+      [
+        [-150, 71],
+        [-50, 71],
+        [50, 71],
+        [150, 71],
+        [145, 73],
+        [-145, 73],
+        [-150, 71],
+      ],
+    ],
+    "4-deg tall [-180..180]x[70..74] 6-vtx band with 2e-9 bump + 6-vtx wide trapezoid hole"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-180, -74],
+      [-60, -74 + 2e-9],
+      [60, -74 + 2e-9],
+      [180, -74],
+      [180, -70],
+      [-180, -70],
+      [-180, -74],
+    ],
+    [
+      [
+        [-150, -73],
+        [-50, -73],
+        [50, -73],
+        [150, -73],
+        [145, -71],
+        [-145, -71],
+        [-150, -73],
+      ],
+    ],
+    "4-deg tall [-180..180]x[-74..-70] 6-vtx band with 2e-9 bump + 6-vtx wide trapezoid hole"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-180, 70],
+      [0, 70 + 2e-9],
+      [180, 70],
+      [180, 74],
+      [-180, 74],
+      [-180, 70],
+    ],
+    [
+      [
+        [0, 74],
+        [90, 74],
+        [180, 74],
+        [-90, 74],
+        [0, 74],
+      ],
+    ],
+    "4-deg tall [-180..180]x[70..74] 5-vtx band with 2e-9 bump + top-touching polar hole"
+  );
+
+  // Coarse 5-deg GCM, monotone, unequal-seam, and tiny-latSpan gridded polar caps
+  const gcm5Arctic: Position[] = [
+    [-180, 60],
+    [-180, 65],
+  ];
+  for (let lon = -170; lon < 180; lon += 10) {
+    gcm5Arctic.push([
+      lon,
+      Math.round((63.5 + 2.5 * Math.cos((lon * Math.PI) / 180)) * 10000) /
+        10000,
+    ]);
+  }
+  gcm5Arctic.push([180, 65], [180, 60], [-180, 60]);
+  assertOuterFirstBothOrders(
+    gcm5Arctic,
+    [makePolarCircle(1, 70, 36)],
+    "5-deg GCM gridded Arctic cap (60..66, 5-deg seam step) + polarHole70"
+  );
+
+  const gcm5Antarctic: Position[] = [
+    [180, -60],
+    [180, -65],
+  ];
+  for (let lon = 170; lon > -180; lon -= 10) {
+    gcm5Antarctic.push([
+      lon,
+      Math.round((-63.5 - 2.5 * Math.cos((lon * Math.PI) / 180)) * 10000) /
+        10000,
+    ]);
+  }
+  gcm5Antarctic.push([-180, -65], [-180, -60], [180, -60]);
+  assertOuterFirstBothOrders(
+    gcm5Antarctic,
+    [makePolarCircle(-1, 70, 36)],
+    "5-deg GCM gridded Antarctic cap (-66..-60, 5-deg seam step) + southPolarHole70"
+  );
+
+  const monotoneGridded05: Position[] = [
+    [-180, 70],
+    [-180, 70.5],
+  ];
+  for (let lon = -170; lon < 180; lon += 10) {
+    monotoneGridded05.push([
+      lon,
+      Math.round((70.55 + 0.05 * Math.cos((lon * Math.PI) / 180)) * 10000) /
+        10000,
+    ]);
+  }
+  monotoneGridded05.push([180, 70.5], [180, 70], [-180, 70]);
+  assertOuterFirstBothOrders(
+    monotoneGridded05,
+    [makePolarCircle(1, 78, 36)],
+    "0.5-deg monotone gridded Arctic cap (70..70.6, no interior dip) + polarHole78"
+  );
+  assertOuterFirstBothOrders(
+    monotoneGridded05,
+    [
+      [
+        [-60, 75],
+        [0, 75],
+        [60, 75],
+        [60, 85],
+        [0, 85],
+        [-60, 85],
+        [-60, 75],
+      ],
+    ],
+    "0.5-deg monotone gridded Arctic cap (70..70.6, no interior dip) + polynya [75..85]"
+  );
+
+  const monotoneGridded2: Position[] = [
+    [-180, 70],
+    [-180, 72],
+  ];
+  for (let lon = -170; lon < 180; lon += 10) {
+    monotoneGridded2.push([
+      lon,
+      Math.round((72.25 + 0.25 * Math.cos((lon * Math.PI) / 180)) * 10000) /
+        10000,
+    ]);
+  }
+  monotoneGridded2.push([180, 72], [180, 70], [-180, 70]);
+  assertOuterFirstBothOrders(
+    monotoneGridded2,
+    [makePolarCircle(1, 78, 36)],
+    "2-deg monotone gridded Arctic cap (70..72.5) + polarHole78"
+  );
+
+  const tinyLatSpanGridded: Position[] = [
+    [-180, 70],
+    [-180, 70 + 8e-11],
+  ];
+  for (let lon = -170; lon < 180; lon += 10) {
+    tinyLatSpanGridded.push([
+      lon,
+      70 + 6e-11 + 4e-11 * Math.cos((lon * Math.PI) / 180),
+    ]);
+  }
+  tinyLatSpanGridded.push([180, 70 + 8e-11], [180, 70], [-180, 70]);
+  assertOuterFirstBothOrders(
+    tinyLatSpanGridded,
+    [
+      [
+        [0, 78],
+        [90, 78],
+        [180, 78],
+        [-90, 78],
+        [0, 78],
+      ],
+    ],
+    "tiny latSpan=1e-10 gridded Arctic cap + polarHole78"
+  );
+
+  const wavyPolarOuter70: Position[] = [];
+  for (let lon = -180; lon < 180; lon += 10) {
+    wavyPolarOuter70.push([lon, 73 - 3 * Math.cos((lon * Math.PI) / 180)]);
+  }
+  wavyPolarOuter70.push([-180, 76]);
+  const monotoneGriddedHole80: Position[] = [
+    [-180, 80],
+    [-180, 80.5],
+  ];
+  for (let lon = -170; lon < 180; lon += 10) {
+    monotoneGriddedHole80.push([
+      lon,
+      80.55 + 0.05 * Math.cos((lon * Math.PI) / 180),
+    ]);
+  }
+  monotoneGriddedHole80.push([180, 80.5], [180, 80], [-180, 80]);
+  assertOuterFirstBothOrders(
+    wavyPolarOuter70,
+    [monotoneGriddedHole80],
+    "wavy polar outer [70..76] + monotone gridded polar hole [80..80.6]"
+  );
+
+  t.end();
+});
+
+test("turf-line-to-polygon -- full-lon and wide planar boxes with touching wide holes, and narrow pole-touching antimeridian wedges (R2-A, R2-B, R2-C)", (t) => {
+  const assertOuterFirstBothOrders = (
+    outer: Position[],
+    holes: Position[][],
+    label: string
+  ): void => {
+    const fwd = lineToPolygon(multiLineString([outer, ...holes]));
+    t.deepEqual(
+      fwd.geometry.coordinates[0],
+      outer,
+      `${label} [outer, ...holes] keeps outer at index 0`
+    );
+    t.equal(
+      fwd.geometry.coordinates.length,
+      1 + holes.length,
+      `${label} [outer, ...holes] preserves ring count`
+    );
+    for (let i = 0; i < holes.length; i++) {
+      t.deepEqual(
+        fwd.geometry.coordinates[i + 1],
+        holes[i],
+        `${label} [outer, ...holes] preserves hole ${i} untouched`
+      );
+    }
+
+    const rev = lineToPolygon(multiLineString([...holes, outer]));
+    t.deepEqual(
+      rev.geometry.coordinates[0],
+      outer,
+      `${label} [...holes, outer] moves outer to index 0`
+    );
+    t.equal(
+      rev.geometry.coordinates.length,
+      1 + holes.length,
+      `${label} [...holes, outer] preserves ring count`
+    );
+    for (let i = 0; i < holes.length; i++) {
+      t.deepEqual(
+        rev.geometry.coordinates[i + 1],
+        holes[i],
+        `${label} [...holes, outer] preserves hole ${i} untouched`
+      );
+    }
+  };
+
+  // R2-A: Full-lon world masks & latitude bands with single-vertex-touching wide/equatorial/polar holes
+  const nHemiBox: Position[] = [
+    [-180, 0],
+    [180, 0],
+    [180, 85],
+    [-180, 85],
+    [-180, 0],
+  ];
+  assertOuterFirstBothOrders(
+    nHemiBox,
+    [
+      [
+        [-150, 20],
+        [0, 0],
+        [150, 20],
+        [145, 60],
+        [-145, 60],
+        [-150, 20],
+      ],
+    ],
+    "4-vtx N-hemisphere mask [-180..180]x[0..85] + 5-vtx touching wide hole"
+  );
+  assertOuterFirstBothOrders(
+    nHemiBox,
+    [
+      [
+        [-150, 60],
+        [150, 60],
+        [0, 0],
+        [-150, 60],
+      ],
+    ],
+    "4-vtx N-hemisphere mask [-180..180]x[0..85] + 3-vtx touching wide triangle"
+  );
+
+  const world4Mask: Position[] = [
+    [-180, -85],
+    [180, -85],
+    [180, 85],
+    [-180, 85],
+    [-180, -85],
+  ];
+  const nHeavyPeninsula: Position[] = [
+    [-150, 50],
+    [-10, 50],
+    [0, -85],
+    [10, 50],
+    [150, 50],
+    [145, 70],
+    [-145, 70],
+    [-150, 50],
+  ];
+  const sHeavyPeninsula: Position[] = [
+    [-145, -70],
+    [145, -70],
+    [150, -50],
+    [10, -50],
+    [0, 85],
+    [-10, -50],
+    [-150, -50],
+    [-145, -70],
+  ];
+  assertOuterFirstBothOrders(
+    world4Mask,
+    [nHeavyPeninsula],
+    "4-vtx world mask [-180..180]x[-85..85] + N-heavy peninsula touching (0,-85)"
+  );
+  assertOuterFirstBothOrders(
+    world4Mask,
+    [sHeavyPeninsula],
+    "4-vtx world mask [-180..180]x[-85..85] + S-heavy peninsula touching (0,85)"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-180, -85],
+      [50, -85],
+      [180, -85],
+      [180, 85],
+      [-180, 85],
+      [-180, -85],
+    ],
+    [nHeavyPeninsula],
+    "5-vtx off-center (mid south) world mask + N-heavy peninsula touching (0,-85)"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-180, -85],
+      [180, -85],
+      [180, 85],
+      [50, 85],
+      [-180, 85],
+      [-180, -85],
+    ],
+    [nHeavyPeninsula],
+    "5-vtx off-center (mid north) world mask + N-heavy peninsula touching (0,-85)"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-180, -85],
+      [0, -85 - 2e-9],
+      [180, -85],
+      [180, 85],
+      [-180, 85],
+      [-180, -85],
+    ],
+    [
+      [
+        [-150, 50],
+        [-10, 50],
+        [0, -85 - 2e-9],
+        [10, 50],
+        [150, 50],
+        [145, 70],
+        [-145, 70],
+        [-150, 50],
+      ],
+    ],
+    "5-vtx outward-bowed (2e-9) world mask + touching N-heavy peninsula"
+  );
+
+  const wavyDippingNorthHole: Position[] = [];
+  for (let lon = -180; lon < 180; lon += 10) {
+    wavyDippingNorthHole.push([lon, lon === 0 ? -85 : 70]);
+  }
+  wavyDippingNorthHole.push([-180, 70]);
+  assertOuterFirstBothOrders(
+    [
+      [-180, -85],
+      [0, -85],
+      [180, -85],
+      [180, 85],
+      [-180, 85],
+      [-180, -85],
+    ],
+    [wavyDippingNorthHole],
+    "5-vtx world mask (mid=0) + 36-vtx wavy N polar hole dipping to (0,-85)"
+  );
+
+  assertOuterFirstBothOrders(
+    [
+      [-180, 10],
+      [180, 10],
+      [180, 60],
+      [-180, 60],
+      [-180, 10],
+    ],
+    [
+      [
+        [-150, 20],
+        [0, 10],
+        [150, 20],
+        [145, 50],
+        [-145, 50],
+        [-150, 20],
+      ],
+    ],
+    "4-vtx full-lon N band [-180..180]x[10..60] + touching 5-vtx wide hole"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-180, -60],
+      [180, -60],
+      [180, -10],
+      [-180, -10],
+      [-180, -60],
+    ],
+    [
+      [
+        [-145, -50],
+        [145, -50],
+        [150, -20],
+        [0, -10],
+        [-150, -20],
+        [-145, -50],
+      ],
+    ],
+    "4-vtx full-lon S band [-180..180]x[-60..-10] + touching 5-vtx wide hole"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [0, 10],
+      [360, 10],
+      [360, 60],
+      [0, 60],
+      [0, 10],
+    ],
+    [
+      [
+        [30, 50],
+        [330, 50],
+        [180, 10],
+        [30, 50],
+      ],
+    ],
+    "4-vtx [0..360] N band [0..360]x[10..60] + touching wide triangle"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-180, -22.992786],
+      [180, -22.992786],
+      [180, 18.72797],
+      [30, 18.72797],
+      [-180, 18.72797],
+      [-180, -22.992786],
+    ],
+    [
+      [
+        [-162.16, -17.992786],
+        [162.16, -17.992786],
+        [0, 18.72797],
+        [-162.16, -17.992786],
+      ],
+    ],
+    "5-vtx full-lon band [-180..180]x[-22.99..18.73] + touching wide triangle"
+  );
+
+  const wavyEquatorialHole: Position[] = [];
+  for (let lon = -180; lon < 180; lon += 10) {
+    wavyEquatorialHole.push([
+      lon,
+      Math.round(2 * Math.sin((lon * Math.PI) / 180) * 1e6) / 1e6,
+    ]);
+  }
+  wavyEquatorialHole.push(wavyEquatorialHole[0]);
+  assertOuterFirstBothOrders(
+    [
+      [-180, -2],
+      [180, -2],
+      [180, 85],
+      [-180, 85],
+      [-180, -2],
+    ],
+    [wavyEquatorialHole],
+    "4-vtx band [-180..180]x[-2..85] + 36-vtx wavy equatorial hole touching (-90,-2)"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [0, -85],
+      [230, -85],
+      [360, -85],
+      [360, 85],
+      [0, 85],
+      [0, -85],
+    ],
+    [
+      [
+        [0, 85],
+        [90, 85],
+        [180, 85],
+        [-90, 85],
+        [0, 85],
+      ],
+    ],
+    "[0..360] off-center 5-vtx world mask + [-180..180] polar hole (mixed lon frame)"
+  );
+
+  // R2-B: Wide non-full-lon planar boxes/trapezoids/clipped polygons + single-vertex-touching wide holes
+  assertOuterFirstBothOrders(
+    [
+      [-100, 10],
+      [100, 10],
+      [100, 60],
+      [-100, 60],
+      [-100, 10],
+    ],
+    [
+      [
+        [-91, 50],
+        [91, 50],
+        [0, 10],
+        [-91, 50],
+      ],
+    ],
+    "4-vtx wide box [-100..100]x[10..60] + touching wide triangle [-91..91]"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-170, 10],
+      [170, 10],
+      [170, 60],
+      [-170, 60],
+      [-170, 10],
+    ],
+    [
+      [
+        [-150, 20],
+        [0, 10],
+        [150, 20],
+        [145, 50],
+        [-145, 50],
+        [-150, 20],
+      ],
+    ],
+    "4-vtx wide box [-170..170]x[10..60] + touching 5-vtx wide hole"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-175, 0],
+      [175, 0],
+      [175, 70],
+      [-175, 70],
+      [-175, 0],
+    ],
+    [
+      [
+        [-160, 20],
+        [-120, 10],
+        [-60, 5],
+        [0, 0],
+        [60, 5],
+        [120, 10],
+        [160, 20],
+        [160, 65],
+        [-160, 65],
+        [-160, 20],
+      ],
+    ],
+    "4-vtx wide box [-175..175]x[0..70] + touching clipped wide hole"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-179.99, -85],
+      [179.99, -85],
+      [179.99, 85],
+      [-179.99, 85],
+      [-179.99, -85],
+    ],
+    [nHeavyPeninsula],
+    "4-vtx near-world [-179.99..179.99]x[-85..85] + touching N-heavy peninsula"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-170, 10],
+      [170, 10],
+      [170, 60],
+      [0, 60],
+      [-170, 60],
+      [-170, 10],
+    ],
+    [
+      [
+        [-150, 20],
+        [0, 10],
+        [150, 20],
+        [145, 50],
+        [-145, 50],
+        [-150, 20],
+      ],
+    ],
+    "5-vtx wide box [-170..170]x[10..60] (mid north) + touching 5-vtx wide hole"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-170, 10],
+      [0, 10],
+      [170, 10],
+      [165, 60],
+      [-165, 60],
+      [-170, 10],
+    ],
+    [
+      [
+        [-150, 20],
+        [0, 10],
+        [150, 20],
+        [145, 50],
+        [-145, 50],
+        [-150, 20],
+      ],
+    ],
+    "5-vtx wide trapezoid [-170..170]x[10..60] + touching 5-vtx wide hole"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-170, 10],
+      [0, 10],
+      [170, 10],
+      [170, 60],
+      [0, 60],
+      [-170, 60],
+      [-170, 10],
+    ],
+    [
+      [
+        [-150, 50],
+        [150, 50],
+        [0, 10],
+        [-150, 50],
+      ],
+    ],
+    "6-vtx subdivided wide box [-170..170]x[10..60] + touching 3-vtx wide triangle"
+  );
+
+  // R2-C & polar guards: narrow pole-touching antimeridian wedges, dipping gridded cap, Pair Y, and polar polynyas
+  const wavyAntarcticCap: Position[] = [];
+  for (let i = 0; i < 36; i++) {
+    const lon = 180 - i * 10;
+    const lat = -72.5 - 2.5 * Math.cos((lon * Math.PI) / 180);
+    wavyAntarcticCap.push([lon, Math.round(lat * 1e6) / 1e6]);
+  }
+  wavyAntarcticCap.push(wavyAntarcticCap[0]);
+  assertOuterFirstBothOrders(
+    wavyAntarcticCap,
+    [
+      [
+        [179, -85],
+        [180, -85],
+        [180, -90],
+        [-180, -90],
+        [-180, -85],
+        [-179, -85],
+        [-179, -71],
+        [179, -71],
+        [179, -85],
+      ],
+    ],
+    "R2-C wavy Antarctic cap + 2-deg Ross Sea pole-touching antimeridian wedge"
+  );
+  assertOuterFirstBothOrders(
+    wavyAntarcticCap,
+    [
+      [
+        [179, -85],
+        [179, -71],
+        [180, -71],
+        [180, -90],
+        [-180, -90],
+        [-180, -71],
+        [-179, -71],
+        [-179, -85],
+        [179, -85],
+      ],
+    ],
+    "R2-C wavy Antarctic cap + full-height 2-deg Ross Sea pole-touching wedge"
+  );
+
+  const polarCircle78: Position[] = [];
+  for (let lon = -180; lon < 180; lon += 10) {
+    polarCircle78.push([lon, 78]);
+  }
+  polarCircle78.push([-180, 78]);
+  assertOuterFirstBothOrders(
+    [
+      [-180, 70],
+      [-180, 70.5],
+      [-90, 70.2],
+      [0, 70],
+      [90, 70.2],
+      [180, 70.5],
+      [180, 70],
+      [-180, 70],
+    ],
+    [polarCircle78],
+    "dipping gridded Arctic cap (full-height seam walls) + polarHole78"
+  );
+
+  const touchingHole36PairY: Position[] = [];
+  for (let lon = -180; lon < 180; lon += 10) {
+    touchingHole36PairY.push([lon, lon === 0 ? 75 : 85]);
+  }
+  touchingHole36PairY.push([-180, 85]);
+  assertOuterFirstBothOrders(
+    [
+      [-120, 76],
+      [0, 75],
+      [120, 76],
+      [-120, 76],
+    ],
+    [touchingHole36PairY],
+    "Pair Y 3-vtx wavy polar outer + 36-vtx touching polar hole"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-120, 75],
+      [0, 75],
+      [120, 75],
+      [-120, 75],
+    ],
+    [
+      [
+        [150, 75],
+        [-150, 75],
+        [-150, 85],
+        [150, 85],
+        [150, 75],
+      ],
+    ],
+    "flat 3-vtx polar outer + touching antimeridian polynya"
+  );
+  assertOuterFirstBothOrders(
+    [
+      [-120, 75],
+      [0, 75],
+      [120, 75],
+      [-120, 75],
+    ],
+    [
+      [
+        [-150, 78],
+        [0, 75],
+        [150, 78],
+        [150, 85],
+        [0, 85],
+        [-150, 85],
+        [-150, 78],
+      ],
+    ],
+    "flat 3-vtx polar outer + touching C-shaped non-polar polynya"
+  );
+
+  t.end();
+});
+
+test("turf-line-to-polygon -- cyclic rotation and CW/CCW reversal invariance for multi-wrapping-edge wide planar quads and trapezoids (R3-A)", (t) => {
+  const rotateClosedRing = (ring: Position[], shift: number): Position[] => {
+    const n = ring.length - 1;
+    const out: Position[] = [];
+    for (let i = 0; i < n; i++) {
+      out.push(ring[(i + shift) % n]);
+    }
+    out.push(out[0]);
+    return out;
+  };
+
+  const assertAll16Orientations = (
+    outer: Position[],
+    hole: Position[],
+    label: string
+  ): void => {
+    const n = outer.length - 1;
+    t.equal(n, 4, `${label} outer has 4 unique vertices (16 orientations)`);
+    let orientationCount = 0;
+    for (let k = 0; k < n; k++) {
+      const rot = rotateClosedRing(outer, k);
+      for (const o of [rot, rot.slice().reverse()]) {
+        for (const h of [hole, hole.slice().reverse()]) {
+          orientationCount++;
+          const fwd = lineToPolygon(multiLineString([o, h]));
+          t.deepEqual(
+            fwd.geometry.coordinates,
+            [o, h],
+            `${label} ori#${orientationCount} [outer, hole] keeps outer first`
+          );
+          const rev = lineToPolygon(multiLineString([h, o]));
+          t.deepEqual(
+            rev.geometry.coordinates,
+            [o, h],
+            `${label} ori#${orientationCount} [hole, outer] moves outer first`
+          );
+        }
+      }
+    }
+    t.equal(
+      orientationCount,
+      16,
+      `${label} verified all 16 rotation x reversal orientations`
+    );
+  };
+
+  // 1. Northern Hemisphere convex quad + touching convex triangle
+  assertAll16Orientations(
+    [
+      [-90, 60],
+      [170, 60],
+      [150, 10],
+      [-170, 10],
+      [-90, 60],
+    ],
+    [
+      [-85, 20],
+      [145, 20],
+      [0, 10],
+      [-85, 20],
+    ],
+    "North hemi convex quad + touching triangle"
+  );
+
+  // 2. [0..360] frame mirror
+  assertAll16Orientations(
+    [
+      [90, 60],
+      [350, 60],
+      [330, 10],
+      [10, 10],
+      [90, 60],
+    ],
+    [
+      [95, 20],
+      [325, 20],
+      [180, 10],
+      [95, 20],
+    ],
+    "[0..360] frame convex quad + touching triangle"
+  );
+
+  // 3. Southern Hemisphere mirror
+  assertAll16Orientations(
+    [
+      [-90, -60],
+      [170, -60],
+      [150, -10],
+      [-170, -10],
+      [-90, -60],
+    ],
+    [
+      [-85, -20],
+      [145, -20],
+      [0, -10],
+      [-85, -20],
+    ],
+    "South hemi convex quad + touching triangle"
+  );
+
+  // 4. Horizontal-top/bottom convex trapezoids with touching triangle holes (trap_10, trap_37)
+  assertAll16Orientations(
+    [
+      [-92.33, 60],
+      [167.7, 60],
+      [139.83, 10],
+      [-172.97, 10],
+      [-92.33, 60],
+    ],
+    [
+      [-85.08, 17.35],
+      [135.82, 17.35],
+      [69.54, 10],
+      [-85.08, 17.35],
+    ],
+    "horizontal-top/bottom convex trapezoid trap_10 + touching triangle"
+  );
+
+  assertAll16Orientations(
+    [
+      [-81.17, 60],
+      [134.14, 60],
+      [144.82, 10],
+      [-171.03, 10],
+      [-81.17, 60],
+    ],
+    [
+      [-74.46, 16.1],
+      [127.61, 16.1],
+      [-1.52, 10],
+      [-74.46, 16.1],
+    ],
+    "horizontal-top/bottom convex trapezoid trap_37 + touching triangle"
+  );
+
+  t.end();
+});
