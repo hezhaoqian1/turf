@@ -3556,3 +3556,210 @@ test("turf-unkink-polygon -- Audit Defects 1-5 regressions (ULP snapTol, determi
 
   t.end();
 });
+
+test("turf-unkink-polygon -- Finding 105-1 regression (figure-8 mixed-wound and uniform-wound top-level holes)", (t) => {
+  const isZeroKinkClean = (out: FeatureCollection<Polygon>): boolean =>
+    out.features.length > 0 &&
+    out.features.every(
+      (f) =>
+        !hasExactProperCrossing(f.geometry.coordinates) &&
+        polygonPlanarArea(f.geometry) > 0 &&
+        kinks(f).features.length === 0 &&
+        f.geometry.coordinates.every(
+          (r) =>
+            r.length >= 4 &&
+            r[0][0] === r[r.length - 1][0] &&
+            r[0][1] === r[r.length - 1][1] &&
+            !hasRepeatedRingVertex(r) &&
+            Math.abs(ringSignedArea(r)) > 0
+        )
+    );
+
+  const fig8Outer: Position[] = [
+    [0, 0],
+    [10, 0],
+    [12, 10],
+    [22, 10],
+    [22, 0],
+    [12, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+  ];
+  const cwHoleLeft: Position[] = [
+    [2, 2],
+    [2, 8],
+    [8, 8],
+    [8, 2],
+    [2, 2],
+  ];
+  const ccwHoleLeft: Position[] = [
+    [2, 2],
+    [8, 2],
+    [8, 8],
+    [2, 8],
+    [2, 2],
+  ];
+  const cwHoleRight: Position[] = [
+    [14, 2],
+    [14, 8],
+    [20, 8],
+    [20, 2],
+    [14, 2],
+  ];
+  const ccwHoleRight: Position[] = [
+    [14, 2],
+    [20, 2],
+    [20, 8],
+    [14, 8],
+    [14, 2],
+  ];
+  const cwIslandRight: Position[] = [
+    [15.5, 3.5],
+    [15.5, 6.5],
+    [18.5, 6.5],
+    [18.5, 3.5],
+    [15.5, 3.5],
+  ];
+
+  const mixedCases: {
+    label: string;
+    rings: Position[][];
+    scale: number;
+  }[] = [
+    {
+      label: "Planar [cwLeft, ccwRight]",
+      rings: [fig8Outer, cwHoleLeft, ccwHoleRight],
+      scale: 1,
+    },
+    {
+      label: "Planar [ccwRight, cwLeft] (swapped hole order)",
+      rings: [fig8Outer, ccwHoleRight, cwHoleLeft],
+      scale: 1,
+    },
+    {
+      label: "Planar reversed outer [ccwLeft, cwRight]",
+      rings: [fig8Outer.slice().reverse(), ccwHoleLeft, cwHoleRight],
+      scale: 1,
+    },
+    {
+      label: "WebMercator [cwLeft, ccwRight]",
+      rings: [fig8Outer, cwHoleLeft, ccwHoleRight].map((r) =>
+        r.map((p) => [13627665 + p[0] * 0.1, 4548000 + p[1] * 0.1])
+      ),
+      scale: 0.1,
+    },
+    {
+      label: "WGS84 [cwLeft, ccwRight]",
+      rings: [fig8Outer, cwHoleLeft, ccwHoleRight].map((r) =>
+        r.map((p) => [-122.4194 + p[0] * 1e-4, 37.7749 + p[1] * 1e-4])
+      ),
+      scale: 1e-4,
+    },
+  ];
+
+  for (const tc of mixedCases) {
+    const out = unkinkPolygon({
+      type: "Feature",
+      properties: {},
+      geometry: { type: "Polygon", coordinates: tc.rings },
+    });
+    const s2 = tc.scale * tc.scale;
+    const expectedLobe = 69 * s2;
+    const expectedTotal = 138 * s2;
+    const areas = out.features
+      .map((f) => polygonPlanarArea(f.geometry))
+      .sort((a, b) => a - b);
+    const totalArea = areas.reduce((acc, a) => acc + a, 0);
+    t.deepEquals(
+      out.features.map((f) => f.geometry.coordinates.length),
+      [2, 2],
+      `Finding 105-1 (${tc.label}): emits 2 holed polygons [2, 2] without turning CCW hole into solid plug`
+    );
+    t.true(
+      isZeroKinkClean(out) &&
+        areas.length === 2 &&
+        Math.abs(areas[0] - expectedLobe) < expectedLobe * 1e-6 &&
+        Math.abs(areas[1] - expectedLobe) < expectedLobe * 1e-6 &&
+        Math.abs(totalArea - expectedTotal) < expectedTotal * 1e-6,
+      `Finding 105-1 (${tc.label}): carves both lobes cleanly with exact areas [69, 69] and total 138`
+    );
+  }
+
+  // Uniform CW holes in both lobes still set outerSign = 1 and carve both lobes
+  const bothCwOut = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [fig8Outer, cwHoleLeft, cwHoleRight],
+    },
+  });
+  const bothCwAreas = bothCwOut.features
+    .map((f) => polygonPlanarArea(f.geometry))
+    .sort((a, b) => a - b);
+  t.deepEquals(
+    bothCwOut.features.map((f) => f.geometry.coordinates.length),
+    [2, 2],
+    "Finding 105-1 (uniform CW holes in both lobes): emits 2 holed polygons [2, 2]"
+  );
+  t.true(
+    isZeroKinkClean(bothCwOut) &&
+      Math.abs(bothCwAreas[0] - 69) < 1e-9 &&
+      Math.abs(bothCwAreas[1] - 69) < 1e-9,
+    "Finding 105-1 (uniform CW holes in both lobes): carves both holes with exact areas [69, 69]"
+  );
+
+  // Uniform CCW holes in both lobes still set outerSign = -1 and carve both lobes
+  const bothCcwOut = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [fig8Outer, ccwHoleLeft, ccwHoleRight],
+    },
+  });
+  const bothCcwAreas = bothCcwOut.features
+    .map((f) => polygonPlanarArea(f.geometry))
+    .sort((a, b) => a - b);
+  t.deepEquals(
+    bothCcwOut.features.map((f) => f.geometry.coordinates.length),
+    [2, 2],
+    "Finding 105-1 (uniform CCW holes in both lobes): emits 2 holed polygons [2, 2]"
+  );
+  t.true(
+    isZeroKinkClean(bothCcwOut) &&
+      Math.abs(bothCcwAreas[0] - 69) < 1e-9 &&
+      Math.abs(bothCcwAreas[1] - 69) < 1e-9,
+    "Finding 105-1 (uniform CCW holes in both lobes): carves both holes with exact areas [69, 69]"
+  );
+
+  // Uniform CCW top-level holes + nested CW island inside right-lobe hole
+  const ccwWithCwIslandOut = unkinkPolygon({
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [fig8Outer, ccwHoleLeft, ccwHoleRight, cwIslandRight],
+    },
+  });
+  const ccwWithCwIslandArea = ccwWithCwIslandOut.features.reduce(
+    (acc, f) => acc + polygonPlanarArea(f.geometry),
+    0
+  );
+  t.equals(
+    ccwWithCwIslandOut.features.length,
+    3,
+    "Finding 105-1 (uniform CCW holes + nested CW island): emits 3 polygons"
+  );
+  t.true(
+    ccwWithCwIslandOut.features.filter(
+      (f) => f.geometry.coordinates.length === 2
+    ).length === 2 &&
+      isZeroKinkClean(ccwWithCwIslandOut) &&
+      Math.abs(ccwWithCwIslandArea - 147) < 1e-9,
+    "Finding 105-1 (uniform CCW holes + nested CW island): preserves both CCW holes AND nested CW island (area 147)"
+  );
+
+  t.end();
+});

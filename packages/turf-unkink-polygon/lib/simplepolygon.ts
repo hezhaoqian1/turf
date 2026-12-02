@@ -2566,12 +2566,10 @@ function planarArrangeFallback(
       }
     }
 
-    if (overlapping.length > 0) {
-      if (hasCcwTopHole && !hasCwTopHole) {
-        outerSign = -1;
-      } else {
-        outerSign = 1;
-      }
+    if (hasCwTopHole && !hasCcwTopHole) {
+      outerSign = 1;
+    } else if (hasCcwTopHole && !hasCwTopHole) {
+      outerSign = -1;
     }
   }
 
