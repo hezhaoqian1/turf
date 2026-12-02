@@ -2576,3 +2576,191 @@ test("turf-area -- +-180 aliasing, over-pole edges, pole-vertex wedges, and both
 
   t.end();
 });
+
+test("turf-area -- Finding #111-1 CW/CCW pole-bounded bounding boxes, holed collapse guard, and 11m pole continuity", (t) => {
+  const fullSphere = 4 * Math.PI * earthRadius * earthRadius;
+  const makePoleBox = (
+    lons: number[],
+    latLo: number,
+    latHi: number,
+    cw = false
+  ): [number, number][] => {
+    const ring: [number, number][] = [
+      ...lons.map((x): [number, number] => [x, latLo]),
+      ...[...lons].reverse().map((x): [number, number] => [x, latHi]),
+    ];
+    ring.push([ring[0][0], ring[0][1]]);
+    if (cw) ring.reverse();
+    return ring;
+  };
+
+  // Exact GeographicLib Geodesic(earthRadius=6371008.8, f=0) areas for pole-bounded bounding boxes
+  const expectedBox4SegM80To90 = 507580451292359.38;
+  const expectedBox3SegM80To90 = 508445337305208.06;
+  const expectedBox4SegM10To90 = 310862916241282.44;
+  const expectedBox4SegM90To80 = 507580451292359.38;
+  const expectedBox270M70To90 = 374979943342714.19;
+  const expectedBox270M90To70 = 374979943342714.19;
+  const expectedEqHole = 31653071758069.094;
+
+  const boxCases: Array<[string, number[], number, number, number]> = [
+    [
+      "4seg [-180..180, -80..90]",
+      [-180, -90, 0, 90, 180],
+      -80,
+      90,
+      expectedBox4SegM80To90,
+    ],
+    [
+      "3seg [-180..180, -80..90]",
+      [-180, -60, 60, 180],
+      -80,
+      90,
+      expectedBox3SegM80To90,
+    ],
+    [
+      "4seg [-180..180, -10..90]",
+      [-180, -90, 0, 90, 180],
+      -10,
+      90,
+      expectedBox4SegM10To90,
+    ],
+    [
+      "4seg [-180..180, -90..80]",
+      [-180, -90, 0, 90, 180],
+      -90,
+      80,
+      expectedBox4SegM90To80,
+    ],
+    [
+      "270deg [-90..180, -70..90]",
+      [-90, 0, 90, 180],
+      -70,
+      90,
+      expectedBox270M70To90,
+    ],
+    [
+      "270deg [-90..180, -90..70]",
+      [-90, 0, 90, 180],
+      -90,
+      70,
+      expectedBox270M90To70,
+    ],
+  ];
+
+  // 1. CW and CCW pole-bounded boxes must match exact sphere area (never flip to 204x-314x smaller complement)
+  for (const [label, lons, latLo, latHi, expected] of boxCases) {
+    const ccwArea = area(polygon([makePoleBox(lons, latLo, latHi, false)]));
+    const cwArea = area(polygon([makePoleBox(lons, latLo, latHi, true)]));
+    t.true(
+      Math.abs(ccwArea - expected) / expected < 1e-12,
+      `${label} CCW matches exact sphere within 1e-12 (got ${ccwArea}, expected ${expected})`
+    );
+    t.true(
+      Math.abs(cwArea - expected) / expected < 1e-12,
+      `${label} CW matches exact sphere without complement flip (got ${cwArea}, expected ${expected})`
+    );
+    t.true(
+      Math.abs(cwArea - ccwArea) / expected < 1e-12,
+      `${label} CW equals CCW within 1e-12 (${cwArea} vs ${ccwArea})`
+    );
+  }
+
+  // 2. Holed CW/CCW pole-bounded boxes with an equatorial hole must NOT collapse to 0 m^2
+  const eqHoleCcw: [number, number][] = [
+    [-30, -20],
+    [30, -20],
+    [30, 20],
+    [-30, 20],
+    [-30, -20],
+  ];
+  const eqHoleCw: [number, number][] = [...eqHoleCcw].reverse();
+  for (const [label, lons, latLo, latHi, expectedOuter] of [
+    boxCases[0],
+    boxCases[1],
+    boxCases[3],
+    boxCases[4],
+  ]) {
+    const expectedHoled = expectedOuter - expectedEqHole;
+    for (const [orientLabel, outerCw, hole] of [
+      ["CCW outer + CW hole", false, eqHoleCw],
+      ["CW outer + CCW hole", true, eqHoleCcw],
+      ["CW outer + CW hole", true, eqHoleCw],
+    ] as const) {
+      const got = area(
+        polygon([makePoleBox(lons, latLo, latHi, outerCw), hole])
+      );
+      t.true(
+        got > 1e14 && Math.abs(got - expectedHoled) / expectedHoled < 1e-11,
+        `${label} (${orientLabel}) preserves outer - hole without collapsing to 0 (got ${got}, expected ${expectedHoled})`
+      );
+    }
+  }
+
+  // 3. Pole-sweeping box used as a hole inside full-globe outer (enclosesPole=2) must NOT flip to complement
+  const world360Seg4: [number, number][] = [
+    [0, -90],
+    [90, -90],
+    [180, -90],
+    [270, -90],
+    [360, -90],
+    [360, 90],
+    [270, 90],
+    [180, 90],
+    [90, 90],
+    [0, 90],
+    [0, -90],
+  ];
+  for (const [label, lons, latLo, latHi, expectedHole] of [
+    boxCases[0],
+    boxCases[3],
+    boxCases[4],
+  ]) {
+    const expectedRem = fullSphere - expectedHole;
+    for (const holeCw of [false, true]) {
+      const got = area(
+        polygon([world360Seg4, makePoleBox(lons, latLo, latHi, holeCw)])
+      );
+      t.true(
+        Math.abs(got - expectedRem) / expectedRem < 1e-9,
+        `world360 minus ${label} (${holeCw ? "CW" : "CCW"} hole) matches exact remainder (got ${got}, expected ${expectedRem})`
+      );
+    }
+  }
+
+  // 4. 11m continuity at lat=89.9999 vs 90 (and -89.9999 vs -90) for both CW and CCW boxes
+  for (const [label, lons, latLo, latHi, nearLo, nearHi] of [
+    [
+      "4seg [-180..180, -80..90]",
+      [-180, -90, 0, 90, 180],
+      -80,
+      90,
+      -80,
+      89.9999,
+    ],
+    ["3seg [-180..180, -80..90]", [-180, -60, 60, 180], -80, 90, -80, 89.9999],
+    [
+      "4seg [-180..180, -90..80]",
+      [-180, -90, 0, 90, 180],
+      -90,
+      80,
+      -89.9999,
+      80,
+    ],
+    ["270deg [-90..180, -70..90]", [-90, 0, 90, 180], -70, 90, -70, 89.9999],
+  ] as const) {
+    for (const cw of [false, true]) {
+      const atPole = area(polygon([makePoleBox([...lons], latLo, latHi, cw)]));
+      const nearPole = area(
+        polygon([makePoleBox([...lons], nearLo, nearHi, cw)])
+      );
+      const diffM2 = Math.abs(atPole - nearPole);
+      t.true(
+        diffM2 < 1e3 && diffM2 / atPole < 1e-11,
+        `${label} (${cw ? "CW" : "CCW"}) is continuous within 11m at pole (${atPole} vs ${nearPole}, diff=${diffM2} m^2)`
+      );
+    }
+  }
+
+  t.end();
+});

@@ -4675,15 +4675,24 @@ def _geodesic_ring_outer_info(geod: Geodesic, ring: list[list[float]]) -> tuple[
             encloses_pole = 2 if solid > four_pi - 1e-6 else 0
             if geod is GEO_SPHERE:
                 return solid * r2, encloses_pole
+            area0 = float(geod.Polygon(False).area0)
+            half_area0 = 0.5 * area0
             acc = Accumulator()
             for i in range(n):
-                p1 = pts[i]
-                p2 = pts[(i + 1) % n]
-                res = geod.Inverse(
-                    float(p1[1]), float(p1[0]), float(p2[1]), float(p2[0]), Geodesic.AREA
-                )
-                acc.Add(res["S12"])
-            area0 = float(geod.Polygon(False).area0)
+                lon1, lat1 = float(pts[i][0]), float(pts[i][1])
+                lon2, lat2 = float(pts[(i + 1) % n][0]), float(pts[(i + 1) % n][1])
+                if flip * lat1 == 90.0 or flip * lat2 == 90.0:
+                    continue
+                dlon_deg = _wrap_dlon_deg(lon1, lon2)
+                if flip * lat1 == -90.0 and flip * lat2 == -90.0:
+                    acc.Add((dlon_deg / 360.0) * area0)
+                    continue
+                if abs(dlon_deg) == 180.0:
+                    if flip * (lat1 + lat2) < 0.0:
+                        acc.Add((-0.5 if dlon_deg < 0.0 else 0.5) * area0)
+                    continue
+                res = geod.Inverse(lat1, lon1, lat2, lon2, Geodesic.AREA)
+                acc.Add((dlon_deg / 360.0) * half_area0 - flip * res["S12"])
             return min(abs(float(acc.Sum())), area0), encloses_pole
         if geod is GEO_SPHERE:
             gb = _sphere_gauss_bonnet_solid(pts)
@@ -4697,9 +4706,14 @@ def _geodesic_ring_outer_info(geod: Geodesic, ring: list[list[float]]) -> tuple[
 
     if meta["hits_north"] != meta["hits_south"]:
         flip = 1 if meta["hits_north"] else -1
+        sweeps_hit_pole = bool(
+            meta["has_north_pole_lon_sweep"]
+            if meta["hits_north"]
+            else meta["has_south_pole_lon_sweep"]
+        )
         e = _sphere_eriksson_total(pts, flip)
         abs_e = min(abs(e), four_pi)
-        if abs_e > two_pi and flip * e < 0.0:
+        if not sweeps_hit_pole and abs_e > two_pi and flip * e < 0.0:
             solid = four_pi - abs_e
             encloses_pole = -flip
         else:
@@ -4752,12 +4766,17 @@ def _geodesic_ring_hole_area(
     if meta["hits_north"] != meta["hits_south"]:
         pts: list[list[float]] = meta["pts"]
         flip = 1 if meta["hits_north"] else -1
+        sweeps_hit_pole = bool(
+            meta["has_north_pole_lon_sweep"]
+            if meta["hits_north"]
+            else meta["has_south_pole_lon_sweep"]
+        )
         four_pi = 4.0 * math.pi
         two_pi = 2.0 * math.pi
         e = _sphere_eriksson_total(pts, flip)
         abs_e = min(abs(e), four_pi)
         opp_pole = -flip
-        if abs_e > two_pi and (
+        if not sweeps_hit_pole and abs_e > two_pi and (
             outer_encloses_pole == opp_pole
             or (outer_encloses_pole == 2 and flip * e > 0.0)
         ):

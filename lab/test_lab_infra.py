@@ -5710,3 +5710,207 @@ def test_finding_110_1_subdivided_wide_hole_in_wide_planar_polygon() -> None:
                 TurfResult(ok=True, result=dropped_out),
             )
             assert ev_drop.verdict == Verdict.SUSPECTED_TURF_BUG, f"{label} r={rad_km} drop masked: {ev_drop}"
+
+
+def test_audit_111_cw_pole_boxes_and_wgs84_pole_sweep() -> None:
+    """Audit #111 Findings #111-1 (CW pole-bounded boxes & holes) and #111-2 (GEO_WGS84 pole-sweep formula)."""
+    from geographiclib.geodesic import Geodesic
+    from oracles import GEO_WGS84, _geodesic_polygon_area, _turf_hybrid_geom_area
+
+    full_sphere = 4.0 * math.pi * TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M
+    full_wgs84 = float(GEO_WGS84.Polygon(False).area0)
+
+    def make_pole_box(
+        lons: list[float], lat_lo: float, lat_hi: float, cw: bool = False
+    ) -> list[list[float]]:
+        ring = [[x, lat_lo] for x in lons] + [[x, lat_hi] for x in reversed(lons)]
+        ring.append(ring[0])
+        if cw:
+            ring = list(reversed(ring))
+        return ring
+
+    # Finding #111-1: CW and CCW pole-bounded boxes must NOT flip to complement (204x-314x too small)
+    box_specs: list[tuple[str, list[float], float, float, float, float]] = [
+        ("4seg [-180..180, -80..90]", [-180.0, -90.0, 0.0, 90.0, 180.0], -80.0, 90.0, -80.0, 89.9999),
+        ("3seg [-180..180, -80..90]", [-180.0, -60.0, 60.0, 180.0], -80.0, 90.0, -80.0, 89.9999),
+        ("4seg [-180..180, -10..90]", [-180.0, -90.0, 0.0, 90.0, 180.0], -10.0, 90.0, -10.0, 89.9999),
+        ("4seg [-180..180, -90..80]", [-180.0, -90.0, 0.0, 90.0, 180.0], -90.0, 80.0, -89.9999, 80.0),
+        ("270deg [-90..180, -70..90]", [-90.0, 0.0, 90.0, 180.0], -70.0, 90.0, -70.0, 89.9999),
+    ]
+    eq_hole_ccw = [[-30.0, -20.0], [30.0, -20.0], [30.0, 20.0], [-30.0, 20.0], [-30.0, -20.0]]
+    eq_hole_cw = list(reversed(eq_hole_ccw))
+    eq_hole_sp = _geodesic_geom_area(GEO_SPHERE, {"type": "Polygon", "coordinates": [eq_hole_ccw]})
+    eq_hole_wg = _geodesic_geom_area(GEO_WGS84, {"type": "Polygon", "coordinates": [eq_hole_ccw]})
+
+    for label, lons, lat_lo, lat_hi, near_lo, near_hi in box_specs:
+        g_ccw = {"type": "Polygon", "coordinates": [make_pole_box(lons, lat_lo, lat_hi, False)]}
+        g_cw = {"type": "Polygon", "coordinates": [make_pole_box(lons, lat_lo, lat_hi, True)]}
+        g_near_cw = {"type": "Polygon", "coordinates": [make_pole_box(lons, near_lo, near_hi, True)]}
+
+        sp_ccw = _geodesic_geom_area(GEO_SPHERE, g_ccw)
+        sp_cw = _geodesic_geom_area(GEO_SPHERE, g_cw)
+        sp_near = _geodesic_geom_area(GEO_SPHERE, g_near_cw)
+        wg_ccw = _geodesic_geom_area(GEO_WGS84, g_ccw)
+        wg_cw = _geodesic_geom_area(GEO_WGS84, g_cw)
+        wg_near = _geodesic_geom_area(GEO_WGS84, g_near_cw)
+        hyb_cw = _turf_hybrid_geom_area(g_cw)
+
+        assert sp_ccw > 3.0e14, f"{label} CCW sphere unexpectedly small: {sp_ccw}"
+        assert abs(sp_cw - sp_ccw) / sp_ccw < 1e-12, f"{label} sphere CW={sp_cw} vs CCW={sp_ccw}"
+        assert abs(wg_cw - wg_ccw) / wg_ccw < 1e-12, f"{label} wgs84 CW={wg_cw} vs CCW={wg_ccw}"
+        assert abs(hyb_cw - sp_cw) / sp_cw < 1e-12, f"{label} hybrid CW={hyb_cw} vs sphere={sp_cw}"
+        # 11m continuity at lat=+-89.9999 vs +-90
+        assert abs(sp_cw - sp_near) < 1e3 and abs(sp_cw - sp_near) / sp_cw < 1e-11
+        assert abs(wg_cw - wg_near) < 1e3 and abs(wg_cw - wg_near) / wg_cw < 1e-11
+        assert evaluate_area({"geojson": g_cw}, TurfResult(ok=True, result=sp_cw)).verdict == Verdict.PASS
+        # Old buggy complement-flipped value must be caught as SUSPECTED_TURF_BUG
+        assert evaluate_area({"geojson": g_cw}, TurfResult(ok=True, result=full_sphere - sp_cw)).verdict == Verdict.SUSPECTED_TURF_BUG
+
+        # Holed CW pole-bounded box with equatorial hole must NOT collapse to 0
+        if lat_lo <= -70.0 or lat_hi >= 80.0:
+            for hole in (eq_hole_ccw, eq_hole_cw):
+                g_holed = {"type": "Polygon", "coordinates": [make_pole_box(lons, lat_lo, lat_hi, True), hole]}
+                sp_h = _geodesic_geom_area(GEO_SPHERE, g_holed)
+                wg_h = _geodesic_geom_area(GEO_WGS84, g_holed)
+                assert abs(sp_h - (sp_cw - eq_hole_sp)) / sp_h < 1e-12
+                assert abs(wg_h - (wg_cw - eq_hole_wg)) / wg_h < 1e-12
+                assert evaluate_area({"geojson": g_holed}, TurfResult(ok=True, result=sp_h)).verdict == Verdict.PASS
+                assert evaluate_area({"geojson": g_holed}, TurfResult(ok=True, result=0.0)).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Finding #111-1 hole guard: world360 outer (encloses_pole=2) with CCW/CW pole-sweeping box hole
+    w360_4seg = [
+        [0.0, -90.0],
+        [90.0, -90.0],
+        [180.0, -90.0],
+        [270.0, -90.0],
+        [360.0, -90.0],
+        [360.0, 90.0],
+        [270.0, 90.0],
+        [180.0, 90.0],
+        [90.0, 90.0],
+        [0.0, 90.0],
+        [0.0, -90.0],
+    ]
+    for label, lons, lat_lo, lat_hi, _, _ in (box_specs[0], box_specs[3], box_specs[4]):
+        exp_sp = full_sphere - _geodesic_geom_area(
+            GEO_SPHERE, {"type": "Polygon", "coordinates": [make_pole_box(lons, lat_lo, lat_hi, False)]}
+        )
+        exp_wg = full_wgs84 - _geodesic_geom_area(
+            GEO_WGS84, {"type": "Polygon", "coordinates": [make_pole_box(lons, lat_lo, lat_hi, False)]}
+        )
+        for hole_cw in (False, True):
+            g = {"type": "Polygon", "coordinates": [w360_4seg, make_pole_box(lons, lat_lo, lat_hi, hole_cw)]}
+            sp_rem = _geodesic_geom_area(GEO_SPHERE, g)
+            wg_rem = _geodesic_geom_area(GEO_WGS84, g)
+            assert abs(sp_rem - exp_sp) / exp_sp < 1e-9, f"world360-{label} cw={hole_cw} sp={sp_rem} vs {exp_sp}"
+            assert abs(wg_rem - exp_wg) / exp_wg < 1e-9, f"world360-{label} cw={hole_cw} wg={wg_rem} vs {exp_wg}"
+
+    # Single-pole-vertex rings (repro2Outer, repro2HoleCw, polyC, polyD) remain 100% preserved
+    repro2_outer = [[0.0, -90.0], [1.0, 70.0], [120.0, 70.0], [-120.0, 70.0], [-1.0, 70.0], [0.0, -90.0]]
+    repro2_hole_cw = [[0.0, -90.0], [-0.5, 80.0], [-120.0, 80.0], [120.0, 80.0], [0.5, 80.0], [0.0, -90.0]]
+    repro2_sp = _geodesic_polygon_area(GEO_SPHERE, [repro2_outer, repro2_hole_cw])
+    assert abs(repro2_sp - 6492205778651.762) / 6492205778651.762 < 1e-12
+    poly_c = [[0.0, 90.0], [180.0, -60.0], [-150.0, -60.0], [20.0, -60.0], [0.0, 90.0]]
+    poly_d = [[0.0, 90.0], [-180.0, -60.0], [-150.0, -60.0], [20.0, -60.0], [0.0, 90.0]]
+    sp_c = _geodesic_polygon_area(GEO_SPHERE, [poly_c])
+    sp_d = _geodesic_polygon_area(GEO_SPHERE, [poly_d])
+    assert abs(sp_c - 279538320684652.06) / 279538320684652.06 < 1e-12
+    assert abs(sp_c - sp_d) / sp_c < 1e-12
+
+    # Finding #111-2: GEO_WGS84 pole-sweep oracle formula (<= 1e-14 rel err across single-pole,
+    # asymmetric, -180 pole-to-pole sweeps, both-pole symmetric lunes, and stepped latitudes)
+    lune_reproducers: list[tuple[str, list[list[float]], float]] = [
+        (
+            "w180_only_NP_sweep",
+            [[-180.0, -90.0], [180.0, -90.0], [180.0, 90.0], [90.0, 90.0], [0.0, 90.0], [-90.0, 90.0], [-180.0, 90.0], [-180.0, -90.0]],
+            1.0,
+        ),
+        (
+            "lune270_only_NP_sweep",
+            [[0.0, -90.0], [270.0, 0.0], [270.0, 90.0], [180.0, 90.0], [90.0, 90.0], [0.0, 90.0], [0.0, 0.0], [0.0, -90.0]],
+            0.75,
+        ),
+        (
+            "lune240_sp_sweep",
+            [[0.0, -90.0], [120.0, -90.0], [240.0, -90.0], [240.0, 0.0], [0.0, 90.0], [0.0, 0.0], [0.0, -90.0]],
+            240.0 / 360.0,
+        ),
+        (
+            "lune210_sp_asym_sweep",
+            [[0.0, -90.0], [120.0, -90.0], [210.0, -90.0], [210.0, 90.0], [0.0, 90.0], [0.0, -90.0]],
+            210.0 / 360.0,
+        ),
+        (
+            "stepped_neg180",
+            [[0.0, -90.0], [0.0, 0.0], [0.0, 90.0], [270.0, 0.0], [270.0, -90.0], [180.0, -90.0], [0.0, -90.0]],
+            0.75,
+        ),
+        (
+            "world360_3seg_sym",
+            [[0.0, -90.0], [180.0, -90.0], [270.0, -90.0], [360.0, -90.0], [360.0, 90.0], [270.0, 90.0], [180.0, 90.0], [0.0, 90.0], [0.0, -90.0]],
+            1.0,
+        ),
+        (
+            "lune270_sym",
+            [[0.0, -90.0], [180.0, -90.0], [270.0, -90.0], [270.0, 90.0], [180.0, 90.0], [0.0, 90.0], [0.0, -90.0]],
+            0.75,
+        ),
+        (
+            "lune210_sym",
+            [[0.0, -90.0], [180.0, -90.0], [210.0, -90.0], [210.0, 90.0], [180.0, 90.0], [0.0, 90.0], [0.0, -90.0]],
+            210.0 / 360.0,
+        ),
+    ]
+    for label, ring, frac in lune_reproducers:
+        exp_wg = frac * full_wgs84
+        exp_sp = frac * full_sphere
+        for orient_label, r in (("CCW", ring), ("CW", list(reversed(ring)))):
+            g = {"type": "Polygon", "coordinates": [r]}
+            got_wg = _geodesic_geom_area(GEO_WGS84, g)
+            got_sp = _geodesic_geom_area(GEO_SPHERE, g)
+            assert abs(got_wg - exp_wg) / exp_wg <= 1e-14, (
+                f"{label} {orient_label} WGS84 rel_err={abs(got_wg - exp_wg) / exp_wg:.3e} (got {got_wg}, exp {exp_wg})"
+            )
+            assert abs(got_sp - exp_sp) / exp_sp <= 1e-14, (
+                f"{label} {orient_label} sphere rel_err={abs(got_sp - exp_sp) / exp_sp:.3e}"
+            )
+
+    # Stepped latitudes (both single-pole and both-pole sweeps) vs analytic WGS84 sum of meridian lunes & zonal strips
+    s12_m20 = float(GEO_WGS84.Inverse(-20.0, 90.0, -20.0, 180.0, Geodesic.AREA)["S12"])
+    s12_p40 = float(GEO_WGS84.Inverse(40.0, 180.0, 40.0, 270.0, Geodesic.AREA)["S12"])
+    expected_stepped_wg = (
+        0.25 * full_wgs84
+        + (0.25 * 0.5 * full_wgs84 - s12_m20)
+        + (0.25 * 0.5 * full_wgs84 - s12_p40)
+    )
+    stepped_both_poles = [
+        [0.0, -90.0],
+        [90.0, -90.0],
+        [90.0, -20.0],
+        [180.0, -20.0],
+        [180.0, 40.0],
+        [270.0, 40.0],
+        [270.0, 90.0],
+        [180.0, 90.0],
+        [90.0, 90.0],
+        [0.0, 90.0],
+        [0.0, -90.0],
+    ]
+    stepped_only_sp = [
+        [0.0, -90.0],
+        [90.0, -90.0],
+        [90.0, -20.0],
+        [180.0, -20.0],
+        [180.0, 40.0],
+        [270.0, 40.0],
+        [270.0, 0.0],
+        [0.0, 90.0],
+        [0.0, 0.0],
+        [0.0, -90.0],
+    ]
+    for label, ring in (("stepped_both_poles", stepped_both_poles), ("stepped_only_sp", stepped_only_sp)):
+        for orient_label, r in (("CCW", ring), ("CW", list(reversed(ring)))):
+            got_wg = _geodesic_geom_area(GEO_WGS84, {"type": "Polygon", "coordinates": [r]})
+            assert abs(got_wg - expected_stepped_wg) / expected_stepped_wg <= 1e-14, (
+                f"{label} {orient_label} WGS84 rel_err={abs(got_wg - expected_stepped_wg) / expected_stepped_wg:.3e}"
+            )

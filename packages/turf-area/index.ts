@@ -655,9 +655,12 @@ function outerNonPolarSolidInfo(ring: RingMeta): NonPolarSolidInfo {
   }
   if (ring.hitsNorth !== ring.hitsSouth) {
     const flip: 1 | -1 = ring.hitsNorth ? 1 : -1;
+    const sweepsHitPole = ring.hitsNorth
+      ? ring.hasNorthPoleLonSweep
+      : ring.hasSouthPoleLonSweep;
     const e = erikssonTotal(ring.coords, ring.n, flip);
     const absE = Math.min(Math.abs(e), FOUR_PI);
-    if (absE > TWO_PI && flip * e < 0) {
+    if (!sweepsHitPole && absE > TWO_PI && flip * e < 0) {
       return {
         solid: FOUR_PI - absE,
         enclosesPole: flip === 1 ? -1 : 1,
@@ -697,10 +700,14 @@ function holeNonPolarSolidAngle(
   }
   if (ring.hitsNorth !== ring.hitsSouth) {
     const flip: 1 | -1 = ring.hitsNorth ? 1 : -1;
+    const sweepsHitPole = ring.hitsNorth
+      ? ring.hasNorthPoleLonSweep
+      : ring.hasSouthPoleLonSweep;
     const e = erikssonTotal(ring.coords, ring.n, flip);
     const absE = Math.min(Math.abs(e), FOUR_PI);
     const oppPole: 1 | -1 = flip === 1 ? -1 : 1;
     if (
+      !sweepsHitPole &&
       absE > TWO_PI &&
       (outerEnclosesPole === oppPole ||
         (outerEnclosesPole === 2 && flip * e > 0))
