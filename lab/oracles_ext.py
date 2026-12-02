@@ -29,9 +29,11 @@ from oracles import (
     Verdict,
     _geom_has_extended_lon,
     _geom_has_polar_ring,
+    _iter_polygon_components,
     _ring_max_lon_jump,
     _ring_winding_sign,
     _signed_ring_area_2d,
+    _to_shapely_am_with_flag,
     _unwrap_geom_continuous,
     _validate_area_input,
     align_am_shapely_pair,
@@ -763,15 +765,55 @@ def evaluate_unkink_polygon(payload: dict[str, Any], turf_res: TurfResult) -> Ev
     in_poly_rings = _extract_polygon_rings_list(payload["geom"])
 
     if orig.is_valid:
-        orig_area = float(orig.area)
-        sym = float(orig.symmetric_difference(out_union).area)
+        orig_comps = _iter_polygon_components(orig)
+        orig_union = orig if isinstance(orig, (Polygon, MultiPolygon)) else (unary_union(orig_comps) if orig_comps else Polygon())
+        orig_area = float(orig_union.area)
+        sym = float(orig_union.symmetric_difference(out_union).area)
         rel = sym / orig_area if orig_area > 0.0 else (0.0 if sym == 0.0 else 1.0)
-        if rel > 1e-5 or union_area < orig_area * 0.999 - 1e-9:
+        if rel > 1e-10:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=f"unkinkPolygon altered already-valid polygon: rel_sym_diff={rel:.3e}",
                 metrics={"orig_area": orig_area, "out_area": union_area, "rel_sym_diff": rel},
             )
+        for c_idx, comp in enumerate(orig_comps):
+            comp_area = float(comp.area)
+            covered = float(comp.intersection(out_union).area)
+            if covered < comp_area * (1.0 - 1e-8):
+                return EvalResult(
+                    verdict=Verdict.SUSPECTED_TURF_BUG,
+                    summary=(
+                        f"unkinkPolygon dropped or corrupted valid component[{c_idx}]: "
+                        f"covered={covered:.3e} < expected={comp_area:.3e}"
+                    ),
+                    metrics={
+                        "component_index": c_idx,
+                        "component_area": comp_area,
+                        "covered_area": covered,
+                        "rel_sym_diff": rel,
+                    },
+                    rationale="Every positive-area polygon component of a valid input must be preserved without loss.",
+                )
+        for o_idx, out_p in enumerate(out_polys):
+            out_p_area = float(out_p.area)
+            if out_p_area <= 0.0:
+                continue
+            covered = float(out_p.intersection(orig_union).area)
+            if covered < out_p_area * (1.0 - 1e-8):
+                return EvalResult(
+                    verdict=Verdict.SUSPECTED_TURF_BUG,
+                    summary=(
+                        f"unkinkPolygon fabricated spurious output[{o_idx}] on valid polygon: "
+                        f"overlap={covered:.3e} < area={out_p_area:.3e}"
+                    ),
+                    metrics={
+                        "output_index": o_idx,
+                        "output_area": out_p_area,
+                        "overlap_area": covered,
+                        "rel_sym_diff": rel,
+                    },
+                    rationale="Every positive-area output polygon must correspond to the valid input geometry.",
+                )
         exp_holes = count_interior_rings(orig)
         out_holes = count_interior_rings(out_union)
         if out_holes != exp_holes:
@@ -863,7 +905,7 @@ def evaluate_unkink_polygon(payload: dict[str, Any], turf_res: TurfResult) -> Ev
             metrics={"expected_area": exp_area},
         )
 
-    if best_rel > 1e-5:
+    if best_rel > 1e-8:
         return EvalResult(
             verdict=Verdict.SUSPECTED_TURF_BUG,
             summary=(
@@ -878,6 +920,48 @@ def evaluate_unkink_polygon(payload: dict[str, Any], turf_res: TurfResult) -> Ev
             },
             rationale="Simple decomposition of a self-intersecting polygon must match all non-zero/odd winding faces without dropping lobes or holes.",
         )
+
+    exp_comps = _iter_polygon_components(best_exp)
+    for c_idx, comp in enumerate(exp_comps):
+        comp_area = float(comp.area)
+        covered = float(comp.intersection(out_union).area)
+        if covered < comp_area * (1.0 - 1e-6):
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=(
+                    f"unkinkPolygon dropped or corrupted expected lobe[{c_idx}]: "
+                    f"covered={covered:.3e} < expected={comp_area:.3e} (rel_sym_diff={best_rel:.3e})"
+                ),
+                metrics={
+                    "component_index": c_idx,
+                    "component_area": comp_area,
+                    "covered_area": covered,
+                    "expected_components": len(exp_comps),
+                    "out_count": len(out_polys),
+                    "rel_sym_diff": best_rel,
+                },
+                rationale="Every positive-area noded winding-number lobe must be preserved in unkinkPolygon output.",
+            )
+    for o_idx, out_p in enumerate(out_polys):
+        out_p_area = float(out_p.area)
+        if out_p_area <= 0.0:
+            continue
+        covered = float(out_p.intersection(best_exp).area)
+        if covered < out_p_area * (1.0 - 1e-6):
+            return EvalResult(
+                verdict=Verdict.SUSPECTED_TURF_BUG,
+                summary=(
+                    f"unkinkPolygon fabricated spurious output[{o_idx}]: "
+                    f"overlap={covered:.3e} < area={out_p_area:.3e} (rel_sym_diff={best_rel:.3e})"
+                ),
+                metrics={
+                    "output_index": o_idx,
+                    "output_area": out_p_area,
+                    "overlap_area": covered,
+                    "rel_sym_diff": best_rel,
+                },
+                rationale="Every positive-area output polygon must correspond to an expected noded winding-number face.",
+            )
 
     exp_holes = count_interior_rings(best_exp)
     out_holes = count_interior_rings(out_union)
@@ -1351,9 +1435,10 @@ def _rhumb_distance_m(lon1: float, lat1: float, lon2: float, lat2: float) -> flo
     if abs(lat1) >= 90.0 or abs(lat2) >= 90.0:
         # Shortest rhumb line to/from either pole is a meridian (q -> 0 as |dpsi| -> inf)
         return abs(dphi) * TURF_EARTH_RADIUS_M
-    dlam = math.radians(lon2 - lon1)
-    if abs(dlam) > math.pi:
-        dlam = -(2.0 * math.pi - dlam) if dlam > 0 else (2.0 * math.pi + dlam)
+    dlon = lon2 - lon1
+    if abs(dlon) > 180.0:
+        dlon = ((dlon + 180.0) % 360.0) - 180.0
+    dlam = math.radians(dlon)
     dpsi = math.log(
         math.tan(phi2 / 2.0 + math.pi / 4.0) / math.tan(phi1 / 2.0 + math.pi / 4.0)
     )
@@ -1532,26 +1617,42 @@ def _planar_segment_projection_rhumb_m(
 
 
 def _planar_rhumb_bounds_m(
-    plon: float, plat: float, rings: list[list[list[float]]]
+    plon: float,
+    plat: float,
+    rings: list[list[list[float]]],
+    wrap_per_ring: bool = False,
 ) -> tuple[float, float, float, float]:
-    """Return (min_planar_rhumb_m, planar_proj_upper_m, min_unscaled_m, min_endpoint_rhumb_m)."""
-    min_ep = _min_planar_endpoint_rhumb_m(plon, plat, rings)
+    """Return (min_planar_rhumb_m, min_coslat_m, min_unscaled_m, min_endpoint_rhumb_m)."""
+    min_ep = float("inf")
     min_rhumb = float("inf")
     min_unscaled = float("inf")
     min_coslat = float("inf")
     for ring in rings:
+        if not ring:
+            continue
+        if wrap_per_ring:
+            xs = [float(pos[0]) for pos in ring]
+            mid_lon = 0.5 * (min(xs) + max(xs))
+            shift = math.ceil((mid_lon - plon) / 360.0 - 0.5)
+            r_plon = plon + 360.0 * shift if shift != 0 else plon
+        else:
+            r_plon = plon
+        for pos in ring:
+            d_ep = _rhumb_distance_m(r_plon, plat, float(pos[0]), float(pos[1]))
+            if d_ep < min_ep:
+                min_ep = d_ep
         for i in range(len(ring) - 1):
             a, b = ring[i], ring[i + 1]
             alon, alat = float(a[0]), float(a[1])
             blon, blat = float(b[0]), float(b[1])
-            d_min = _point_to_planar_segment_rhumb_min_m(plon, plat, alon, alat, blon, blat)
+            d_min = _point_to_planar_segment_rhumb_min_m(r_plon, plat, alon, alat, blon, blat)
             d_unsc = _planar_segment_projection_rhumb_m(
-                plon, plat, alon, alat, blon, blat, cos_scale=False
+                r_plon, plat, alon, alat, blon, blat, cos_scale=False
             )
             if d_unsc < min_unscaled:
                 min_unscaled = d_unsc
             d_cos = _planar_segment_projection_rhumb_m(
-                plon, plat, alon, alat, blon, blat, cos_scale=True
+                r_plon, plat, alon, alat, blon, blat, cos_scale=True
             )
             if d_cos < min_coslat:
                 min_coslat = d_cos
@@ -1560,7 +1661,57 @@ def _planar_rhumb_bounds_m(
                 min_rhumb = d_min
     if math.isinf(min_rhumb):
         return min_ep, min_ep, min_ep, min_ep
-    return min_rhumb, max(min_rhumb, min_coslat), min_unscaled, min_ep
+    return min_rhumb, min_coslat, min_unscaled, min_ep
+
+
+def _matches_discrete_planar_model(
+    dist_m: float,
+    min_planar_rhumb_m: float,
+    min_coslat_m: float,
+    min_unscaled_m: float,
+) -> bool:
+    """Return True iff dist_m matches one of the discrete planar/rhumb models within 1e-6."""
+    return any(
+        abs(dist_m - ref) <= max(1e-6, 1e-6 * ref)
+        for ref in (min_planar_rhumb_m, min_coslat_m, min_unscaled_m)
+    )
+
+
+def _extract_planar_polygon_rings(
+    geom: BaseGeometry,
+    plon: float,
+    plat: float,
+    wrap_per_component: bool = False,
+) -> list[list[list[float]]]:
+    """Extract reachable exterior/interior rings from a valid Shapely Polygon/MultiPolygon."""
+    rings: list[list[list[float]]] = []
+    for comp in _iter_polygon_components(geom):
+        ext_ring = [[float(c[0]), float(c[1])] for c in comp.exterior.coords]
+        if not comp.interiors:
+            rings.append(ext_ring)
+            continue
+        if wrap_per_component:
+            c_minx, _, c_maxx, _ = comp.bounds
+            shift = math.ceil((0.5 * (c_minx + c_maxx) - plon) / 360.0 - 0.5)
+            c_plon = plon + 360.0 * shift if shift != 0 else plon
+        else:
+            c_plon = plon
+        c_pt = Point(c_plon, plat)
+        ext_poly = Polygon(comp.exterior)
+        if not ext_poly.covers(c_pt):
+            rings.append(ext_ring)
+            continue
+        containing_hole = next(
+            (h for h in comp.interiors if Polygon(h).contains(c_pt)),
+            None,
+        )
+        if containing_hole is not None:
+            rings.append([[float(c[0]), float(c[1])] for c in containing_hole.coords])
+        else:
+            rings.append(ext_ring)
+            for interior in comp.interiors:
+                rings.append([[float(c[0]), float(c[1])] for c in interior.coords])
+    return rings
 
 
 def evaluate_point_to_line_distance(
@@ -1597,11 +1748,12 @@ def evaluate_point_to_line_distance(
     }
 
     if method == "planar":
-        min_planar_rhumb_m, planar_upper_m, min_unscaled_m, min_ep_rhumb_m = (
+        min_planar_rhumb_m, min_coslat_m, min_unscaled_m, min_ep_rhumb_m = (
             _planar_rhumb_bounds_m(plon, plat, [coords])
         )
         metrics["min_planar_rhumb_m"] = min_planar_rhumb_m
-        metrics["planar_upper_m"] = planar_upper_m
+        metrics["planar_upper_m"] = min_coslat_m
+        metrics["planar_coslat_m"] = min_coslat_m
         metrics["planar_unscaled_m"] = min_unscaled_m
         # Fundamental metric axiom: point-to-segment distance MUST NOT exceed distance to segment endpoints!
         if turf_m > min_ep_rhumb_m * (1.0 + 1e-6) + 1e-6:
@@ -1632,24 +1784,29 @@ def evaluate_point_to_line_distance(
                 metrics=metrics,
                 rationale="No projected point A + t*(B - A) on any segment can be closer than the minimum rhumb distance.",
             )
-        # Tight upper bound across metric planar models OR exact Turf unscaled-projection model match
-        matches_unscaled = abs(turf_m - min_unscaled_m) <= max(1e-6, 1e-6 * min_unscaled_m)
-        if turf_m > planar_upper_m * (1.0 + 1e-6) + 1e-6 and not matches_unscaled:
+        # Require match against one of the discrete planar/rhumb models rather than any value in the continuous band
+        if not _matches_discrete_planar_model(
+            turf_m, min_planar_rhumb_m, min_coslat_m, min_unscaled_m
+        ):
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=(
-                    f"pointToLineDistance(planar) exceeds planar projection upper bound! "
-                    f"turf={turf_m:.2f}m > planar_upper={planar_upper_m:.2f}m "
-                    f"(unscaled_ref={min_unscaled_m:.2f}m)"
+                    f"pointToLineDistance(planar) does not match any discrete planar/rhumb model! "
+                    f"turf={turf_m:.2f}m (min_rhumb={min_planar_rhumb_m:.2f}m, "
+                    f"coslat={min_coslat_m:.2f}m, unscaled={min_unscaled_m:.2f}m)"
                 ),
                 turf_summary=turf_m,
                 oracle_summary={
-                    "planar_upper_m": planar_upper_m,
                     "min_planar_rhumb_m": min_planar_rhumb_m,
+                    "planar_coslat_m": min_coslat_m,
+                    "planar_upper_m": min_coslat_m,
                     "planar_unscaled_m": min_unscaled_m,
                 },
                 metrics=metrics,
-                rationale="method='planar' missed a closer line segment or disagreed with planar/rhumb models.",
+                rationale=(
+                    "method='planar' must match exact planar-segment rhumb minimum, cos(lat)-scaled "
+                    "planar projection, or Turf's unscaled planar projection (within 1e-6)."
+                ),
             )
         diff_vs_sphere = abs(turf_m - sphere_m)
         rel_vs_sphere = (
@@ -1897,7 +2054,9 @@ def _is_point_in_spherical_polygon(
 def evaluate_point_to_polygon_distance(
     payload: dict[str, Any], turf_res: TurfResult
 ) -> EvalResult:
-    plon, plat = float(payload["point"]["coordinates"][0]), float(payload["point"]["coordinates"][1])
+    pt_geom = unwrap_geometry(payload["point"])
+    assert pt_geom is not None
+    plon, plat = float(pt_geom["coordinates"][0]), float(pt_geom["coordinates"][1])
     poly_geojson = payload["polygon"]
     method = str(payload.get("method", "geodesic"))
 
@@ -2011,15 +2170,25 @@ def evaluate_point_to_polygon_distance(
         return EvalResult(Verdict.PASS, "Match", metrics=metrics)
 
     # method == "planar"
-    poly = to_shapely(poly_geojson)
-    pt = Point(plon, plat)
+    raw_pt_geojson = {"type": "Point", "coordinates": [plon, plat]}
+    try:
+        poly_am, has_am = _to_shapely_am_with_flag(poly_geojson)
+        pt, poly = align_am_shapely_pair(raw_pt_geojson, poly_geojson)
+    except Exception as exc:
+        return EvalResult(Verdict.ORACLE_LIMITATION, f"Shapely parse error: {exc}")
+    if not isinstance(pt, Point) or not isinstance(poly, (Polygon, MultiPolygon)):
+        return EvalResult(
+            verdict=Verdict.INVALID_INPUT_DIFF,
+            summary=f"Invalid input geometry types ({pt.geom_type}, {poly.geom_type})",
+        )
     if not poly.is_valid:
         return EvalResult(
             verdict=Verdict.INVALID_INPUT_DIFF,
             summary=f"Invalid input polygon ({explain_validity(poly)})",
         )
 
-    rings = _extract_kink_lines(poly_geojson)
+    rings_geom = poly_am if has_am and isinstance(poly_am, (Polygon, MultiPolygon)) else poly
+    rings = _extract_planar_polygon_rings(rings_geom, plon, plat, wrap_per_component=has_am)
     sphere_abs_m, wgs84_abs_m = _min_distance_sphere_and_wgs84_m(plon, plat, rings)
 
     planar_boundary_dist = float(poly.boundary.distance(pt))
@@ -2056,11 +2225,12 @@ def evaluate_point_to_polygon_distance(
             rationale="Documented contract: negative inside polygon, positive outside or inside holes.",
         )
 
-    min_planar_rhumb_m, planar_upper_m, min_unscaled_m, min_ep_rhumb_m = (
-        _planar_rhumb_bounds_m(plon, plat, rings)
+    min_planar_rhumb_m, min_coslat_m, min_unscaled_m, min_ep_rhumb_m = (
+        _planar_rhumb_bounds_m(plon, plat, rings, wrap_per_ring=has_am)
     )
     metrics["min_planar_rhumb_m"] = min_planar_rhumb_m
-    metrics["planar_upper_m"] = planar_upper_m
+    metrics["planar_upper_m"] = min_coslat_m
+    metrics["planar_coslat_m"] = min_coslat_m
     metrics["planar_unscaled_m"] = min_unscaled_m
     metrics["min_endpoint_rhumb_m"] = min_ep_rhumb_m
     if abs(turf_m) > min_ep_rhumb_m * (1.0 + 1e-6) + 1e-6:
@@ -2082,17 +2252,21 @@ def evaluate_point_to_polygon_distance(
             metrics=metrics,
             rationale="No boundary point A + t*(B - A) can be closer than the minimum planar-segment rhumb distance.",
         )
-    matches_unscaled = abs(abs(turf_m) - min_unscaled_m) <= max(1e-6, 1e-6 * min_unscaled_m)
-    if abs(turf_m) > planar_upper_m * (1.0 + 1e-6) + 1e-6 and not matches_unscaled:
+    if not _matches_discrete_planar_model(
+        abs(turf_m), min_planar_rhumb_m, min_coslat_m, min_unscaled_m
+    ):
         return EvalResult(
             verdict=Verdict.SUSPECTED_TURF_BUG,
             summary=(
-                f"pointToPolygonDistance(planar) |dist|={abs(turf_m):.2f}m exceeds "
-                f"planar projection upper bound {planar_upper_m:.2f}m "
-                f"(unscaled_ref={min_unscaled_m:.2f}m; missed closer ring/hole edge)"
+                f"pointToPolygonDistance(planar) |dist|={abs(turf_m):.2f}m does not match any "
+                f"discrete planar/rhumb model (min_rhumb={min_planar_rhumb_m:.2f}m, "
+                f"coslat={min_coslat_m:.2f}m, unscaled={min_unscaled_m:.2f}m)"
             ),
             metrics=metrics,
-            rationale="method='planar' ignored a closer outer or interior hole boundary edge or disagreed with planar/rhumb models.",
+            rationale=(
+                "method='planar' must match exact planar-segment rhumb minimum, cos(lat)-scaled "
+                "planar projection, or Turf's unscaled planar projection (within 1e-6)."
+            ),
         )
     diff_vs_sphere = abs(abs(turf_m) - sphere_abs_m)
     rel_vs_sphere = (

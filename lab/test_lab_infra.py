@@ -4596,3 +4596,396 @@ def test_audit_65_1_buffer_wide_non_antimeridian_oracle_eval() -> None:
         ]
         assert evaluate_buffer(pl, TurfResult(ok=True, result=feature(polygon_geom(raw_rings)))).verdict == Verdict.SUSPECTED_TURF_BUG
         assert evaluate_buffer(pl, TurfResult(ok=True, result=feature(polygon_geom(repaired_rings)))).verdict == Verdict.PASS
+
+
+def test_audit_major2_pt2poly_planar_antimeridian_bbox() -> None:
+    """[MAJOR-2] evaluate_point_to_polygon_distance(planar) honors RFC 7946 §5.2 antimeridian bbox."""
+    from oracles_ext import _planar_rhumb_bounds_m
+
+    am_poly = {
+        "type": "Feature",
+        "bbox": [170.0, 0.0, -170.0, 10.0],
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [
+                [[170.0, 0.0], [-170.0, 0.0], [-170.0, 10.0], [170.0, 10.0], [170.0, 0.0]]
+            ],
+        },
+    }
+    unwrapped_rings = [[[170.0, 0.0], [190.0, 0.0], [190.0, 10.0], [170.0, 10.0], [170.0, 0.0]]]
+
+    # Inside east of 180: [175, 5] -> strictly inside (-553.860 km)
+    _, _, d_175_m, _ = _planar_rhumb_bounds_m(175.0, 5.0, unwrapped_rings)
+    d_175_km = d_175_m / 1000.0
+    ev_in = evaluate_point_to_polygon_distance(
+        {"point": point_geom(175.0, 5.0), "polygon": am_poly, "method": "planar", "units": "kilometers"},
+        TurfResult(ok=True, result=-d_175_km),
+    )
+    assert ev_in.verdict == Verdict.PASS, ev_in.summary
+    assert ev_in.metrics["expected_sign"] == -1
+
+    # Inverted sign on [175, 5] must still be caught as SUSPECTED_TURF_BUG
+    ev_in_wrong = evaluate_point_to_polygon_distance(
+        {"point": point_geom(175.0, 5.0), "polygon": am_poly, "method": "planar", "units": "kilometers"},
+        TurfResult(ok=True, result=d_175_km),
+    )
+    assert ev_in_wrong.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Inside west of -180: [-175, 5] -> strictly inside (-553.860 km); verify wrap_per_ring=True matches shifted 185
+    _, _, d_m175_wrap_m, _ = _planar_rhumb_bounds_m(-175.0, 5.0, unwrapped_rings, wrap_per_ring=True)
+    assert abs(d_m175_wrap_m - d_175_m) < 1e-6
+    ev_in_west = evaluate_point_to_polygon_distance(
+        {"point": point_geom(-175.0, 5.0), "polygon": am_poly, "method": "planar", "units": "kilometers"},
+        TurfResult(ok=True, result=-d_175_km),
+    )
+    assert ev_in_west.verdict == Verdict.PASS, ev_in_west.summary
+
+    # On antimeridian seam inside [180, 5] and [-180, 5] -> strictly inside (-555.975 km)
+    _, _, d_180_m, _ = _planar_rhumb_bounds_m(180.0, 5.0, unwrapped_rings)
+    for lon in (180.0, -180.0):
+        ev_seam = evaluate_point_to_polygon_distance(
+            {"point": point_geom(lon, 5.0), "polygon": am_poly, "method": "planar", "units": "kilometers"},
+            TurfResult(ok=True, result=-d_180_m / 1000.0),
+        )
+        assert ev_seam.verdict == Verdict.PASS, ev_seam.summary
+
+    # On east boundary [-170, 5] -> distance 0.0 -> PASS; non-zero -> BUG
+    ev_bnd = evaluate_point_to_polygon_distance(
+        {"point": point_geom(-170.0, 5.0), "polygon": am_poly, "method": "planar", "units": "kilometers"},
+        TurfResult(ok=True, result=0.0),
+    )
+    assert ev_bnd.verdict == Verdict.PASS
+    ev_bnd_bad = evaluate_point_to_polygon_distance(
+        {"point": point_geom(-170.0, 5.0), "polygon": am_poly, "method": "planar", "units": "kilometers"},
+        TurfResult(ok=True, result=1.0),
+    )
+    assert ev_bnd_bad.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Outside at prime meridian [0, 5] -> strictly outside (+18,743.538 km; EXPECTED_MODEL_DIFF vs geodesic sphere, NOT BUG!)
+    _, _, d_0_m, _ = _planar_rhumb_bounds_m(0.0, 5.0, unwrapped_rings, wrap_per_ring=True)
+    d_0_km = d_0_m / 1000.0
+    ev_out = evaluate_point_to_polygon_distance(
+        {"point": point_geom(0.0, 5.0), "polygon": am_poly, "method": "planar", "units": "kilometers"},
+        TurfResult(ok=True, result=d_0_km),
+    )
+    assert ev_out.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), ev_out.summary
+    assert ev_out.metrics["expected_sign"] == 1
+
+    # Inverted sign on [0, 5] must be caught as SUSPECTED_TURF_BUG
+    ev_out_wrong = evaluate_point_to_polygon_distance(
+        {"point": point_geom(0.0, 5.0), "polygon": am_poly, "method": "planar", "units": "kilometers"},
+        TurfResult(ok=True, result=-d_0_km),
+    )
+    assert ev_out_wrong.verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # Without AM bbox, the same raw coordinates wrap [-170, 170] so [175, 5] is outside (+)
+    raw_no_bbox = am_poly["geometry"]
+    ev_no_bbox = evaluate_point_to_polygon_distance(
+        {"point": point_geom(175.0, 5.0), "polygon": raw_no_bbox, "method": "planar", "units": "kilometers"},
+        TurfResult(ok=True, result=d_175_km),
+    )
+    assert ev_no_bbox.verdict == Verdict.PASS, ev_no_bbox.summary
+
+    # AM polygon with hole across antimeridian + 6-element bbox
+    holed_am = {
+        "type": "Feature",
+        "bbox": [160.0, -10.0, 0.0, -160.0, 10.0, 100.0],
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [
+                [[160.0, -10.0], [-160.0, -10.0], [-160.0, 10.0], [160.0, 10.0], [160.0, -10.0]],
+                [[175.0, -5.0], [175.0, 5.0], [-175.0, 5.0], [-175.0, -5.0], [175.0, -5.0]],
+            ],
+        },
+    }
+    holed_unwrapped = [
+        [[160.0, -10.0], [200.0, -10.0], [200.0, 10.0], [160.0, 10.0], [160.0, -10.0]],
+        [[175.0, -5.0], [175.0, 5.0], [185.0, 5.0], [185.0, -5.0], [175.0, -5.0]],
+    ]
+    _, _, d_hole_m, _ = _planar_rhumb_bounds_m(180.0, 0.0, holed_unwrapped)
+    ev_hole = evaluate_point_to_polygon_distance(
+        {"point": point_geom(180.0, 0.0), "polygon": holed_am, "method": "planar", "units": "meters"},
+        TurfResult(ok=True, result=d_hole_m),
+    )
+    assert ev_hole.verdict == Verdict.PASS, ev_hole.summary
+    assert ev_hole.metrics["expected_sign"] == 1
+
+    # _rhumb_distance_m handles unwrapped >360 differences and preserves sub-1e-15 precision near 0
+    assert abs(_rhumb_distance_m(175.0, 5.0, 190.0, 5.0) - _rhumb_distance_m(175.0, 5.0, -170.0, 5.0)) < 1e-9
+    assert abs(_rhumb_distance_m(0.0, 5.0, 530.0, 5.0) - _rhumb_distance_m(0.0, 5.0, 170.0, 5.0)) < 1e-6
+    assert _rhumb_distance_m(0.0, 0.0, 1e-15, 0.0) > 0.0
+
+    # Non-AM shifted-360 and unwrapped-without-AM-bbox polygons must NOT activate per-ring wrap
+    shifted360 = polygon_geom([[[350.0, 0.0], [370.0, 0.0], [370.0, 10.0], [350.0, 10.0], [350.0, 0.0]]])
+    unwrapped_no_bbox = polygon_geom(unwrapped_rings)
+
+    # End-to-end live Turf verification (zero false positives)
+    with TurfBridge(source_mode="auto") as bridge:
+        for poly_obj, pt_coords, exp_sign in (
+            (am_poly, [175.0, 5.0], -1),
+            (am_poly, [-175.0, 5.0], -1),
+            (am_poly, [0.0, 5.0], 1),
+            (am_poly, [-170.0, 5.0], 0),
+            (shifted360, [0.0, 5.0], 1),
+            (shifted360, [360.0, 5.0], -1),
+            (unwrapped_no_bbox, [-175.0, 5.0], 1),
+            (unwrapped_no_bbox, [175.0, 5.0], -1),
+        ):
+            payload = {
+                "point": point_geom(pt_coords[0], pt_coords[1]),
+                "polygon": poly_obj,
+                "method": "planar",
+                "units": "kilometers",
+            }
+            res = bridge.call("pointToPolygonDistance", payload)
+            assert res.ok, res.error
+            ev = evaluate_point_to_polygon_distance(payload, res)
+            assert ev.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), (
+                f"pt={pt_coords}: unexpected {ev.verdict} ({ev.summary})"
+            )
+            assert ev.metrics["expected_sign"] == exp_sign
+
+
+def test_audit_major2_pt2poly_planar_am_per_ring_wrap_regressions() -> None:
+    """[MAJOR-2 + MINOR-1] Per-ring AM wrap matches Turf on wide AM antipode tie-break and AM MultiPolygons."""
+    from oracles_ext import _planar_rhumb_bounds_m
+
+    # Blocker 1 (wide_am): single valid AM Polygon with antipode tie-break at [0, 20]
+    wide_am = {
+        "type": "Feature",
+        "bbox": [10.0, 0.0, -10.0, 40.0],
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[10.0, 0.0], [-10.0, 0.0], [12.0, 40.0], [10.0, 0.0]]],
+        },
+    }
+    wide_am_rings = [[[10.0, 0.0], [350.0, 0.0], [12.0, 40.0], [10.0, 0.0]]]
+    min_r_w, cos_w, unsc_w, _ = _planar_rhumb_bounds_m(0.0, 20.0, wide_am_rings, wrap_per_ring=True)
+    assert abs(unsc_w / 1000.0 - 1150.113158) < 1e-3
+    # Verify single global shift to 360 diverges drastically from per-ring wrap
+    _, _, unsc_shifted_360, _ = _planar_rhumb_bounds_m(360.0, 20.0, wide_am_rings, wrap_per_ring=False)
+    assert abs(unsc_shifted_360 - unsc_w) > 500_000.0
+
+    # Blocker 2 (mp_wide3): valid AM MultiPolygon across open interval lon in (-10, 0]
+    mp_wide3 = {
+        "type": "Feature",
+        "bbox": [10.0, -60.0, -10.0, 40.0],
+        "properties": {},
+        "geometry": {
+            "type": "MultiPolygon",
+            "coordinates": [
+                [[[10.0, 0.0], [15.0, 0.0], [12.0, 40.0], [10.0, 0.0]]],
+                [[[16.0, -60.0], [-10.0, -60.0], [-10.0, -50.0], [16.0, -50.0], [16.0, -60.0]]],
+            ],
+        },
+    }
+    mp_rings = [
+        [[10.0, 0.0], [15.0, 0.0], [12.0, 40.0], [10.0, 0.0]],
+        [[16.0, -60.0], [350.0, -60.0], [350.0, -50.0], [16.0, -50.0], [16.0, -60.0]],
+    ]
+    _, _, unsc_mp_m, _ = _planar_rhumb_bounds_m(-5.0, 20.0, mp_rings, wrap_per_ring=True)
+    assert abs(unsc_mp_m / 1000.0 - 1674.180704) < 1e-3
+
+    # Wide AM polygon with hole and point strictly outside exterior: unreachable hole must not corrupt bounds
+    poly_hole_trap = {
+        "type": "Feature",
+        "bbox": [10.0, 0.0, -10.0, 40.0],
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [
+                [[10.0, 0.0], [-10.0, 0.0], [-15.0, 40.0], [10.0, 0.0]],
+                [[-22.0, 15.0], [-22.0, 25.0], [-18.0, 25.0], [-18.0, 15.0], [-22.0, 15.0]],
+            ],
+        },
+    }
+
+    with TurfBridge(source_mode="auto") as bridge:
+        # 1. wide_am live Turf verification + off-model rejection
+        pl_wide = {"point": point_geom(0.0, 20.0), "polygon": wide_am, "method": "planar", "units": "kilometers"}
+        r_wide = bridge.call("pointToPolygonDistance", pl_wide)
+        assert r_wide.ok, r_wide.error
+        assert abs(float(r_wide.result) - unsc_w / 1000.0) < 1e-6
+        ev_wide = evaluate_point_to_polygon_distance(pl_wide, r_wide)
+        assert ev_wide.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), ev_wide.summary
+        assert abs(ev_wide.metrics["turf_m"] - ev_wide.metrics["planar_unscaled_m"]) <= max(
+            1e-6, 1e-6 * ev_wide.metrics["planar_unscaled_m"]
+        )
+        for bad_km in (unsc_shifted_360 / 1000.0, float(r_wide.result) + 50.0, -float(r_wide.result)):
+            ev_bad = evaluate_point_to_polygon_distance(pl_wide, TurfResult(ok=True, result=bad_km))
+            assert ev_bad.verdict == Verdict.SUSPECTED_TURF_BUG, f"wide_am bad {bad_km}: {ev_bad.summary}"
+
+        # 2. mp_wide3 live Turf verification across (-10, 0] (including PASS at [-9, 20] and [-5, 20])
+        for lon in (-9.5, -9.0, -5.0, -2.5, -0.5, 0.0):
+            pl_mp = {"point": point_geom(lon, 20.0), "polygon": mp_wide3, "method": "planar", "units": "kilometers"}
+            r_mp = bridge.call("pointToPolygonDistance", pl_mp)
+            assert r_mp.ok, r_mp.error
+            ev_mp = evaluate_point_to_polygon_distance(pl_mp, r_mp)
+            if lon == -9.0:
+                assert ev_mp.verdict == Verdict.PASS, ev_mp.summary
+            else:
+                assert ev_mp.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), (
+                    f"mp_wide3 lon={lon}: unexpected {ev_mp.verdict} ({ev_mp.summary})"
+                )
+            assert abs(ev_mp.metrics["turf_m"] - ev_mp.metrics["planar_unscaled_m"]) <= max(
+                1e-6, 1e-6 * ev_mp.metrics["planar_unscaled_m"]
+            )
+            # Off-model perturbation and inverted sign must still be caught as SUSPECTED_TURF_BUG
+            for bad_km in (float(r_mp.result) * 1.01, float(r_mp.result) - 50.0, -float(r_mp.result)):
+                ev_mp_bad = evaluate_point_to_polygon_distance(pl_mp, TurfResult(ok=True, result=bad_km))
+                assert ev_mp_bad.verdict == Verdict.SUSPECTED_TURF_BUG, (
+                    f"mp_wide3 lon={lon} bad={bad_km}: {ev_mp_bad.summary}"
+                )
+
+        # 3. poly_hole_trap live Turf verification + hole-only distance rejection
+        pl_trap = {"point": point_geom(0.0, 20.0), "polygon": poly_hole_trap, "method": "planar", "units": "kilometers"}
+        r_trap = bridge.call("pointToPolygonDistance", pl_trap)
+        assert r_trap.ok, r_trap.error
+        ev_trap = evaluate_point_to_polygon_distance(pl_trap, r_trap)
+        assert ev_trap.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), ev_trap.summary
+        ev_trap_hole_bogus = evaluate_point_to_polygon_distance(pl_trap, TurfResult(ok=True, result=1880.8055))
+        assert ev_trap_hole_bogus.verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_audit_major4_unkink_polygon_tight_tolerance_and_lobe_coverage() -> None:
+    """[MAJOR-4] evaluate_unkink_polygon tightens tolerances and catches any dropped/spurious lobe."""
+    # Exact Auditor #5 bowtie reproducer: big lobe area=0.5, small lobe area=2e-6 (rel=4e-6)
+    repro_bowtie = polygon_geom(
+        [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0], [-0.002, 0.0], [-0.002, -0.002], [0.0, 0.0]]]
+    )
+    big_lobe_ccw = polygon_geom([[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]])
+    small_lobe_ccw = polygon_geom([[[0.0, 0.0], [-0.002, 0.0], [-0.002, -0.002], [0.0, 0.0]]])
+
+    # Dropping the small 2e-6 lobe MUST be caught as SUSPECTED_TURF_BUG (previously slipped with 1e-5 tol!)
+    ev_drop_small = evaluate_unkink_polygon(
+        {"geom": repro_bowtie},
+        TurfResult(ok=True, result=feature_collection([feature(big_lobe_ccw)])),
+    )
+    assert ev_drop_small.verdict == Verdict.SUSPECTED_TURF_BUG, ev_drop_small.summary
+
+    # Keeping both lobes cleanly -> PASS
+    ev_both = evaluate_unkink_polygon(
+        {"geom": repro_bowtie},
+        TurfResult(ok=True, result=feature_collection([feature(big_lobe_ccw), feature(small_lobe_ccw)])),
+    )
+    assert ev_both.verdict == Verdict.PASS, ev_both.summary
+
+    # Ultra-tiny lobe (1e-5 x 1e-5, area=5e-11, rel=1e-10 < 1e-8) dropped -> STILL caught via component coverage!
+    micro_bowtie = polygon_geom(
+        [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0], [-1e-5, 0.0], [-1e-5, -1e-5], [0.0, 0.0]]]
+    )
+    ev_drop_micro = evaluate_unkink_polygon(
+        {"geom": micro_bowtie},
+        TurfResult(ok=True, result=feature_collection([feature(big_lobe_ccw)])),
+    )
+    assert ev_drop_micro.verdict == Verdict.SUSPECTED_TURF_BUG, ev_drop_micro.summary
+
+    # Fabricated tiny spurious polygon added alongside valid lobes -> caught via reverse coverage!
+    spurious_tiny = polygon_geom([[[5.0, 5.0], [5.0 + 1e-6, 5.0], [5.0, 5.0 + 1e-6], [5.0, 5.0]]])
+    ev_spurious = evaluate_unkink_polygon(
+        {"geom": repro_bowtie},
+        TurfResult(
+            ok=True,
+            result=feature_collection(
+                [feature(big_lobe_ccw), feature(small_lobe_ccw), feature(spurious_tiny)]
+            ),
+        ),
+    )
+    assert ev_spurious.verdict == Verdict.SUSPECTED_TURF_BUG, ev_spurious.summary
+
+    # Already-valid polygon corrupted by 5e-6 relative area (below old 1e-5, above new 1e-10) -> BUG!
+    valid_sq = polygon_geom([[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]])
+    corrupted_sq = polygon_geom([[[0.0, 0.0], [1.0 - 5e-6, 0.0], [1.0 - 5e-6, 1.0], [0.0, 1.0], [0.0, 0.0]]])
+    ev_valid_corrupt = evaluate_unkink_polygon(
+        {"geom": feature(valid_sq)},
+        TurfResult(ok=True, result=feature_collection([feature(corrupted_sq)])),
+    )
+    assert ev_valid_corrupt.verdict == Verdict.SUSPECTED_TURF_BUG, ev_valid_corrupt.summary
+
+    # Already-valid MultiPolygon dropping a tiny 1e-12 relative island -> BUG via component coverage!
+    tiny_island = [[[5.0, 5.0], [5.0 + 1e-6, 5.0], [5.0 + 1e-6, 5.0 + 1e-6], [5.0, 5.0 + 1e-6], [5.0, 5.0]]]
+    valid_mp = {"type": "MultiPolygon", "coordinates": [valid_sq["coordinates"], tiny_island]}
+    ev_mp_drop = evaluate_unkink_polygon(
+        {"geom": feature(valid_mp)},
+        TurfResult(ok=True, result=feature_collection([feature(valid_sq)])),
+    )
+    assert ev_mp_drop.verdict == Verdict.SUSPECTED_TURF_BUG, ev_mp_drop.summary
+
+    # Live Turf unkinkPolygon on exact Auditor #5 reproducer and micro_bowtie: zero false positives
+    with TurfBridge(source_mode="auto") as bridge:
+        for geom in (repro_bowtie, micro_bowtie, valid_sq):
+            res = bridge.call("unkinkPolygon", {"geom": geom})
+            assert res.ok, res.error
+            ev = evaluate_unkink_polygon({"geom": geom}, res)
+            assert ev.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), (
+                f"unexpected {ev.verdict}: {ev.summary}"
+            )
+
+
+def test_audit_minor1_planar_discrete_models_no_band_acceptance() -> None:
+    """[MINOR-1] Planar distance oracles reject arbitrary mid-band numbers and require discrete model match."""
+    from oracles_ext import _planar_rhumb_bounds_m
+
+    # Exact Auditor #5 reproducer
+    line = linestring_geom([[0.0, 0.0], [20.0, 80.0]])
+    pt = point_geom(25.0, 75.0)
+    min_r_m, coslat_m, unsc_m, ep_m = _planar_rhumb_bounds_m(25.0, 75.0, [line["coordinates"]])
+    assert min_r_m < coslat_m < unsc_m < ep_m
+    assert abs(min_r_m / 1000.0 - 178.650) < 0.01
+    assert abs(coslat_m / 1000.0 - 195.062) < 0.01
+    assert abs(unsc_m / 1000.0 - 229.498) < 0.01
+
+    # Fabricated mid-band value 186.86 km inside [min_r, coslat] -> MUST be SUSPECTED_TURF_BUG!
+    mid_band_km = 0.5 * (min_r_m + coslat_m) / 1000.0
+    for bogus_km in (186.86, mid_band_km, (min_r_m + 1000.0) / 1000.0):
+        ev_bogus = evaluate_point_to_line_distance(
+            {"point": pt, "line": line, "method": "planar", "units": "kilometers"},
+            TurfResult(ok=True, result=bogus_km),
+        )
+        assert ev_bogus.verdict == Verdict.SUSPECTED_TURF_BUG, (
+            f"bogus {bogus_km}km slipped as {ev_bogus.verdict} ({ev_bogus.summary})"
+        )
+
+    # All 3 exact discrete models are accepted (PASS or EXPECTED_MODEL_DIFF vs geodesic sphere)
+    for model_m in (min_r_m, coslat_m, unsc_m):
+        ev_model = evaluate_point_to_line_distance(
+            {"point": pt, "line": line, "method": "planar", "units": "kilometers"},
+            TurfResult(ok=True, result=model_m / 1000.0),
+        )
+        assert ev_model.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), (
+            f"discrete model {model_m/1000.0:.3f}km rejected: {ev_model.summary}"
+        )
+
+    # Same strict discrete-model requirement for pointToPolygonDistance(planar)
+    tri = polygon_geom([[[0.0, 0.0], [20.0, 80.0], [0.0, 80.0], [0.0, 0.0]]])
+    ev_poly_bogus = evaluate_point_to_polygon_distance(
+        {"point": pt, "polygon": tri, "method": "planar", "units": "kilometers"},
+        TurfResult(ok=True, result=186.86),
+    )
+    assert ev_poly_bogus.verdict == Verdict.SUSPECTED_TURF_BUG, ev_poly_bogus.summary
+
+    for model_m in (min_r_m, coslat_m, unsc_m):
+        ev_poly_model = evaluate_point_to_polygon_distance(
+            {"point": pt, "polygon": tri, "method": "planar", "units": "kilometers"},
+            TurfResult(ok=True, result=model_m / 1000.0),
+        )
+        assert ev_poly_model.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), (
+            f"poly discrete model {model_m/1000.0:.3f}km rejected: {ev_poly_model.summary}"
+        )
+
+    # Live Turf check on Auditor #5 reproducer (both line & polygon) -> zero false positives
+    with TurfBridge(source_mode="auto") as bridge:
+        pl_line = {"point": pt, "line": line, "method": "planar", "units": "kilometers"}
+        r_line = bridge.call("pointToLineDistance", pl_line)
+        assert r_line.ok
+        ev_live_line = evaluate_point_to_line_distance(pl_line, r_line)
+        assert ev_live_line.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), ev_live_line.summary
+
+        pl_poly = {"point": pt, "polygon": tri, "method": "planar", "units": "kilometers"}
+        r_poly = bridge.call("pointToPolygonDistance", pl_poly)
+        assert r_poly.ok
+        ev_live_poly = evaluate_point_to_polygon_distance(pl_poly, r_poly)
+        assert ev_live_poly.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), ev_live_poly.summary
