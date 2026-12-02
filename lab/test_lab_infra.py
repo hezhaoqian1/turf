@@ -804,9 +804,16 @@ def test_area_antimeridian_cd_unwrapped_reference() -> None:
     assert _chamberlain_duquette_ring_area(regular_ring) == expected_regular
 
     am_poly = {"type": "Polygon", "coordinates": [am_ring]}
-    ev_pass = evaluate_area({"geojson": am_poly}, TurfResult(ok=True, result=cd_shifted))
+    # Under MAJOR-3, antimeridian polygons use exact sphere; CD fallback must be caught as SUSPECTED_TURF_BUG.
+    ev_cd_fallback = evaluate_area({"geojson": am_poly}, TurfResult(ok=True, result=cd_shifted))
+    assert ev_cd_fallback.verdict == Verdict.SUSPECTED_TURF_BUG, f"got {ev_cd_fallback.verdict}: {ev_cd_fallback.summary}"
+    assert ev_cd_fallback.metrics["rel_err_cd"] < 1e-12
+    # Exact spherical area passes as EXPECTED_MODEL_DIFF (sphere vs WGS84 ellipsoid)
+    from oracles import GEO_SPHERE, _geodesic_geom_area
+    exact_sphere_am = _geodesic_geom_area(GEO_SPHERE, am_poly)
+    ev_pass = evaluate_area({"geojson": am_poly}, TurfResult(ok=True, result=exact_sphere_am))
     assert ev_pass.verdict == Verdict.EXPECTED_MODEL_DIFF, f"got {ev_pass.verdict}: {ev_pass.summary}"
-    assert ev_pass.metrics["rel_err_cd"] < 1e-12
+    assert ev_pass.metrics["rel_err_hybrid"] < 1e-12
 
     # Injected naive un-unwrapped buggy area (4.426e12 m^2) and +0.05% subtle error stay SUSPECTED_TURF_BUG
     ev_naive = evaluate_area({"geojson": am_poly}, TurfResult(ok=True, result=4.426e12))
@@ -5206,3 +5213,107 @@ def test_critical1_invalid_orig_proj_checks_pos_dist_hole_drop_and_lonlat_validi
     am_wide = polygon_geom([[[100.0, 75.0], [-100.0, 75.0], [-100.0, 82.0], [100.0, 82.0], [100.0, 75.0]]])
     _, _, _, _, dr_am, orig_am, _ = _prepare_buffer_member_expected(am_wide, 0.0, 8)
     assert dr_am == "" and isinstance(orig_am, ShpPolygon) and len(orig_am.exterior.coords) == 5
+
+
+def test_audit_5_area_major1_and_major3() -> None:
+    """Audit #5 MAJOR-1 & MAJOR-3: +/-180 alias invariance on over-pole/pole-touching rings & strict hybrid oracle."""
+    from oracles import GEO_SPHERE, _chamberlain_duquette_ring_area, _geodesic_geom_area, _turf_hybrid_geom_area
+
+    # MAJOR-1 Case A vs B: over-pole edge [0,10]->[+/-180,10]
+    poly_a = {"type": "Polygon", "coordinates": [[[0.0, 10.0], [180.0, 10.0], [-90.0, 0.0], [0.0, 10.0]]]}
+    poly_b = {"type": "Polygon", "coordinates": [[[0.0, 10.0], [-180.0, 10.0], [-90.0, 0.0], [0.0, 10.0]]]}
+    ha = _turf_hybrid_geom_area(poly_a)
+    hb = _turf_hybrid_geom_area(poly_b)
+    sa = _geodesic_geom_area(GEO_SPHERE, poly_a)
+    assert abs(ha - hb) / sa < 1e-12, f"A vs B mismatch: {ha} vs {hb}"
+    assert abs(ha - sa) / sa < 1e-10
+    assert evaluate_area({"geojson": poly_b}, TurfResult(ok=True, result=hb)).verdict in (
+        Verdict.PASS,
+        Verdict.EXPECTED_MODEL_DIFF,
+    )
+    # Old buggy CD fallback on B (-90.2%) must be rejected
+    assert evaluate_area({"geojson": poly_b}, TurfResult(ok=True, result=1.107150e13)).verdict == Verdict.SUSPECTED_TURF_BUG
+
+    # MAJOR-1 Case C vs D: pole-vertex wedge [0,90] with +/-180 alias
+    poly_c = {
+        "type": "Polygon",
+        "coordinates": [[[0.0, 90.0], [180.0, -60.0], [-150.0, -60.0], [20.0, -60.0], [0.0, 90.0]]],
+    }
+    poly_d = {
+        "type": "Polygon",
+        "coordinates": [[[0.0, 90.0], [-180.0, -60.0], [-150.0, -60.0], [20.0, -60.0], [0.0, 90.0]]],
+    }
+    hc = _turf_hybrid_geom_area(poly_c)
+    hd = _turf_hybrid_geom_area(poly_d)
+    assert abs(hc - hd) / hd < 1e-12, f"C vs D mismatch: {hc} vs {hd}"
+    # Old complement-flipped 2.305276e14 must be rejected; true 2.795383e14 passes
+    assert evaluate_area({"geojson": poly_c}, TurfResult(ok=True, result=2.305276e14)).verdict == Verdict.SUSPECTED_TURF_BUG
+    assert evaluate_area({"geojson": poly_c}, TurfResult(ok=True, result=hc)).verdict in (
+        Verdict.PASS,
+        Verdict.EXPECTED_MODEL_DIFF,
+    )
+
+    # MAJOR-3: CD fallback on wide >180 deg polygon must NOT be excused as EXPECTED_MODEL_DIFF
+    wide_ring = [[-100.0, 10.0], [100.0, 10.0], [100.0, 20.0], [-100.0, 20.0], [-100.0, 10.0]]
+    wide_poly = {"type": "Polygon", "coordinates": [wide_ring]}
+    cd_wide = _chamberlain_duquette_ring_area(wide_ring)
+    ev_wide_cd = evaluate_area({"geojson": wide_poly}, TurfResult(ok=True, result=cd_wide))
+    assert ev_wide_cd.verdict == Verdict.SUSPECTED_TURF_BUG, f"MAJOR-3 failed: {ev_wide_cd.verdict}"
+
+    # Round-2 Blocker 1: CW/CCW world360_3seg, lune270, lune210 (-180 pole sweep) & antipodal [0,13]->[+-180,-13]
+    from oracles import GEO_WGS84, _sphere_eriksson_total
+
+    full_sphere = 4.0 * math.pi * TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M
+    full_wgs84 = float(GEO_WGS84.Polygon(False).area0)
+    w360_3seg_ccw = [[0.0, -90.0], [180.0, -90.0], [270.0, -90.0], [360.0, -90.0], [360.0, 90.0], [270.0, 90.0], [180.0, 90.0], [0.0, 90.0], [0.0, -90.0]]
+    lune270_ccw = [[0.0, -90.0], [180.0, -90.0], [270.0, -90.0], [270.0, 90.0], [180.0, 90.0], [0.0, 90.0], [0.0, -90.0]]
+    lune210_ccw = [[0.0, -90.0], [180.0, -90.0], [210.0, -90.0], [210.0, 90.0], [180.0, 90.0], [0.0, 90.0], [0.0, -90.0]]
+    for label, ring, frac in [
+        ("world360_3seg CCW", w360_3seg_ccw, 1.0),
+        ("world360_3seg CW", list(reversed(w360_3seg_ccw)), 1.0),
+        ("lune270 CCW", lune270_ccw, 0.75),
+        ("lune270 CW", list(reversed(lune270_ccw)), 0.75),
+        ("lune210 CCW", lune210_ccw, 210.0 / 360.0),
+        ("lune210 CW", list(reversed(lune210_ccw)), 210.0 / 360.0),
+    ]:
+        g = {"type": "Polygon", "coordinates": [ring]}
+        sp_a = _geodesic_geom_area(GEO_SPHERE, g)
+        wg_a = _geodesic_geom_area(GEO_WGS84, g)
+        assert abs(sp_a - frac * full_sphere) / (frac * full_sphere) < 1e-12, f"{label} sphere={sp_a}"
+        assert abs(wg_a - frac * full_wgs84) / (frac * full_wgs84) < 1e-12, f"{label} wgs84={wg_a}"
+        assert evaluate_area({"geojson": g}, TurfResult(ok=True, result=sp_a)).verdict == Verdict.PASS
+
+    antipodal_pos = [[0.0, 13.0], [180.0, -13.0], [190.0, 0.0], [0.0, 13.0]]
+    antipodal_neg = [[0.0, 13.0], [-180.0, -13.0], [190.0, 0.0], [0.0, 13.0]]
+    ap_sp = _geodesic_geom_area(GEO_SPHERE, {"type": "Polygon", "coordinates": [antipodal_pos]})
+    an_sp = _geodesic_geom_area(GEO_SPHERE, {"type": "Polygon", "coordinates": [antipodal_neg]})
+    assert 5.0e13 < ap_sp < 6.0e13 and abs(ap_sp - an_sp) / ap_sp < 1e-12
+    assert abs(_sphere_eriksson_total(antipodal_pos[:-1], 1) - _sphere_eriksson_total(antipodal_neg[:-1], 1)) < 1e-12
+
+    # Round-2 Blocker 2: full-globe outer (encloses_pole=2) with 1-pole CW holes (repro2_hole_cw & polyC_cw / polyD_cw)
+    w360_4seg = [[0.0, -90.0], [90.0, -90.0], [180.0, -90.0], [270.0, -90.0], [360.0, -90.0], [360.0, 90.0], [270.0, 90.0], [180.0, 90.0], [90.0, 90.0], [0.0, 90.0], [0.0, -90.0]]
+    w180_4seg = [[-180.0, -90.0], [-90.0, -90.0], [0.0, -90.0], [90.0, -90.0], [180.0, -90.0], [180.0, 90.0], [90.0, 90.0], [0.0, 90.0], [-90.0, 90.0], [-180.0, 90.0], [-180.0, -90.0]]
+    repro2_hole_cw = [[0.0, -90.0], [-0.5, 80.0], [-120.0, 80.0], [120.0, 80.0], [0.5, 80.0], [0.0, -90.0]]
+    repro2_nhole_cw = [[0.0, 90.0], [0.5, -80.0], [120.0, -80.0], [-120.0, -80.0], [-0.5, -80.0], [0.0, 90.0]]
+    poly_c_cw = [[0.0, 90.0], [20.0, -60.0], [-150.0, -60.0], [180.0, -60.0], [0.0, 90.0]]
+    poly_d_cw = [[0.0, 90.0], [20.0, -60.0], [-150.0, -60.0], [-180.0, -60.0], [0.0, 90.0]]
+
+    exp_w_repro2_sp = full_sphere - 3042731992529.6
+    exp_w_polyc_sp = full_sphere - hc
+    for label, outer_r, hole_r, exp_sp in [
+        ("w360+repro2HoleCw", w360_4seg, repro2_hole_cw, exp_w_repro2_sp),
+        ("w180+repro2HoleCw", w180_4seg, repro2_hole_cw, exp_w_repro2_sp),
+        ("w360+repro2NHoleCw", w360_4seg, repro2_nhole_cw, exp_w_repro2_sp),
+        ("w360+polyC_cw", w360_4seg, poly_c_cw, exp_w_polyc_sp),
+        ("w360+polyD_cw", w360_4seg, poly_d_cw, exp_w_polyc_sp),
+    ]:
+        g = {"type": "Polygon", "coordinates": [outer_r, hole_r]}
+        sp_a = _geodesic_geom_area(GEO_SPHERE, g)
+        wg_a = _geodesic_geom_area(GEO_WGS84, g)
+        hyb_a = _turf_hybrid_geom_area(g)
+        assert abs(sp_a - exp_sp) / exp_sp < 1e-9, f"{label} sphere={sp_a} vs {exp_sp}"
+        assert abs(hyb_a - sp_a) / sp_a < 1e-12, f"{label} hybrid={hyb_a} vs {sp_a}"
+        assert abs(wg_a - sp_a) / sp_a < 0.002, f"{label} wgs84={wg_a} vs sphere={sp_a}"
+        assert evaluate_area({"geojson": g}, TurfResult(ok=True, result=sp_a)).verdict == Verdict.PASS
+        # Ensure buggy 99.4%-dropped value (3.04e12) is caught as SUSPECTED_TURF_BUG
+        assert evaluate_area({"geojson": g}, TurfResult(ok=True, result=3.042732e12)).verdict == Verdict.SUSPECTED_TURF_BUG

@@ -1982,3 +1982,597 @@ test("turf-area -- CD fallback does not unwrap polar rings mixed with non-geo ri
 
   t.end();
 });
+
+test("turf-area -- +-180 aliasing, over-pole edges, pole-vertex wedges, and both-poles polygons (MAJOR-1)", (t) => {
+  // Exact GeographicLib Geodesic(earthRadius=6371008.8, f=0) references:
+  const expectedA = 113347973549527.06;
+  const expectedA2 = 1242714840256.2363;
+  const expectedC = 279538320684652.06;
+  const expectedAHole = 108474535659322.08;
+  const expectedCHole = 269758718743152.28;
+  const expectedCap30A2Hole = 79970847582177.31;
+  const expectedRepro2Holed = 6492205778651.762;
+  const expectedL240 = 212527450405363.22;
+  const expectedOverBoth = 240864443792745.03;
+
+  // 1. Pair (A, B): over-North-Pole edge (0,10)->(+-180,10), rotations, and SH mirrors
+  const polyA = polygon([
+    [
+      [0, 10],
+      [180, 10],
+      [-90, 0],
+      [0, 10],
+    ],
+  ]);
+  const polyB = polygon([
+    [
+      [0, 10],
+      [-180, 10],
+      [-90, 0],
+      [0, 10],
+    ],
+  ]);
+  const polyARev = polygon([
+    [
+      [0, 10],
+      [-90, 0],
+      [180, 10],
+      [0, 10],
+    ],
+  ]);
+  const polyARotPos = polygon([
+    [
+      [1, 10],
+      [-179, 10],
+      [-89, 0],
+      [1, 10],
+    ],
+  ]);
+  const polyARotNeg = polygon([
+    [
+      [-1, 10],
+      [179, 10],
+      [-91, 0],
+      [-1, 10],
+    ],
+  ]);
+  const polyAShift90 = polygon([
+    [
+      [-90, 10],
+      [90, 10],
+      [0, 0],
+      [-90, 10],
+    ],
+  ]);
+  const polyASouth = polygon([
+    [
+      [0, -10],
+      [180, -10],
+      [-90, 0],
+      [0, -10],
+    ],
+  ]);
+  const polyBSouth = polygon([
+    [
+      [0, -10],
+      [-180, -10],
+      [-90, 0],
+      [0, -10],
+    ],
+  ]);
+  const areaA = area(polyA);
+  for (const [label, feat] of [
+    ["A (+180)", polyA],
+    ["B (-180)", polyB],
+    ["A reversed", polyARev],
+    ["A rotated +1 deg", polyARotPos],
+    ["A rotated -1 deg", polyARotNeg],
+    ["A shifted -90 deg", polyAShift90],
+    ["A SH mirror (+180)", polyASouth],
+    ["B SH mirror (-180)", polyBSouth],
+  ] as const) {
+    const got = area(feat);
+    t.true(
+      Math.abs(got - expectedA) / expectedA < 1e-12,
+      `${label} matches exact sphere within 1e-12 (got ${got}, expected ${expectedA})`
+    );
+    t.true(
+      Math.abs(got - areaA) / areaA < 1e-12,
+      `${label} matches A within 1e-12 (${got} vs ${areaA})`
+    );
+  }
+
+  // 2. Pair (A2, B2): constant-lat 80N / -80S over-pole triangles (no 0.0 m^2 cliff)
+  const polyA2 = polygon([
+    [
+      [0, 80],
+      [180, 80],
+      [-90, 80],
+      [0, 80],
+    ],
+  ]);
+  const polyB2 = polygon([
+    [
+      [0, 80],
+      [-180, 80],
+      [-90, 80],
+      [0, 80],
+    ],
+  ]);
+  const polyA2South = polygon([
+    [
+      [0, -80],
+      [180, -80],
+      [-90, -80],
+      [0, -80],
+    ],
+  ]);
+  const polyB2South = polygon([
+    [
+      [0, -80],
+      [-180, -80],
+      [-90, -80],
+      [0, -80],
+    ],
+  ]);
+  const areaA2 = area(polyA2);
+  for (const [label, feat] of [
+    ["A2 (+180)", polyA2],
+    ["B2 (-180)", polyB2],
+    ["A2 SH mirror (+180)", polyA2South],
+    ["B2 SH mirror (-180)", polyB2South],
+  ] as const) {
+    const got = area(feat);
+    t.true(
+      Math.abs(got - expectedA2) / expectedA2 < 1e-12,
+      `${label} matches exact sphere within 1e-12 (got ${got}, expected ${expectedA2})`
+    );
+    t.true(
+      Math.abs(got - areaA2) / areaA2 < 1e-12,
+      `${label} matches A2 within 1e-12 (${got} vs ${areaA2})`
+    );
+  }
+
+  // 3. Pair (C, D): 200-deg pole-vertex meridian wedge (>2*pi*R^2), pole-lon invariance, and SH mirrors
+  const polyC = polygon([
+    [
+      [0, 90],
+      [180, -60],
+      [-150, -60],
+      [20, -60],
+      [0, 90],
+    ],
+  ]);
+  const polyD = polygon([
+    [
+      [0, 90],
+      [-180, -60],
+      [-150, -60],
+      [20, -60],
+      [0, 90],
+    ],
+  ]);
+  const polyCLon45 = polygon([
+    [
+      [45, 90],
+      [180, -60],
+      [-150, -60],
+      [20, -60],
+      [45, 90],
+    ],
+  ]);
+  const polyCLonNeg90 = polygon([
+    [
+      [-90, 90],
+      [180, -60],
+      [-150, -60],
+      [20, -60],
+      [-90, 90],
+    ],
+  ]);
+  const polyCSouth = polygon([
+    [
+      [0, -90],
+      [20, 60],
+      [-150, 60],
+      [180, 60],
+      [0, -90],
+    ],
+  ]);
+  const polyDSouth = polygon([
+    [
+      [0, -90],
+      [20, 60],
+      [-150, 60],
+      [-180, 60],
+      [0, -90],
+    ],
+  ]);
+  const areaC = area(polyC);
+  for (const [label, feat] of [
+    ["C (+180)", polyC],
+    ["D (-180)", polyD],
+    ["C pole lon=45", polyCLon45],
+    ["C pole lon=-90", polyCLonNeg90],
+    ["C SH mirror (+180)", polyCSouth],
+    ["D SH mirror (-180)", polyDSouth],
+  ] as const) {
+    const got = area(feat);
+    t.true(
+      Math.abs(got - expectedC) / expectedC < 1e-12,
+      `${label} preserves >2*pi wedge area without 49M km^2 complement flip (got ${got}, expected ${expectedC})`
+    );
+    t.true(
+      Math.abs(got - areaC) / areaC < 1e-12,
+      `${label} matches C within 1e-12 (${got} vs ${areaC})`
+    );
+  }
+
+  // 4. +-180 aliases with holes and 1-pole opposite-enclosing holed caps
+  const holeInA: [number, number][] = [
+    [-120, 2],
+    [-60, 2],
+    [-60, 8],
+    [-120, 8],
+    [-120, 2],
+  ];
+  const aHoledPos = area(polygon([polyA.geometry.coordinates[0], holeInA]));
+  const aHoledNeg = area(polygon([polyB.geometry.coordinates[0], holeInA]));
+  t.true(
+    Math.abs(aHoledPos - expectedAHole) / expectedAHole < 1e-12 &&
+      Math.abs(aHoledPos - aHoledNeg) / expectedAHole < 1e-12,
+    `holed A vs B match exact sphere within 1e-12 (${aHoledPos} vs ${aHoledNeg})`
+  );
+
+  const holeInC: [number, number][] = [
+    [-100, -20],
+    [-80, -20],
+    [-80, 20],
+    [-100, 20],
+    [-100, -20],
+  ];
+  const cHoledPos = area(polygon([polyC.geometry.coordinates[0], holeInC]));
+  const cHoledNeg = area(polygon([polyD.geometry.coordinates[0], holeInC]));
+  t.true(
+    Math.abs(cHoledPos - expectedCHole) / expectedCHole < 1e-12 &&
+      Math.abs(cHoledPos - cHoledNeg) / expectedCHole < 1e-12,
+    `holed C vs D match exact sphere within 1e-12 (${cHoledPos} vs ${cHoledNeg})`
+  );
+
+  const cap30N: [number, number][] = [
+    [0, 30],
+    [120, 30],
+    [-120, 30],
+    [0, 30],
+  ];
+  const cap30A2Pos = area(polygon([cap30N, polyA2.geometry.coordinates[0]]));
+  const cap30A2Neg = area(polygon([cap30N, polyB2.geometry.coordinates[0]]));
+  t.true(
+    Math.abs(cap30A2Pos - expectedCap30A2Hole) / expectedCap30A2Hole < 1e-12 &&
+      Math.abs(cap30A2Pos - cap30A2Neg) / expectedCap30A2Hole < 1e-12,
+    `polar outer + over-pole A2/B2 hole match within 1e-12 (${cap30A2Pos} vs ${cap30A2Neg})`
+  );
+
+  const repro2Outer: [number, number][] = [
+    [0, -90],
+    [1, 70],
+    [120, 70],
+    [-120, 70],
+    [-1, 70],
+    [0, -90],
+  ];
+  const repro2HoleCw: [number, number][] = [
+    [0, -90],
+    [-0.5, 80],
+    [-120, 80],
+    [120, 80],
+    [0.5, 80],
+    [0, -90],
+  ];
+  const repro2AreaCw = area(polygon([repro2Outer, repro2HoleCw]));
+  const repro2AreaCcw = area(
+    polygon([repro2Outer, [...repro2HoleCw].reverse()])
+  );
+  t.true(
+    Math.abs(repro2AreaCw - expectedRepro2Holed) / expectedRepro2Holed < 1e-9 &&
+      Math.abs(repro2AreaCcw - expectedRepro2Holed) / expectedRepro2Holed <
+        1e-9,
+    `1-pole opposite-enclosing holed cap matches exact sphere for CW & CCW holes (${repro2AreaCw} vs ${repro2AreaCcw})`
+  );
+
+  // 5. Both-poles polygons with +-180 aliasing
+  const l240Pos = area(
+    polygon([
+      [
+        [0, -90],
+        [180, 0],
+        [-120, 0],
+        [0, 90],
+        [0, 0],
+        [0, -90],
+      ],
+    ])
+  );
+  const l240Neg = area(
+    polygon([
+      [
+        [0, -90],
+        [-180, 0],
+        [-120, 0],
+        [0, 90],
+        [0, 0],
+        [0, -90],
+      ],
+    ])
+  );
+  t.true(
+    Math.abs(l240Pos - expectedL240) / expectedL240 < 1e-12 &&
+      Math.abs(l240Pos - l240Neg) / expectedL240 < 1e-12,
+    `both-poles L240 is +-180 invariant (${l240Pos} vs ${l240Neg})`
+  );
+
+  const overBothPos = area(
+    polygon([
+      [
+        [0, 10],
+        [180, 10],
+        [180, -10],
+        [0, -10],
+        [-90, 0],
+        [0, 10],
+      ],
+    ])
+  );
+  const overBothNeg = area(
+    polygon([
+      [
+        [0, 10],
+        [-180, 10],
+        [-180, -10],
+        [0, -10],
+        [-90, 0],
+        [0, 10],
+      ],
+    ])
+  );
+  t.true(
+    Math.abs(overBothPos - expectedOverBoth) / expectedOverBoth < 1e-12 &&
+      Math.abs(overBothPos - overBothNeg) / expectedOverBoth < 1e-12,
+    `over-both-poles polygon is +-180 invariant (${overBothPos} vs ${overBothNeg})`
+  );
+
+  // 6. Half-hemisphere antipodal [0..+-180, 0..10] aliases stay consistent
+  const expectedHalfHemi =
+    Math.PI * earthRadius * earthRadius * Math.sin((10 * Math.PI) / 180);
+  for (const [label, ring] of [
+    [
+      "halfHemi +180",
+      [
+        [0, 0],
+        [180, 0],
+        [180, 10],
+        [0, 10],
+        [0, 0],
+      ],
+    ],
+    [
+      "halfHemi -180",
+      [
+        [0, 0],
+        [-180, 0],
+        [-180, 10],
+        [0, 10],
+        [0, 0],
+      ],
+    ],
+    [
+      "halfHemi mixed +180/-180",
+      [
+        [0, 0],
+        [180, 0],
+        [-180, 10],
+        [0, 10],
+        [0, 0],
+      ],
+    ],
+  ] as const) {
+    const got = area(polygon([[...ring.map((p) => [...p])]]));
+    t.true(
+      Math.abs(got - expectedHalfHemi) / expectedHalfHemi < 1e-12,
+      `${label} preserves Chamberlain-Duquette half-hemisphere area (${got})`
+    );
+  }
+
+  // 7. Non-integer +-180 seam alias (guards against 1-ULP 180.00000000000003 drift flipping needsExactSphere)
+  const seamFloatPos = area(
+    polygon([
+      [
+        [154.6195255796, -43.8693267145103],
+        [180, -43.8693267145103],
+        [180, -35],
+        [154.6195255796, -35],
+        [154.6195255796, -43.8693267145103],
+      ],
+    ])
+  );
+  const seamFloatNeg = area(
+    polygon([
+      [
+        [154.6195255796, -43.8693267145103],
+        [-180, -43.8693267145103],
+        [180, -35],
+        [154.6195255796, -35],
+        [154.6195255796, -43.8693267145103],
+      ],
+    ])
+  );
+  t.true(
+    Math.abs(seamFloatPos - seamFloatNeg) / seamFloatPos < 1e-14,
+    `non-integer +-180 seam alias avoids 1-ULP antimeridian flip (${seamFloatPos} vs ${seamFloatNeg})`
+  );
+
+  // 8. Round-2 Blocker 1: CW/CCW world360_3seg, lune270, lune210 (-180 edge sign), and antipodal [0,13]->[180,-13]
+  const fullSphere = 4 * Math.PI * earthRadius * earthRadius;
+  const world360Seg3Ccw: [number, number][] = [
+    [0, -90],
+    [180, -90],
+    [270, -90],
+    [360, -90],
+    [360, 90],
+    [270, 90],
+    [180, 90],
+    [0, 90],
+    [0, -90],
+  ];
+  const lune270Ccw: [number, number][] = [
+    [0, -90],
+    [180, -90],
+    [270, -90],
+    [270, 90],
+    [180, 90],
+    [0, 90],
+    [0, -90],
+  ];
+  const lune210Ccw: [number, number][] = [
+    [0, -90],
+    [180, -90],
+    [210, -90],
+    [210, 90],
+    [180, 90],
+    [0, 90],
+    [0, -90],
+  ];
+  for (const [label, ring, expected] of [
+    ["world360_3seg CCW", world360Seg3Ccw, fullSphere],
+    ["world360_3seg CW", [...world360Seg3Ccw].reverse(), fullSphere],
+    ["lune270 CCW", lune270Ccw, 0.75 * fullSphere],
+    ["lune270 CW", [...lune270Ccw].reverse(), 0.75 * fullSphere],
+    ["lune210 CCW", lune210Ccw, (210 / 360) * fullSphere],
+    ["lune210 CW", [...lune210Ccw].reverse(), (210 / 360) * fullSphere],
+  ] as const) {
+    const got = area(polygon([ring]));
+    t.true(
+      Math.abs(got - expected) / expected < 1e-12,
+      `${label} preserves exact -180 pole-sweep area (got ${got}, expected ${expected})`
+    );
+  }
+
+  const antipodal13Pos = area(
+    polygon([
+      [
+        [0, 13],
+        [180, -13],
+        [190, 0],
+        [0, 13],
+      ],
+    ])
+  );
+  const antipodal13Neg = area(
+    polygon([
+      [
+        [0, 13],
+        [-180, -13],
+        [190, 0],
+        [0, 13],
+      ],
+    ])
+  );
+  t.true(
+    antipodal13Pos > 5e13 &&
+      antipodal13Pos < 6e13 &&
+      Math.abs(antipodal13Pos - antipodal13Neg) / antipodal13Pos < 1e-12,
+    `antipodal [0,13]->[+-180,-13] avoids 2*pi ULP flip (${antipodal13Pos} vs ${antipodal13Neg})`
+  );
+
+  // 9. Round-2 Blocker 2: full-globe outer (enclosesPole=2) with 1-pole CW holes (repro2HoleCw & polyC_CW/polyD_CW)
+  const world360Seg4: [number, number][] = [
+    [0, -90],
+    [90, -90],
+    [180, -90],
+    [270, -90],
+    [360, -90],
+    [360, 90],
+    [270, 90],
+    [180, 90],
+    [90, 90],
+    [0, 90],
+    [0, -90],
+  ];
+  const world180Seg4: [number, number][] = [
+    [-180, -90],
+    [-90, -90],
+    [0, -90],
+    [90, -90],
+    [180, -90],
+    [180, 90],
+    [90, 90],
+    [0, 90],
+    [-90, 90],
+    [-180, 90],
+    [-180, -90],
+  ];
+  const expectedWorldMinusRepro2Hole = fullSphere - 3042731992529.6;
+  const expectedWorldMinusPolyC = fullSphere - expectedC;
+  const polyCCw: [number, number][] = [
+    [0, 90],
+    [20, -60],
+    [-150, -60],
+    [180, -60],
+    [0, 90],
+  ];
+  const polyDCw: [number, number][] = [
+    [0, 90],
+    [20, -60],
+    [-150, -60],
+    [-180, -60],
+    [0, 90],
+  ];
+  const repro2NHoleCw: [number, number][] = [
+    [0, 90],
+    [0.5, -80],
+    [120, -80],
+    [-120, -80],
+    [-0.5, -80],
+    [0, 90],
+  ];
+  for (const [label, outer, hole, expected] of [
+    [
+      "world360_4seg + repro2HoleCw",
+      world360Seg4,
+      repro2HoleCw,
+      expectedWorldMinusRepro2Hole,
+    ],
+    [
+      "world180_4seg + repro2HoleCw",
+      world180Seg4,
+      repro2HoleCw,
+      expectedWorldMinusRepro2Hole,
+    ],
+    [
+      "world360_4seg + repro2NHoleCw",
+      world360Seg4,
+      repro2NHoleCw,
+      expectedWorldMinusRepro2Hole,
+    ],
+    [
+      "world360_4seg + polyC_CW",
+      world360Seg4,
+      polyCCw,
+      expectedWorldMinusPolyC,
+    ],
+    [
+      "world360_4seg + polyD_CW",
+      world360Seg4,
+      polyDCw,
+      expectedWorldMinusPolyC,
+    ],
+  ] as const) {
+    const got = area(polygon([outer, hole]));
+    t.true(
+      Math.abs(got - expected) / expected < 1e-9,
+      `${label} preserves exact full-globe minus 1-pole CW hole area (got ${got}, expected ${expected})`
+    );
+  }
+
+  t.end();
+});

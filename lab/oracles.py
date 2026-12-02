@@ -4398,17 +4398,313 @@ def evaluate_destination(payload: dict[str, Any], turf_res: TurfResult) -> EvalR
     return EvalResult(Verdict.PASS, "Match", metrics=metrics)
 
 
-def _geodesic_ring_area(geod: Geodesic, ring: list[list[float]]) -> float:
-    # Exclude closing duplicate vertex (supports 2D and 3D positions)
-    pts = (
-        ring[:-1]
-        if len(ring) > 1 and ring[0][0] == ring[-1][0] and ring[0][1] == ring[-1][1]
-        else ring
-    )
+_OPP_MERIDIAN_EPS = 1e-12
+
+
+def _sphere_eriksson_total(pts: list[list[float]], flip: int) -> float:
+    """Exact spherical excess anchored at pole `flip` (+1 north, -1 south), safe at anchor pole and +-180."""
+    m = len(pts)
+    if m < 3:
+        return 0.0
+    terms: list[float] = []
+    for i in range(m):
+        lon1, lat1 = float(pts[i][0]), float(pts[i][1])
+        lon2, lat2 = float(pts[(i + 1) % m][0]), float(pts[(i + 1) % m][1])
+        if flip * lat1 == 90.0 or flip * lat2 == 90.0:
+            continue
+        dlon_deg = _wrap_dlon_deg(lon1, lon2)
+        abs_d = abs(dlon_deg)
+        if abs_d == 180.0:
+            if flip * (lat1 + lat2) < 0.0:
+                terms.append(-2.0 * math.pi if dlon_deg < 0.0 else 2.0 * math.pi)
+            continue
+        if abs_d > 90.0:
+            sin_d = math.copysign(math.sin(math.radians(180.0 - abs_d)), dlon_deg)
+        else:
+            sin_d = math.sin(math.radians(dlon_deg))
+        cos_d = 0.0 if abs_d == 90.0 else math.cos(math.radians(dlon_deg))
+        c1 = math.radians(90.0 - flip * lat1) * 0.5
+        c2 = math.radians(90.0 - flip * lat2) * 0.5
+        s1, k1 = math.sin(c1), math.cos(c1)
+        s2, k2 = math.sin(c2), math.cos(c2)
+        s12 = s1 * s2
+        terms.append(2.0 * math.atan2(s12 * sin_d, k1 * k2 + s12 * cos_d))
+    return math.fsum(terms)
+
+
+def _to_unit_sphere_vec(lon: float, lat: float) -> tuple[float, float, float]:
+    if lat == 90.0:
+        return (0.0, 0.0, 1.0)
+    if lat == -90.0:
+        return (0.0, 0.0, -1.0)
+    w = ((lon + 180.0) % 360.0) - 180.0
+    if w == -180.0:
+        w = 180.0
+    phi = math.radians(lat)
+    cph = math.cos(phi)
+    sph = math.sin(phi)
+    if w == 0.0:
+        return (cph, 0.0, sph)
+    if w == 180.0:
+        return (-cph, 0.0, sph)
+    if w == 90.0:
+        return (0.0, cph, sph)
+    if w == -90.0:
+        return (0.0, -cph, sph)
+    lam = math.radians(w)
+    return (cph * math.cos(lam), cph * math.sin(lam), sph)
+
+
+def _sphere_gauss_bonnet_solid(pts: list[list[float]]) -> float:
+    """Coordinate-free Gauss-Bonnet left-hand solid angle in [0, 4*pi) for both-poles rings."""
+    vecs: list[tuple[float, float, float]] = []
+    for pos in pts:
+        v = _to_unit_sphere_vec(float(pos[0]), float(pos[1]))
+        if vecs:
+            dx = v[0] - vecs[-1][0]
+            dy = v[1] - vecs[-1][1]
+            dz = v[2] - vecs[-1][2]
+            if dx * dx + dy * dy + dz * dz <= 1e-30:
+                continue
+        vecs.append(v)
+    if len(vecs) > 1:
+        dx = vecs[0][0] - vecs[-1][0]
+        dy = vecs[0][1] - vecs[-1][1]
+        dz = vecs[0][2] - vecs[-1][2]
+        if dx * dx + dy * dy + dz * dz <= 1e-30:
+            vecs.pop()
+    m = len(vecs)
+    if m < 3:
+        return 0.0
+    normals: list[tuple[float, float, float]] = []
+    for i in range(m):
+        a = vecs[i]
+        b = vecs[(i + 1) % m]
+        cx = a[1] * b[2] - a[2] * b[1]
+        cy = a[2] * b[0] - a[0] * b[2]
+        cz = a[0] * b[1] - a[1] * b[0]
+        cn = math.sqrt(cx * cx + cy * cy + cz * cz)
+        if cn <= 1e-15:
+            return float("nan")
+        normals.append((cx / cn, cy / cn, cz / cn))
+    turns: list[float] = []
+    for i in range(m):
+        np_ = normals[i - 1]
+        nc = normals[i]
+        p = vecs[i]
+        sx = np_[1] * nc[2] - np_[2] * nc[1]
+        sy = np_[2] * nc[0] - np_[0] * nc[2]
+        sz = np_[0] * nc[1] - np_[1] * nc[0]
+        sin_t = sx * p[0] + sy * p[1] + sz * p[2]
+        cos_t = np_[0] * nc[0] + np_[1] * nc[1] + np_[2] * nc[2]
+        turns.append(math.atan2(sin_t, cos_t))
+    return (2.0 * math.pi - math.fsum(turns)) % (4.0 * math.pi)
+
+
+def _analyze_area_ring(ring: list[list[float]], require_4_pts: bool = True) -> dict[str, Any]:
+    """Mirror @turf/area analyzeRing() metadata on geographic rings."""
+    empty: dict[str, Any] = {
+        "valid": False,
+        "pts": [],
+        "all_geo360": False,
+        "all_in_geo_range": False,
+        "has_antimeridian_jump": False,
+        "is_polar": False,
+        "needs_exact_sphere": False,
+        "net_wrapped_lon": 0.0,
+        "hits_north": False,
+        "hits_south": False,
+        "has_north_pole_lon_sweep": False,
+        "has_south_pole_lon_sweep": False,
+        "has_antipodal_edge": False,
+    }
+    if len(ring) < (4 if require_4_pts else 3) or len(ring[0]) < 2 or len(ring[-1]) < 2:
+        return empty
+    is_closed = len(ring) > 1 and ring[0][0] == ring[-1][0] and ring[0][1] == ring[-1][1]
+    pts = ring[:-1] if is_closed else ring
     n = len(pts)
     if n < 3:
-        return 0.0
+        return empty
+    all_geo360 = True
+    all_in_geo_range = True
+    has_antimeridian_jump = False
+    net_wrapped_lon = 0.0
+    unwrapped_lon = float(pts[0][0])
+    min_lon = unwrapped_lon
+    max_lon = unwrapped_lon
+    touches_north = False
+    touches_south = False
+    crosses_north = False
+    crosses_south = False
+    has_antipodal_edge = False
+    has_north_pole_lon_sweep = False
+    has_south_pole_lon_sweep = False
+    for i in range(n):
+        curr = pts[i]
+        nxt = pts[0 if i + 1 == n else i + 1]
+        if len(curr) < 2 or len(nxt) < 2:
+            return empty
+        curr_lon = float(curr[0])
+        curr_lat = float(curr[1])
+        next_lon = float(nxt[0])
+        next_lat = float(nxt[1])
+        if not (
+            math.isfinite(curr_lon)
+            and math.isfinite(curr_lat)
+            and math.isfinite(next_lon)
+            and math.isfinite(next_lat)
+        ):
+            return empty
+        if not all_geo360:
+            continue
+        if (
+            abs(curr_lon) > 360.0
+            or abs(curr_lat) > 90.0
+            or abs(next_lon) > 360.0
+            or abs(next_lat) > 90.0
+        ):
+            all_geo360 = False
+            all_in_geo_range = False
+            continue
+        if abs(curr_lon) > 180.0 or abs(next_lon) > 180.0:
+            all_in_geo_range = False
+        curr_north = curr_lat == 90.0
+        curr_south = curr_lat == -90.0
+        next_north = next_lat == 90.0
+        next_south = next_lat == -90.0
+        if curr_north:
+            touches_north = True
+        if curr_south:
+            touches_south = True
+        raw_delta = next_lon - curr_lon
+        delta = _wrap_dlon_deg(curr_lon, next_lon)
+        if delta != raw_delta:
+            has_antimeridian_jump = True
+        if curr_north and next_north and delta != 0.0:
+            has_north_pole_lon_sweep = True
+        if curr_south and next_south and delta != 0.0:
+            has_south_pole_lon_sweep = True
+        if (
+            not curr_north
+            and not curr_south
+            and not next_north
+            and not next_south
+            and abs(abs(delta) - 180.0) <= _OPP_MERIDIAN_EPS
+        ):
+            lat_sum = curr_lat + next_lat
+            if lat_sum > 0.0:
+                crosses_north = True
+            elif lat_sum < 0.0:
+                crosses_south = True
+            else:
+                has_antipodal_edge = True
+        net_wrapped_lon += delta
+        if i + 1 < n:
+            unwrapped_lon = _step_unwrapped_lon(unwrapped_lon, next_lon)
+            if unwrapped_lon < min_lon:
+                min_lon = unwrapped_lon
+            if unwrapped_lon > max_lon:
+                max_lon = unwrapped_lon
+
+    hits_north = all_geo360 and (touches_north or crosses_north)
+    hits_south = all_geo360 and (touches_south or crosses_south)
+    hits_any_pole = hits_north or hits_south
+    is_polar = (
+        all_geo360
+        and not hits_any_pole
+        and not has_antipodal_edge
+        and abs(net_wrapped_lon) > 180.0
+    )
+    crosses_antimeridian = all_geo360 and (
+        (min_lon < 180.0 < max_lon)
+        or (min_lon < -180.0 < max_lon)
+        or (max_lon - min_lon > 180.0)
+        or (not all_in_geo_range and has_antimeridian_jump)
+    )
+    needs_exact_sphere = (
+        is_polar
+        or crosses_antimeridian
+        or (hits_any_pole and not has_antipodal_edge)
+    )
+    return {
+        "valid": True,
+        "pts": pts,
+        "all_geo360": all_geo360,
+        "all_in_geo_range": all_in_geo_range,
+        "has_antimeridian_jump": has_antimeridian_jump,
+        "is_polar": is_polar,
+        "needs_exact_sphere": needs_exact_sphere,
+        "net_wrapped_lon": net_wrapped_lon,
+        "hits_north": hits_north,
+        "hits_south": hits_south,
+        "has_north_pole_lon_sweep": has_north_pole_lon_sweep,
+        "has_south_pole_lon_sweep": has_south_pole_lon_sweep,
+        "has_antipodal_edge": has_antipodal_edge,
+    }
+
+
+def _geodesic_ring_outer_info(geod: Geodesic, ring: list[list[float]]) -> tuple[float, int]:
+    """Return (area_m2, encloses_pole) for an outer ring (+1 N, -1 S, 0 none, 2 full globe)."""
+    meta = _analyze_area_ring(ring, require_4_pts=False)
+    if not meta["valid"]:
+        return 0.0, 0
+    pts: list[list[float]] = meta["pts"]
+    n = len(pts)
+    r2 = TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M
+    two_pi = 2.0 * math.pi
+    four_pi = 4.0 * math.pi
+
+    if meta["hits_north"] and meta["hits_south"]:
+        if meta["has_south_pole_lon_sweep"] or meta["has_north_pole_lon_sweep"]:
+            flip = 1 if meta["has_south_pole_lon_sweep"] else -1
+            solid = min(abs(_sphere_eriksson_total(pts, flip)), four_pi)
+            encloses_pole = 2 if solid > four_pi - 1e-6 else 0
+            if geod is GEO_SPHERE:
+                return solid * r2, encloses_pole
+            acc = Accumulator()
+            for i in range(n):
+                p1 = pts[i]
+                p2 = pts[(i + 1) % n]
+                res = geod.Inverse(
+                    float(p1[1]), float(p1[0]), float(p2[1]), float(p2[0]), Geodesic.AREA
+                )
+                acc.Add(res["S12"])
+            area0 = float(geod.Polygon(False).area0)
+            return min(abs(float(acc.Sum())), area0), encloses_pole
+        if geod is GEO_SPHERE:
+            gb = _sphere_gauss_bonnet_solid(pts)
+            if math.isfinite(gb):
+                return min(gb, four_pi - gb) * r2, 0
+        poly = geod.Polygon(False)
+        for pos in pts:
+            poly.AddPoint(float(pos[1]), float(pos[0]))
+        _, _, area_signed = poly.Compute(False, True)
+        return abs(float(area_signed)), 0
+
+    if meta["hits_north"] != meta["hits_south"]:
+        flip = 1 if meta["hits_north"] else -1
+        e = _sphere_eriksson_total(pts, flip)
+        abs_e = min(abs(e), four_pi)
+        if abs_e > two_pi and flip * e < 0.0:
+            solid = four_pi - abs_e
+            encloses_pole = -flip
+        else:
+            solid = abs_e
+            encloses_pole = 0
+        if geod is GEO_SPHERE:
+            return solid * r2, encloses_pole
+        poly = geod.Polygon(False)
+        for pos in pts:
+            poly.AddPoint(float(pos[1]), float(pos[0]))
+        _, _, area_signed = poly.Compute(False, True)
+        area0 = float(poly.area0)
+        area_val = (area0 - abs(float(area_signed))) if solid > two_pi else abs(float(area_signed))
+        return area_val, encloses_pole
+
     if not _ring_is_polar_enclosing([*pts, pts[0]]):
+        if meta["has_antipodal_edge"] and geod is GEO_SPHERE:
+            flip = -1 if sum(float(p[1]) for p in pts) < 0.0 else 1
+            return min(abs(_sphere_eriksson_total(pts, flip)), four_pi) * r2, 0
         # Non-polar rings avoid both poles; summing signed S12 via Stokes' theorem on
         # E \ {N, S} preserves exact area in [0, area0] without folding > 2*pi to complement.
         acc = Accumulator()
@@ -4420,20 +4716,53 @@ def _geodesic_ring_area(geod: Geodesic, ring: list[list[float]]) -> float:
             )
             acc.Add(res["S12"])
         area0 = float(geod.Polygon(False).area0)
-        return min(abs(float(acc.Sum())), area0)
+        return min(abs(float(acc.Sum())), area0), 0
     if geod is GEO_SPHERE:
-        net = sum(
-            _wrap_dlon_deg(float(pts[i][0]), float(pts[(i + 1) % n][0]))
-            for i in range(n)
-        )
+        net = float(meta["net_wrapped_lon"])
         area_north = abs(_sphere_polar_cap_area(pts, net, south=False))
         area_south = abs(_sphere_polar_cap_area(pts, net, south=True))
-        return min(area_north, area_south)
+        return min(area_north, area_south), (1 if area_north <= area_south else -1)
     poly = geod.Polygon(False)
     for pos in pts:
         poly.AddPoint(float(pos[1]), float(pos[0]))
     _, _, area_signed = poly.Compute(False, True)
-    return abs(float(area_signed))
+    return abs(float(area_signed)), 0
+
+
+def _geodesic_ring_hole_area(
+    geod: Geodesic, ring: list[list[float]], outer_encloses_pole: int
+) -> float:
+    meta = _analyze_area_ring(ring, require_4_pts=False)
+    if not meta["valid"]:
+        return 0.0
+    if meta["hits_north"] != meta["hits_south"]:
+        pts: list[list[float]] = meta["pts"]
+        flip = 1 if meta["hits_north"] else -1
+        four_pi = 4.0 * math.pi
+        two_pi = 2.0 * math.pi
+        e = _sphere_eriksson_total(pts, flip)
+        abs_e = min(abs(e), four_pi)
+        opp_pole = -flip
+        if abs_e > two_pi and (
+            outer_encloses_pole == opp_pole
+            or (outer_encloses_pole == 2 and flip * e > 0.0)
+        ):
+            solid = four_pi - abs_e
+        else:
+            solid = abs_e
+        if geod is GEO_SPHERE:
+            return solid * (TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M)
+        poly = geod.Polygon(False)
+        for pos in pts:
+            poly.AddPoint(float(pos[1]), float(pos[0]))
+        _, _, area_signed = poly.Compute(False, True)
+        area0 = float(poly.area0)
+        return (area0 - abs(float(area_signed))) if solid > two_pi else abs(float(area_signed))
+    return _geodesic_ring_outer_info(geod, ring)[0]
+
+
+def _geodesic_ring_area(geod: Geodesic, ring: list[list[float]]) -> float:
+    return _geodesic_ring_outer_info(geod, ring)[0]
 
 
 def _polar_ring_pts_net(ring: list[list[float]]) -> tuple[list[list[float]], float]:
@@ -4458,18 +4787,7 @@ def _sphere_polar_cap_solid(
     m = len(pts)
     if m < 3:
         return 0.0
-    terms: list[float] = []
-    for i in range(m):
-        lon1, lat1 = float(pts[i][0]), float(pts[i][1])
-        lon2, lat2 = float(pts[(i + 1) % m][0]), float(pts[(i + 1) % m][1])
-        dlon = math.radians(_wrap_dlon_deg(lon1, lon2))
-        c1 = math.radians(90.0 + lat1 if south else 90.0 - lat1) * 0.5
-        c2 = math.radians(90.0 + lat2 if south else 90.0 - lat2) * 0.5
-        s1, k1 = math.sin(c1), math.cos(c1)
-        s2, k2 = math.sin(c2), math.cos(c2)
-        s12 = s1 * s2
-        terms.append(2.0 * math.atan2(s12 * math.sin(dlon), k1 * k2 + s12 * math.cos(dlon)))
-    excess = math.fsum(terms)
+    excess = _sphere_eriksson_total(pts, -1 if south else 1)
     if net < 0.0:
         excess = -excess
     return excess
@@ -4603,10 +4921,23 @@ def _geodesic_polygon_area(geod: Geodesic, rings: list[list[list[float]]]) -> fl
                         geod, polar_holes[0]
                     ) - _geodesic_ring_eq_excess_area(geod, outer)
             base = diff_north if outer_net > 0.0 else -diff_north
-            return base - sum(_geodesic_ring_area(geod, h) for h in non_polar_holes)
-    total = _geodesic_ring_area(geod, outer)
+            return base - sum(_geodesic_ring_hole_area(geod, h, 0) for h in non_polar_holes)
+        outer_area, outer_pole = _geodesic_ring_outer_info(geod, outer)
+        if not polar_holes:
+            outer_pts, outer_net = _polar_ring_pts_net(outer)
+            outer_north_sr = _sphere_polar_cap_solid(outer_pts, outer_net, south=False)
+            outer_pole = 1 if outer_north_sr <= 2.0 * math.pi else -1
+        else:
+            outer_pole = 0
+        total = outer_area
+        for hole in polar_holes:
+            total -= _geodesic_ring_area(geod, hole)
+        for hole in non_polar_holes:
+            total -= _geodesic_ring_hole_area(geod, hole, outer_pole)
+        return total
+    total, outer_encloses_pole = _geodesic_ring_outer_info(geod, outer)
     for hole in holes:
-        total -= _geodesic_ring_area(geod, hole)
+        total -= _geodesic_ring_hole_area(geod, hole, outer_encloses_pole)
     return total
 
 
@@ -4645,28 +4976,30 @@ def _wrap_dlon_deg(lon1: float, lon2: float) -> float:
     return 180.0 if wrapped == -180.0 and d > 0.0 else wrapped
 
 
+def _step_unwrapped_lon(prev_unwrapped: float, next_lon: float) -> float:
+    """Advance unwrapped longitude to exact next_lon + 360*k (avoids 1-ULP drift across +-180)."""
+    step = _wrap_dlon_deg(prev_unwrapped, next_lon)
+    cycles = round((prev_unwrapped + step - next_lon) / 360.0)
+    return next_lon if cycles == 0 else next_lon + 360.0 * cycles
+
+
 def _ring_is_polar_enclosing(ring: list[list[float]]) -> bool:
-    """True if a geographic ring (|lon| <= 360, |lat| <= 90) wraps +-360 deg around a pole."""
-    if len(ring) < 4:
-        return False
-    is_closed = (
-        len(ring[0]) >= 2
-        and len(ring[-1]) >= 2
-        and ring[0][0] == ring[-1][0]
-        and ring[0][1] == ring[-1][1]
+    """True if a geographic ring strictly encloses a pole (+-360 deg without touching/crossing poles)."""
+    meta = _analyze_area_ring(ring, require_4_pts=True)
+    return bool(
+        meta["valid"]
+        and meta["is_polar"]
+        and abs(abs(float(meta["net_wrapped_lon"])) - 360.0) <= 1.0
     )
-    pts = ring[:-1] if is_closed else ring
-    m = len(pts)
-    if m < 3:
-        return False
-    for p in pts:
-        if len(p) < 2:
-            return False
-        lon, lat = float(p[0]), float(p[1])
-        if not (math.isfinite(lon) and math.isfinite(lat)) or abs(lon) > 360.0 or abs(lat) > 90.0:
-            return False
-    net = sum(_wrap_dlon_deg(float(pts[i][0]), float(pts[(i + 1) % m][0])) for i in range(m))
-    return abs(abs(net) - 360.0) <= 1.0
+
+
+def _ring_hits_pole_non_antipodal(ring: list[list[float]]) -> bool:
+    meta = _analyze_area_ring(_close_ring_if_open(ring), require_4_pts=True)
+    return bool(
+        meta["valid"]
+        and (meta["hits_north"] or meta["hits_south"])
+        and not meta["has_antipodal_edge"]
+    )
 
 
 def _geom_has_polar_ring(geom: dict[str, Any] | None) -> bool:
@@ -4686,13 +5019,30 @@ def _geom_has_polar_ring(geom: dict[str, Any] | None) -> bool:
     return False
 
 
+def _geom_has_pole_hit_ring(geom: dict[str, Any] | None) -> bool:
+    if not isinstance(geom, dict):
+        return False
+    t = geom.get("type")
+    if t == "FeatureCollection":
+        return any(_geom_has_pole_hit_ring(f) for f in geom.get("features", []))
+    if t == "Feature":
+        return _geom_has_pole_hit_ring(geom.get("geometry"))
+    if t == "GeometryCollection":
+        return any(_geom_has_pole_hit_ring(g) for g in geom.get("geometries", []))
+    if t == "Polygon":
+        return any(_ring_hits_pole_non_antipodal(r) for r in geom.get("coordinates", []))
+    if t == "MultiPolygon":
+        return any(_ring_hits_pole_non_antipodal(r) for p in geom.get("coordinates", []) for r in p)
+    return False
+
+
 def _unwrap_ring_continuous(ring: list[list[float]]) -> list[list[float]]:
     if not ring:
         return ring
     cur_lon = float(ring[0][0])
     out: list[list[float]] = [[cur_lon, float(ring[0][1]), *ring[0][2:]]]
     for i in range(1, len(ring)):
-        cur_lon += _wrap_dlon_deg(float(ring[i - 1][0]), float(ring[i][0]))
+        cur_lon = _step_unwrapped_lon(cur_lon, float(ring[i][0]))
         out.append([cur_lon, float(ring[i][1]), *ring[i][2:]])
     return out
 
@@ -4798,19 +5148,23 @@ def _validate_area_input(geom: dict[str, Any], max_lon_jump: float) -> tuple[boo
                 return False
         return True
 
+    if _geom_has_polar_ring(geom) or _geom_has_pole_hit_ring(geom):
+        polys = (
+            [geom["coordinates"]]
+            if geom.get("type") == "Polygon"
+            else (geom.get("coordinates", []) if geom.get("type") == "MultiPolygon" else [])
+        )
+        for rings in polys:
+            if any(
+                all(float(p[1]) >= 90.0 for p in r) or all(float(p[1]) <= -90.0 for p in r)
+                for r in rings
+            ):
+                return False, "Degenerate ring collapsed at exact geographic pole"
+        if not holes_fit_spherical(geom):
+            return False, "Polar polygon hole area exceeds outer ring area"
+        return True, ""
+
     if max_lon_jump > 180.0 or _geom_has_extended_lon(geom):
-        if _geom_has_polar_ring(geom):
-            polys = (
-                [geom["coordinates"]]
-                if geom.get("type") == "Polygon"
-                else geom.get("coordinates", [])
-            )
-            for rings in polys:
-                if any(all(abs(float(p[1])) >= 90.0 for p in r) for r in rings):
-                    return False, "Degenerate ring collapsed at exact geographic pole"
-            if not holes_fit_spherical(geom):
-                return False, "Polar polygon hole area exceeds outer ring area"
-            return True, ""
         # Non-polar antimeridian or [0, 360] crossing polygon: unwrap continuously for planar check
         try:
             unwrapped = to_shapely(_unwrap_geom_continuous(geom))
@@ -4865,20 +5219,19 @@ def _chamberlain_duquette_ring_area(ring: list[list[float]]) -> float:
     factor = (TURF_EARTH_RADIUS_M * TURF_EARTH_RADIUS_M) / 2.0
     d2r = math.pi / 180.0
     lons = [float(ring[i][0]) for i in range(n)]
-    all_in_geo_range = all(
-        abs(lons[i]) <= 180.0 and abs(float(ring[i][1])) <= 90.0 for i in range(n)
-    )
-    net_lon = sum(_wrap_dlon_deg(lons[i], lons[(i + 1) % n]) for i in range(n))
-    is_polar = abs(abs(net_lon) - 360.0) <= 1.0
+    meta = _analyze_area_ring(ring, require_4_pts=False)
     if (
-        all_in_geo_range
-        and not is_polar
-        and any(abs(lons[(i + 1) % n] - lons[i]) > 180.0 for i in range(n))
+        meta["valid"]
+        and meta["all_in_geo_range"]
+        and not meta["is_polar"]
+        and meta["has_antimeridian_jump"]
     ):
         unwrapped = [lons[0]]
         for i in range(1, n):
-            unwrapped.append(unwrapped[-1] + _wrap_dlon_deg(lons[i - 1], lons[i]))
-        lons = unwrapped
+            unwrapped.append(_step_unwrapped_lon(unwrapped[-1], lons[i]))
+        close_lon = _step_unwrapped_lon(unwrapped[-1], lons[0])
+        if abs(close_lon - unwrapped[0]) < 1.0:
+            lons = unwrapped
     total = 0.0
     for i in range(n):
         lo = lons[i] * d2r
@@ -4916,64 +5269,8 @@ def _chamberlain_duquette_geom_area(geom: dict[str, Any] | None) -> float:
 
 def _turf_ring_needs_exact_sphere(ring: list[list[float]]) -> bool:
     """Mirror @turf/area analyzeRing().needsExactSphere predicate exactly."""
-    if len(ring) < 4 or len(ring[0]) < 2 or len(ring[-1]) < 2:
-        return False
-    is_closed = ring[0][0] == ring[-1][0] and ring[0][1] == ring[-1][1]
-    n = len(ring) - 1 if is_closed else len(ring)
-    if n < 3:
-        return False
-    all_geo360 = True
-    all_in_geo_range = True
-    has_antimeridian_jump = False
-    net_wrapped_lon = 0.0
-    unwrapped_lon = float(ring[0][0])
-    min_lon = unwrapped_lon
-    max_lon = unwrapped_lon
-    for i in range(n):
-        curr = ring[i]
-        nxt = ring[0 if i + 1 == n else i + 1]
-        if len(curr) < 2 or len(nxt) < 2:
-            return False
-        curr_lon = float(curr[0])
-        curr_lat = float(curr[1])
-        next_lon = float(nxt[0])
-        next_lat = float(nxt[1])
-        if not (
-            math.isfinite(curr_lon)
-            and math.isfinite(curr_lat)
-            and math.isfinite(next_lon)
-            and math.isfinite(next_lat)
-        ):
-            return False
-        if not all_geo360:
-            continue
-        if abs(curr_lon) > 360.0 or abs(curr_lat) > 90.0 or abs(next_lon) > 360.0:
-            all_geo360 = False
-            all_in_geo_range = False
-            continue
-        if abs(curr_lon) > 180.0 or abs(next_lon) > 180.0:
-            all_in_geo_range = False
-        raw_delta = next_lon - curr_lon
-        delta = _wrap_dlon_deg(curr_lon, next_lon)
-        if delta != raw_delta:
-            has_antimeridian_jump = True
-        net_wrapped_lon += delta
-        if i + 1 < n:
-            unwrapped_lon += delta
-            if unwrapped_lon < min_lon:
-                min_lon = unwrapped_lon
-            if unwrapped_lon > max_lon:
-                max_lon = unwrapped_lon
-    if not all_geo360:
-        return False
-    is_polar = abs(net_wrapped_lon) > 180.0
-    crosses_antimeridian = (
-        (min_lon < 180.0 < max_lon)
-        or (min_lon < -180.0 < max_lon)
-        or (max_lon - min_lon > 180.0)
-        or (not all_in_geo_range and has_antimeridian_jump)
-    )
-    return is_polar or crosses_antimeridian
+    meta = _analyze_area_ring(ring, require_4_pts=True)
+    return bool(meta["valid"] and meta["needs_exact_sphere"])
 
 
 def _turf_ring_valid_and_geo360(ring: list[list[float]]) -> tuple[bool, bool]:
@@ -5139,11 +5436,10 @@ def evaluate_area(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
         "max_lon_jump_deg": max_lon_jump,
     }
 
-    # Only bypass Chamberlain-Duquette check when Turf matches exact spherical excess within tight
+    # Only bypass hybrid check when Turf matches exact spherical excess within tight
     # numerical precision (1e-9 for >= 1 m^2, 1e-7 for sub-m^2 IEEE-754 cancellation) so dropped
     # small holes (e.g. 4e-6) and tiny positive polygons returning 0.0 are always caught.
     sphere_bypass_tol = 1e-9 if sphere_area >= 1.0 else 1e-7
-    cd_rel_tol = 1e-9 if abs(cd_area) >= 1.0 else 1e-7
     hybrid_rel_tol = 1e-9 if abs(hybrid_area) >= 1.0 else 1e-7
 
     if max_lon_jump > 180.0 and rel_err_sphere > 0.01 and rel_err_hybrid > hybrid_rel_tol:
@@ -5163,24 +5459,23 @@ def evaluate_area(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult:
         )
 
     if rel_err_sphere > sphere_bypass_tol:
-        # Track 1: Must match Chamberlain-Duquette (2007) or per-polygon exact/CD hybrid reference
-        if rel_err_cd > cd_rel_tol and rel_err_hybrid > hybrid_rel_tol:
+        # Track 1: Must match per-polygon exact/CD hybrid reference (do not excuse CD fallback on exact-sphere polygons)
+        if rel_err_hybrid > hybrid_rel_tol:
             return EvalResult(
                 verdict=Verdict.SUSPECTED_TURF_BUG,
                 summary=(
                     f"Turf area disagrees with both exact sphere (rel_err={rel_err_sphere:.3e}) "
-                    f"and Chamberlain-Duquette/hybrid reference (turf={turf_area:.6e}, "
-                    f"cd_ref={cd_area:.6e}, hybrid_ref={hybrid_area:.6e})"
+                    f"and hybrid reference (turf={turf_area:.6e}, "
+                    f"hybrid_ref={hybrid_area:.6e}, cd_ref={cd_area:.6e})"
                 ),
                 metrics=metrics,
             )
-        # Track 2: Exact Chamberlain-Duquette/hybrid match with notable (>1%) spherical truncation error
+        # Track 2: Exact hybrid (Chamberlain-Duquette) match with notable (>1%) spherical truncation error
         if rel_err_sphere > 0.01:
-            ref_err = min(rel_err_cd, rel_err_hybrid)
             return EvalResult(
                 verdict=Verdict.EXPECTED_MODEL_DIFF,
                 summary=(
-                    f"Matches Chamberlain-Duquette formula (err={ref_err:.1e}), but formula "
+                    f"Matches Chamberlain-Duquette formula (err={rel_err_hybrid:.1e}), but formula "
                     f"truncation error vs exact sphere is {rel_err_sphere * 100:.2f}% "
                     f"(turf={turf_area:.3e}, sphere={sphere_area:.3e})"
                 ),

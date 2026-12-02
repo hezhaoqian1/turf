@@ -84,6 +84,10 @@ interface RingMeta {
   isPolar: boolean;
   needsExactSphere: boolean;
   netWrappedLon: number;
+  hitsNorth: boolean;
+  hitsSouth: boolean;
+  hasNorthPoleLonSweep: boolean;
+  hasSouthPoleLonSweep: boolean;
 }
 
 function validatePositionFinite(pos: Position | undefined): boolean {
@@ -105,33 +109,32 @@ function validatePositionFinite(pos: Position | undefined): boolean {
   return typeof pos[0] === "number" && typeof pos[1] === "number";
 }
 
+function emptyRingMeta(coords: Position[]): RingMeta {
+  return {
+    coords,
+    n: 0,
+    allGeo360: false,
+    allInGeoRange: false,
+    hasAntimeridianJump: false,
+    isPolar: false,
+    needsExactSphere: false,
+    netWrappedLon: 0,
+    hitsNorth: false,
+    hitsSouth: false,
+    hasNorthPoleLonSweep: false,
+    hasSouthPoleLonSweep: false,
+  };
+}
+
 function analyzeRing(coords: Position[]): RingMeta {
   if (!Array.isArray(coords) || coords.length === 0) {
-    return {
-      coords,
-      n: 0,
-      allGeo360: false,
-      allInGeoRange: false,
-      hasAntimeridianJump: false,
-      isPolar: false,
-      needsExactSphere: false,
-      netWrappedLon: 0,
-    };
+    return emptyRingMeta(coords);
   }
   if (coords.length < 4) {
     for (let i = 0; i < coords.length; i++) {
       validatePositionFinite(coords[i]);
     }
-    return {
-      coords,
-      n: 0,
-      allGeo360: false,
-      allInGeoRange: false,
-      hasAntimeridianJump: false,
-      isPolar: false,
-      needsExactSphere: false,
-      netWrappedLon: 0,
-    };
+    return emptyRingMeta(coords);
   }
   const last = coords.length - 1;
   let allValidPos =
@@ -149,6 +152,13 @@ function analyzeRing(coords: Position[]): RingMeta {
   let unwrappedLon = allValidPos ? coords[0][0] : 0;
   let minLon = unwrappedLon;
   let maxLon = unwrappedLon;
+  let touchesNorthPole = false;
+  let touchesSouthPole = false;
+  let crossesNorthPole = false;
+  let crossesSouthPole = false;
+  let hasAntipodalEdge = false;
+  let hasNorthPoleLonSweep = false;
+  let hasSouthPoleLonSweep = false;
 
   for (let i = 0; i < n; i++) {
     const curr = coords[i];
@@ -176,7 +186,8 @@ function analyzeRing(coords: Position[]): RingMeta {
       continue;
     }
     const nextLon = next[0];
-    if (Math.abs(nextLon) > 360) {
+    const nextLat = next[1];
+    if (Math.abs(nextLon) > 360 || Math.abs(nextLat) > 90) {
       allGeo360 = false;
       allInGeoRange = false;
       continue;
@@ -185,33 +196,61 @@ function analyzeRing(coords: Position[]): RingMeta {
       allInGeoRange = false;
     }
 
+    const currNorth = currLat === 90;
+    const currSouth = currLat === -90;
+    const nextNorth = nextLat === 90;
+    const nextSouth = nextLat === -90;
+    if (currNorth) touchesNorthPole = true;
+    if (currSouth) touchesSouthPole = true;
+
     const rawDelta = nextLon - currLon;
     const delta = wrapLonDeltaDeg(rawDelta);
     if (delta !== rawDelta) {
       hasAntimeridianJump = true;
     }
+    if (currNorth && nextNorth && delta !== 0) {
+      hasNorthPoleLonSweep = true;
+    }
+    if (currSouth && nextSouth && delta !== 0) {
+      hasSouthPoleLonSweep = true;
+    }
+    if (
+      !currNorth &&
+      !currSouth &&
+      !nextNorth &&
+      !nextSouth &&
+      Math.abs(Math.abs(delta) - 180) <= OPP_MERIDIAN_EPS
+    ) {
+      const latSum = currLat + nextLat;
+      if (latSum > 0) {
+        crossesNorthPole = true;
+      } else if (latSum < 0) {
+        crossesSouthPole = true;
+      } else {
+        hasAntipodalEdge = true;
+      }
+    }
+
     netWrappedLon += delta;
     if (i + 1 < n) {
-      unwrappedLon += delta;
+      unwrappedLon = stepUnwrappedLon(unwrappedLon, nextLon);
       if (unwrappedLon < minLon) minLon = unwrappedLon;
       if (unwrappedLon > maxLon) maxLon = unwrappedLon;
     }
   }
 
   if (!allValidPos) {
-    return {
-      coords,
-      n: 0,
-      allGeo360: false,
-      allInGeoRange: false,
-      hasAntimeridianJump: false,
-      isPolar: false,
-      needsExactSphere: false,
-      netWrappedLon: 0,
-    };
+    return emptyRingMeta(coords);
   }
 
-  const isPolar = allGeo360 && Math.abs(netWrappedLon) > 180;
+  const hitsNorth = allGeo360 && (touchesNorthPole || crossesNorthPole);
+  const hitsSouth = allGeo360 && (touchesSouthPole || crossesSouthPole);
+  const hitsAnyPole = hitsNorth || hitsSouth;
+  const isPolar =
+    allGeo360 &&
+    !hitsAnyPole &&
+    !hasAntipodalEdge &&
+    Math.abs(netWrappedLon) > 180;
   const crossesAntimeridian =
     allGeo360 &&
     ((minLon < 180 && maxLon > 180) ||
@@ -226,8 +265,13 @@ function analyzeRing(coords: Position[]): RingMeta {
     allInGeoRange,
     hasAntimeridianJump,
     isPolar,
-    needsExactSphere: isPolar || crossesAntimeridian,
+    needsExactSphere:
+      isPolar || crossesAntimeridian || (hitsAnyPole && !hasAntipodalEdge),
     netWrappedLon,
+    hitsNorth,
+    hitsSouth,
+    hasNorthPoleLonSweep,
+    hasSouthPoleLonSweep,
   };
 }
 
@@ -264,13 +308,14 @@ function polygonArea(coords: Position[][]): number {
   }
 
   if (!outer.isPolar) {
-    let total = nonPolarSphereSolidAngle(outer.coords, outer.n);
+    const outerInfo = outerNonPolarSolidInfo(outer);
+    let total = outerInfo.solid;
     for (let i = 1; i < rings.length; i++) {
       const hole = rings[i];
       if (hole.n === 0) continue;
       total -= hole.isPolar
         ? polarCapInfo(hole.coords, hole.n, hole.netWrappedLon).cap
-        : nonPolarSphereSolidAngle(hole.coords, hole.n);
+        : holeNonPolarSolidAngle(hole, outerInfo.enclosesPole);
     }
     return total <= 0 ? 0 : total * SPHERE_RADIUS_SQ;
   }
@@ -279,13 +324,13 @@ function polygonArea(coords: Position[][]): number {
   let polarHoleCount = 0;
   let singlePolarHole: PolarCapInfo | null = null;
   let polarHolesSolid = 0;
-  let nonPolarHolesSolid = 0;
+  const nonPolarHoles: RingMeta[] = [];
 
   for (let i = 1; i < rings.length; i++) {
     const hole = rings[i];
     if (hole.n === 0) continue;
     if (!hole.isPolar) {
-      nonPolarHolesSolid += nonPolarSphereSolidAngle(hole.coords, hole.n);
+      nonPolarHoles.push(hole);
       continue;
     }
     const holeCap = polarCapInfo(hole.coords, hole.n, hole.netWrappedLon);
@@ -294,6 +339,16 @@ function polygonArea(coords: Position[][]): number {
       singlePolarHole = holeCap;
     }
     polarHolesSolid += holeCap.cap;
+  }
+
+  const outerEnclosesPole: 1 | -1 | 0 =
+    polarHoleCount === 0 ? outerCap.nearPole : 0;
+  let nonPolarHolesSolid = 0;
+  for (let i = 0; i < nonPolarHoles.length; i++) {
+    nonPolarHolesSolid += holeNonPolarSolidAngle(
+      nonPolarHoles[i],
+      outerEnclosesPole
+    );
   }
 
   let bandSolid: number;
@@ -358,6 +413,7 @@ const PI_OVER_180 = Math.PI / 180;
 const TWO_PI = 2 * Math.PI;
 const FOUR_PI = 4 * Math.PI;
 const SPHERE_RADIUS_SQ = earthRadius * earthRadius;
+const OPP_MERIDIAN_EPS = 1e-12;
 
 interface PolarCapInfo {
   north: number;
@@ -366,6 +422,11 @@ interface PolarCapInfo {
   cap: number;
   nearPole: 1 | -1;
   netWrappedLon: number;
+}
+
+interface NonPolarSolidInfo {
+  solid: number;
+  enclosesPole: 1 | -1 | 0 | 2;
 }
 
 // Shortest signed longitude delta in [-180, 180], preserving +-180 edge signs.
@@ -386,6 +447,13 @@ function wrapLonDeltaDeg(rawDelta: number): number {
   return wrapped === -180 && rawDelta > 0 ? 180 : wrapped;
 }
 
+// Advance unwrapped longitude to exact nextLon + 360*k (avoids 1-ULP drift across +-180).
+function stepUnwrappedLon(prevUnwrapped: number, nextLon: number): number {
+  const step = wrapLonDeltaDeg(nextLon - prevUnwrapped);
+  const cycles = Math.round((prevUnwrapped + step - nextLon) / 360);
+  return cycles === 0 ? nextLon : nextLon + cycles * 360;
+}
+
 function ringFlip(coords: Position[], n: number): 1 | -1 {
   let latSum = 0;
   for (let i = 0; i < n; i++) {
@@ -401,8 +469,25 @@ function erikssonTotal(coords: Position[], n: number, flip: 1 | -1): number {
   for (let i = 0; i < n; i++) {
     const p1 = coords[i];
     const p2 = coords[i + 1 === n ? 0 : i + 1];
+    if (flip * p1[1] === 90 || flip * p2[1] === 90) {
+      continue;
+    }
     const dLonDeg = wrapLonDeltaDeg(p2[0] - p1[0]);
-    const dLon = dLonDeg * PI_OVER_180;
+    const absDLonDeg = Math.abs(dLonDeg);
+    if (absDLonDeg === 180) {
+      const signedLatSum = flip * (p1[1] + p2[1]);
+      if (signedLatSum < 0) {
+        total += dLonDeg < 0 ? -TWO_PI : TWO_PI;
+      }
+      continue;
+    }
+    // Near +-180 deg, Math.sin(Math.PI) leaves ~1.22e-16 residual error;
+    // using sin(pi - |dLon|) yields full precision near +-180.
+    const sinDLon =
+      absDLonDeg > 90
+        ? Math.sign(dLonDeg) * Math.sin((180 - absDLonDeg) * PI_OVER_180)
+        : Math.sin(dLonDeg * PI_OVER_180);
+    const cosDLon = absDLonDeg === 90 ? 0 : Math.cos(dLonDeg * PI_OVER_180);
     const halfColat1 = ((90 - flip * p1[1]) * PI_OVER_180) / 2;
     const halfColat2 = ((90 - flip * p2[1]) * PI_OVER_180) / 2;
     const s1 = Math.sin(halfColat1);
@@ -410,10 +495,90 @@ function erikssonTotal(coords: Position[], n: number, flip: 1 | -1): number {
     const s2 = Math.sin(halfColat2);
     const c2 = Math.cos(halfColat2);
     const prod = s1 * s2;
-    total +=
-      2 * Math.atan2(prod * Math.sin(dLon), c1 * c2 + prod * Math.cos(dLon));
+    total += 2 * Math.atan2(prod * sinDLon, c1 * c2 + prod * cosDLon);
   }
   return total;
+}
+
+// Convert (lon, lat) in degrees to a canonical 3D unit vector on S^2 invariant under +-180 & pole lon.
+function toUnitSphereVec(lon: number, lat: number): [number, number, number] {
+  if (lat === 90) {
+    return [0, 0, 1];
+  }
+  if (lat === -90) {
+    return [0, 0, -1];
+  }
+  let w = ((((lon + 180) % 360) + 360) % 360) - 180;
+  if (w === -180) {
+    w = 180;
+  }
+  const phi = lat * PI_OVER_180;
+  const cph = Math.cos(phi);
+  const sph = Math.sin(phi);
+  if (w === 0) return [cph, 0, sph];
+  if (w === 180) return [-cph, 0, sph];
+  if (w === 90) return [0, cph, sph];
+  if (w === -90) return [0, -cph, sph];
+  const lam = w * PI_OVER_180;
+  return [cph * Math.cos(lam), cph * Math.sin(lam), sph];
+}
+
+// Coordinate-free Gauss-Bonnet left-hand solid angle in [0, 4*pi) for rings touching/crossing both poles.
+function gaussBonnetSolidAngle(coords: Position[], n: number): number {
+  const pts: [number, number, number][] = [];
+  for (let i = 0; i < n; i++) {
+    const v = toUnitSphereVec(coords[i][0], coords[i][1]);
+    if (pts.length > 0) {
+      const prev = pts[pts.length - 1];
+      const dx = v[0] - prev[0];
+      const dy = v[1] - prev[1];
+      const dz = v[2] - prev[2];
+      if (dx * dx + dy * dy + dz * dz <= 1e-30) {
+        continue;
+      }
+    }
+    pts.push(v);
+  }
+  if (pts.length > 1) {
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    const dx = first[0] - last[0];
+    const dy = first[1] - last[1];
+    const dz = first[2] - last[2];
+    if (dx * dx + dy * dy + dz * dz <= 1e-30) {
+      pts.pop();
+    }
+  }
+  const m = pts.length;
+  if (m < 3) {
+    return 0;
+  }
+  const normals: [number, number, number][] = new Array(m);
+  for (let i = 0; i < m; i++) {
+    const a = pts[i];
+    const b = pts[i + 1 === m ? 0 : i + 1];
+    const cx = a[1] * b[2] - a[2] * b[1];
+    const cy = a[2] * b[0] - a[0] * b[2];
+    const cz = a[0] * b[1] - a[1] * b[0];
+    const cn = Math.hypot(cx, cy, cz);
+    if (cn <= 1e-15) {
+      return Number.NaN;
+    }
+    normals[i] = [cx / cn, cy / cn, cz / cn];
+  }
+  let turnSum = 0;
+  for (let i = 0; i < m; i++) {
+    const np = normals[i === 0 ? m - 1 : i - 1];
+    const nc = normals[i];
+    const p = pts[i];
+    const sx = np[1] * nc[2] - np[2] * nc[1];
+    const sy = np[2] * nc[0] - np[0] * nc[2];
+    const sz = np[0] * nc[1] - np[1] * nc[0];
+    const sinTurn = sx * p[0] + sy * p[1] + sz * p[2];
+    const cosTurn = np[0] * nc[0] + np[1] * nc[1] + np[2] * nc[2];
+    turnSum += Math.atan2(sinTurn, cosTurn);
+  }
+  return (((TWO_PI - turnSum) % FOUR_PI) + FOUR_PI) % FOUR_PI;
 }
 
 // Exact signed spherical excess between each great-circle edge and the equator:
@@ -459,11 +624,93 @@ function polarCapInfo(
   return { north, south, eqExcess, cap, nearPole, netWrappedLon };
 }
 
-// Non-polar rings have winding number 0 around both poles, so Stokes' theorem on S^2 \ {N, S}
-// yields the exact solid angle in [0, 4*pi] directly without folding > 2*pi to the complement.
-function nonPolarSphereSolidAngle(coords: Position[], n: number): number {
-  const flip = ringFlip(coords, n);
-  return Math.min(Math.abs(erikssonTotal(coords, n, flip)), FOUR_PI);
+// Exact solid angle for a non-polar outer ring, anchoring at a hit pole (or Gauss-Bonnet if both poles hit)
+// so +-180 aliasing and pole longitudes never trigger antipodal singularities or complement flips.
+function outerNonPolarSolidInfo(ring: RingMeta): NonPolarSolidInfo {
+  if (ring.hitsNorth && ring.hitsSouth) {
+    if (ring.hasSouthPoleLonSweep) {
+      const solid = Math.min(
+        Math.abs(erikssonTotal(ring.coords, ring.n, 1)),
+        FOUR_PI
+      );
+      return {
+        solid,
+        enclosesPole: solid > FOUR_PI - 1e-6 ? 2 : 0,
+      };
+    }
+    if (ring.hasNorthPoleLonSweep) {
+      const solid = Math.min(
+        Math.abs(erikssonTotal(ring.coords, ring.n, -1)),
+        FOUR_PI
+      );
+      return {
+        solid,
+        enclosesPole: solid > FOUR_PI - 1e-6 ? 2 : 0,
+      };
+    }
+    const gb = gaussBonnetSolidAngle(ring.coords, ring.n);
+    if (Number.isFinite(gb)) {
+      return { solid: Math.min(gb, FOUR_PI - gb), enclosesPole: 0 };
+    }
+  }
+  if (ring.hitsNorth !== ring.hitsSouth) {
+    const flip: 1 | -1 = ring.hitsNorth ? 1 : -1;
+    const e = erikssonTotal(ring.coords, ring.n, flip);
+    const absE = Math.min(Math.abs(e), FOUR_PI);
+    if (absE > TWO_PI && flip * e < 0) {
+      return {
+        solid: FOUR_PI - absE,
+        enclosesPole: flip === 1 ? -1 : 1,
+      };
+    }
+    return { solid: absE, enclosesPole: 0 };
+  }
+  const flip = ringFlip(ring.coords, ring.n);
+  return {
+    solid: Math.min(
+      Math.abs(erikssonTotal(ring.coords, ring.n, flip)),
+      FOUR_PI
+    ),
+    enclosesPole: 0,
+  };
+}
+
+// Exact solid angle for a non-polar hole ring, aligned with outer ring's enclosed pole if 1-pole-touching.
+function holeNonPolarSolidAngle(
+  ring: RingMeta,
+  outerEnclosesPole: 1 | -1 | 0 | 2
+): number {
+  if (ring.hitsNorth && ring.hitsSouth) {
+    if (ring.hasSouthPoleLonSweep) {
+      return Math.min(Math.abs(erikssonTotal(ring.coords, ring.n, 1)), FOUR_PI);
+    }
+    if (ring.hasNorthPoleLonSweep) {
+      return Math.min(
+        Math.abs(erikssonTotal(ring.coords, ring.n, -1)),
+        FOUR_PI
+      );
+    }
+    const gb = gaussBonnetSolidAngle(ring.coords, ring.n);
+    if (Number.isFinite(gb)) {
+      return Math.min(gb, FOUR_PI - gb);
+    }
+  }
+  if (ring.hitsNorth !== ring.hitsSouth) {
+    const flip: 1 | -1 = ring.hitsNorth ? 1 : -1;
+    const e = erikssonTotal(ring.coords, ring.n, flip);
+    const absE = Math.min(Math.abs(e), FOUR_PI);
+    const oppPole: 1 | -1 = flip === 1 ? -1 : 1;
+    if (
+      absE > TWO_PI &&
+      (outerEnclosesPole === oppPole ||
+        (outerEnclosesPole === 2 && flip * e > 0))
+    ) {
+      return FOUR_PI - absE;
+    }
+    return absE;
+  }
+  const flip = ringFlip(ring.coords, ring.n);
+  return Math.min(Math.abs(erikssonTotal(ring.coords, ring.n, flip)), FOUR_PI);
 }
 
 /**
@@ -484,29 +731,26 @@ function chamberlainDuquetteRingArea(ring: RingMeta): number {
   let total = 0;
 
   // Normalize non-polar +-180 jumps/seam aliases so e.g. [180, 0] -> [-180, 1]
-  // stays continuous, without unwrapping polar rings whose open longitudes
-  // corrupt cyclic wraparound terms.
+  // stays continuous, without unwrapping polar or non-closing rings whose open
+  // longitudes corrupt cyclic wraparound terms.
   if (ring.allInGeoRange && !ring.isPolar && ring.hasAntimeridianJump) {
     const lons = new Array<number>(n);
     let lon = coords[0][0];
     lons[0] = lon;
     for (let i = 1; i < n; i++) {
-      let delta = coords[i][0] - coords[i - 1][0];
-      if (delta > 180) {
-        delta -= 360;
-      } else if (delta < -180) {
-        delta += 360;
-      }
-      lon += delta;
+      lon = stepUnwrappedLon(lon, coords[i][0]);
       lons[i] = lon;
     }
-    for (let i = 0; i < n; i++) {
-      const lowerX = lons[i] * PI_OVER_180;
-      const middleY = coords[i + 1 === n ? 0 : i + 1][1] * PI_OVER_180;
-      const upperX = lons[i + 2 >= n ? (i + 2) % n : i + 2] * PI_OVER_180;
-      total += (upperX - lowerX) * Math.sin(middleY);
+    const closeLon = stepUnwrappedLon(lon, coords[0][0]);
+    if (Math.abs(closeLon - lons[0]) < 1) {
+      for (let i = 0; i < n; i++) {
+        const lowerX = lons[i] * PI_OVER_180;
+        const middleY = coords[i + 1 === n ? 0 : i + 1][1] * PI_OVER_180;
+        const upperX = lons[i + 2 >= n ? (i + 2) % n : i + 2] * PI_OVER_180;
+        total += (upperX - lowerX) * Math.sin(middleY);
+      }
+      return total * FACTOR;
     }
-    return total * FACTOR;
   }
 
   let i = 0;
