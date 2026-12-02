@@ -95,9 +95,8 @@ function translatePointCoord(coord: Position, params: TranslateParams): void {
           deltaLambda = (params.delta * params.sinTheta) / cosPhi1;
         }
       } else if (
-        !crossedPole &&
-        (Math.abs(phi1) >= HALF_PI - POLE_EPS ||
-          Math.abs(phi2) >= HALF_PI - POLE_EPS)
+        Math.abs(phi1) >= HALF_PI - POLE_EPS ||
+        Math.abs(phi2) >= HALF_PI - POLE_EPS
       ) {
         deltaLambda = 0;
       } else {
@@ -240,11 +239,16 @@ function translateGeometry(geometry: Geometry, params: TranslateParams): void {
       }
       break;
     case "LineString":
-      translateRings([geometry.coordinates], params);
+      for (let i = 0; i < geometry.coordinates.length; i++) {
+        translatePointCoord(geometry.coordinates[i], params);
+      }
       break;
     case "MultiLineString":
       for (let i = 0; i < geometry.coordinates.length; i++) {
-        translateRings([geometry.coordinates[i]], params);
+        const line = geometry.coordinates[i];
+        for (let j = 0; j < line.length; j++) {
+          translatePointCoord(line[j], params);
+        }
       }
       break;
     case "Polygon":

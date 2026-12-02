@@ -8,7 +8,9 @@ import { writeJsonFileSync } from "write-json-file";
 import { truncate } from "@turf/truncate";
 import {
   point,
+  multiPoint,
   lineString,
+  multiLineString,
   polygon,
   feature,
   geometryCollection,
@@ -641,6 +643,280 @@ test("translate -- nested GeometryCollection, Feature(null), 4D coords, pure Z",
     "pure Z translation (distance=0) introduces zero XY drift"
   );
   t.equal(countBboxes(movedPureZ), 0, "pure Z translation removes stale bbox");
+
+  t.end();
+});
+
+test("translate -- LineString and MultiLineString polar parity with MultiPoint", (t) => {
+  // 1) Northward translation of pole-touching LineString must not be a 0 km no-op
+  const poleLine = lineString([
+    [0, 0],
+    [0, 90],
+  ]);
+  const poleMp = multiPoint([
+    [0, 0],
+    [0, 90],
+  ]);
+  const movedPoleLineN = translate(poleLine, 1000, 0);
+  const movedPoleMpN = translate(poleMp, 1000, 0);
+  t.deepEqual(
+    movedPoleLineN.geometry.coordinates,
+    movedPoleMpN.geometry.coordinates,
+    "LineString([[0,0],[0,90]]) 1000km N matches MultiPoint"
+  );
+  t.ok(
+    movedPoleLineN.geometry.coordinates[0][1] > 8.99,
+    "equator endpoint moves full ~8.99 deg N instead of 0 km no-op"
+  );
+  t.equal(
+    movedPoleLineN.geometry.coordinates[1][0],
+    180,
+    "North Pole endpoint flips to 180 meridian"
+  );
+
+  // 2) Northward translation crossing pole must not truncate non-polar endpoint
+  const nearPoleLine = lineString([
+    [0, 0],
+    [0, 89],
+  ]);
+  const nearPoleMp = multiPoint([
+    [0, 0],
+    [0, 89],
+  ]);
+  const movedNearLine = translate(nearPoleLine, 200, 0);
+  const movedNearMp = translate(nearPoleMp, 200, 0);
+  t.deepEqual(
+    movedNearLine.geometry.coordinates,
+    movedNearMp.geometry.coordinates,
+    "LineString([[0,0],[0,89]]) 200km N matches MultiPoint without truncation"
+  );
+  t.ok(
+    movedNearLine.geometry.coordinates[0][1] > 1.79,
+    "equator endpoint moves full 200 km (~1.80 deg) instead of truncating to 1 deg"
+  );
+
+  // 3) Eastward translation of pole-touching LineString must not distort equator by +41.4%
+  const movedPoleLineE = translate(poleLine, 100, 90);
+  const movedPoleMpE = translate(poleMp, 100, 90);
+  const expected100kmEqDeg = (100 / 6371.0088) * (180 / Math.PI);
+  t.deepEqual(
+    movedPoleLineE.geometry.coordinates,
+    movedPoleMpE.geometry.coordinates,
+    "LineString([[0,0],[0,90]]) 100km E matches MultiPoint"
+  );
+  t.ok(
+    Math.abs(movedPoleLineE.geometry.coordinates[0][0] - expected100kmEqDeg) <
+      1e-12,
+    "equator endpoint moves exact 100 km E without +41.4% midpoint distortion"
+  );
+  t.deepEqual(
+    movedPoleLineE.geometry.coordinates[1],
+    [0, 90],
+    "North Pole endpoint stays at [0, 90] under eastward motion"
+  );
+
+  // 4) MultiLineString parity with per-vertex Point across both poles and bearings
+  const multiPolar = multiLineString([
+    [
+      [0, 0],
+      [0, 90],
+    ],
+    [
+      [0, 0],
+      [0, -90],
+    ],
+  ]);
+  for (const dir of [0, 45, 90, 180]) {
+    const movedMl = translate(multiPolar, 200, dir);
+    const expectedMl = multiPolar.geometry.coordinates.map((line) =>
+      line.map((c) => translate(point(c), 200, dir).geometry.coordinates)
+    );
+    t.deepEqual(
+      movedMl.geometry.coordinates,
+      expectedMl,
+      `MultiLineString touching both poles dir=${dir} matches per-vertex Point`
+    );
+  }
+
+  // 5) Aliased vertices in closed LineString & MultiLineString under mutate: true
+  const sharedLinePt: Position = [0, 0, 10];
+  const aliasedLine = lineString([
+    sharedLinePt,
+    [1, 0, 10],
+    [1, 1, 10],
+    sharedLinePt,
+  ]);
+  const expectedLine = translate(
+    lineString([
+      [0, 0, 10],
+      [1, 0, 10],
+      [1, 1, 10],
+      [0, 0, 10],
+    ]),
+    100,
+    45,
+    { zTranslation: 5 }
+  );
+  translate(aliasedLine, 100, 45, { zTranslation: 5, mutate: true });
+  t.deepEqual(
+    aliasedLine.geometry.coordinates,
+    expectedLine.geometry.coordinates,
+    "closed LineString aliased vertex is translated once under mutate: true"
+  );
+
+  const sharedMlPt: Position = [2, 3, 10];
+  const aliasedMl = multiLineString([
+    [sharedMlPt, [3, 3, 10]],
+    [[4, 4, 10], sharedMlPt],
+  ]);
+  const expectedMlMut = translate(
+    multiLineString([
+      [
+        [2, 3, 10],
+        [3, 3, 10],
+      ],
+      [
+        [4, 4, 10],
+        [2, 3, 10],
+      ],
+    ]),
+    100,
+    45,
+    { zTranslation: 5 }
+  );
+  translate(aliasedMl, 100, 45, { zTranslation: 5, mutate: true });
+  t.deepEqual(
+    aliasedMl.geometry.coordinates,
+    expectedMlMut.geometry.coordinates,
+    "MultiLineString aliased vertex is translated once under mutate: true"
+  );
+
+  // Pure-Z mutate: true deduplication on aliased MultiLineString vertex
+  const sharedPureZ: Position = [5, 6, 10];
+  const aliasedMlZ = multiLineString([
+    [sharedPureZ, [6, 6, 10]],
+    [[7, 7, 10], sharedPureZ],
+  ]);
+  translate(aliasedMlZ, 0, 0, { zTranslation: 5, mutate: true });
+  t.equal(
+    aliasedMlZ.geometry.coordinates[0][0][2],
+    15,
+    "MultiLineString pure-Z mutate: true shifts aliased vertex Z once"
+  );
+
+  t.end();
+});
+
+test("translate -- pole departure bearing continuity and symmetry", (t) => {
+  // Direct reproducers for longitude blowup when crossedPole is true at a pole
+  const npNearEastN = translate(point([0, 90]), 100, 89.999);
+  t.equal(
+    npNearEastN.geometry.coordinates[0],
+    180,
+    "North Pole dir=89.999 flips cleanly to lon 180 without blowup"
+  );
+  t.ok(
+    npNearEastN.geometry.coordinates[1] > 89.999 &&
+      npNearEastN.geometry.coordinates[1] < 90,
+    "North Pole dir=89.999 latitude stays just below 90"
+  );
+
+  const spNearEastS = translate(point([0, -90]), 100, 90.001);
+  t.equal(
+    spNearEastS.geometry.coordinates[0],
+    180,
+    "South Pole dir=90.001 flips cleanly to lon 180 without blowup"
+  );
+  t.ok(
+    spNearEastS.geometry.coordinates[1] < -89.999 &&
+      spNearEastS.geometry.coordinates[1] > -90,
+    "South Pole dir=90.001 latitude stays just above -90"
+  );
+
+  const npNE = translate(point([0, 90]), 100, 45);
+  const npSE = translate(point([0, 90]), 100, 135);
+  t.equal(
+    npNE.geometry.coordinates[0],
+    180,
+    "North Pole dir=45 has zero longitude drift past meridian flip"
+  );
+  t.equal(
+    npSE.geometry.coordinates[0],
+    0,
+    "North Pole dir=135 stays on meridian 0"
+  );
+  t.ok(
+    Math.abs(npNE.geometry.coordinates[1] - npSE.geometry.coordinates[1]) <
+      1e-12,
+    "North Pole dir=45 and dir=135 produce symmetric latitudes"
+  );
+
+  // Continuity and North/South symmetry sweep across bearings and starting longitudes
+  const dirs = [0, 45, 89.999, 90, 90.001, 135, 180];
+  for (const startLon of [0, 37]) {
+    const npResults = dirs.map(
+      (d) => translate(point([startLon, 90]), 100, d).geometry.coordinates
+    );
+    const spResults = dirs.map(
+      (d) => translate(point([startLon, -90]), 100, d).geometry.coordinates
+    );
+
+    for (let i = 0; i < dirs.length; i++) {
+      const d = dirs[i];
+      const np = npResults[i];
+      const spMirror = spResults[dirs.length - 1 - i];
+      const expectedLon = d < 90 ? startLon + 180 : startLon;
+
+      t.equal(
+        np[0],
+        expectedLon,
+        `NP(lon=${startLon}, dir=${d}) has exact meridian ${expectedLon}`
+      );
+      t.equal(
+        spMirror[0],
+        expectedLon,
+        `SP(lon=${startLon}, dir=${180 - d}) matches NP(dir=${d}) meridian`
+      );
+      t.ok(
+        Math.abs(np[1] + spMirror[1]) < 1e-12,
+        `NP(lon=${startLon}, dir=${d}) and SP(dir=${180 - d}) have symmetric latitudes`
+      );
+    }
+
+    // Continuity across 89.999, 90, 90.001 at both poles
+    t.ok(
+      Math.abs(npResults[2][1] - npResults[4][1]) < 1e-12 &&
+        Math.abs(90 - npResults[2][1]) < 1e-4,
+      `NP(lon=${startLon}) latitude is continuous across 89.999/90/90.001`
+    );
+    t.ok(
+      Math.abs(spResults[2][1] - spResults[4][1]) < 1e-12 &&
+        Math.abs(-90 - spResults[4][1]) < 1e-4,
+      `SP(lon=${startLon}) latitude is continuous across 89.999/90/90.001`
+    );
+  }
+
+  // Negative distance from pole stays finite and matches inverted bearing
+  const npNeg = translate(point([0, 90]), -100, 269.999);
+  t.deepEqual(
+    npNeg.geometry.coordinates,
+    npNearEastN.geometry.coordinates,
+    "negative distance from North Pole matches inverted bearing without blowup"
+  );
+
+  // Oblique multi-pole crossing arriving directly at opposite pole sets deltaLambda = 0
+  const distToSouthPoleAt45 =
+    (((190 * Math.PI) / 180) * 6371.0088) / Math.cos((45 * Math.PI) / 180);
+  const arriveOppositePole = translate(point([0, 80]), distToSouthPoleAt45, 45);
+  t.equal(
+    arriveOppositePole.geometry.coordinates[0],
+    0,
+    "oblique pole-crossing arriving at South Pole keeps lon finite without drift"
+  );
+  t.ok(
+    Math.abs(arriveOppositePole.geometry.coordinates[1] - -90) < 1e-12,
+    "oblique pole-crossing arriving at South Pole lands at lat -90"
+  );
 
   t.end();
 });
