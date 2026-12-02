@@ -4989,3 +4989,220 @@ def test_audit_minor1_planar_discrete_models_no_band_acceptance() -> None:
         assert r_poly.ok
         ev_live_poly = evaluate_point_to_polygon_distance(pl_poly, r_poly)
         assert ev_live_poly.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), ev_live_poly.summary
+
+
+def test_critical1_repro1_repro2_repro3_oracle_catches_head_and_passes_fix() -> None:
+    """CRITICAL-1: Wide (>180 deg) non-AM polygons (incl. concave L-shapes) densify in AEQD; CW flip & dropped holes are caught across r=0, +10, -1 km."""
+    from oracles import (
+        _aeqd_inverse,
+        _prepare_buffer_member_expected,
+        _ring_net_wrapped_lon,
+    )
+    from shapely.geometry import MultiPolygon as ShpMultiPolygon
+    from shapely.geometry import Polygon as ShpPolygon
+    from shapely.geometry.polygon import orient as shapely_orient
+
+    def _unproject_geom(geom_proj: ShpPolygon | ShpMultiPolygon, lon0: float, lat0: float) -> dict:
+        def _rings(p: ShpPolygon) -> list[list[list[float]]]:
+            ccw = shapely_orient(p, sign=1.0)
+            return [
+                [list(_aeqd_inverse(float(x), float(y), lon0, lat0)) for x, y in ccw.exterior.coords],
+                *[
+                    [list(_aeqd_inverse(float(x), float(y), lon0, lat0)) for x, y in h.coords]
+                    for h in ccw.interiors
+                ],
+            ]
+
+        if isinstance(geom_proj, ShpPolygon):
+            return polygon_geom(_rings(geom_proj))
+        return {"type": "MultiPolygon", "coordinates": [_rings(g) for g in geom_proj.geoms]}
+
+    repro1 = polygon_geom([[[-100.0, 75.0], [100.0, 75.0], [100.0, 82.0], [-100.0, 82.0], [-100.0, 75.0]]])
+    repro2a = polygon_geom(
+        [
+            [[-90.5, 75.0], [90.5, 75.0], [90.5, 82.0], [-90.5, 82.0], [-90.5, 75.0]],
+            [[-10.0, 76.0], [-10.0, 81.0], [10.0, 81.0], [10.0, 76.0], [-10.0, 76.0]],
+        ]
+    )
+    repro2b = polygon_geom(
+        [
+            [[-130.0, 15.0], [130.0, 15.0], [130.0, 25.0], [-130.0, 25.0], [-130.0, 15.0]],
+            [[-10.0, 17.0], [-10.0, 23.0], [10.0, 23.0], [10.0, 17.0], [-10.0, 17.0]],
+        ]
+    )
+    repro3 = {
+        "type": "MultiPolygon",
+        "coordinates": [
+            [[[-100.0, 75.0], [100.0, 75.0], [100.0, 82.0], [-100.0, 82.0], [-100.0, 75.0]]],
+            [[[0.0, 0.0], [5.0, 0.0], [5.0, 5.0], [0.0, 5.0], [0.0, 0.0]]],
+        ],
+    }
+    # Blocker 2: Concave holed L-shape whose [0, 360) ring self-intersects must NOT be skipped as antimeridian
+    concave_wide_l = polygon_geom(
+        [
+            [
+                [-100.0, 75.0],
+                [100.0, 75.0],
+                [170.0, 75.0],
+                [170.0, 88.0],
+                [90.0, 88.0],
+                [90.0, 76.0],
+                [-100.0, 76.0],
+                [-100.0, 75.0],
+            ],
+            [[110.0, 78.0], [110.0, 84.0], [150.0, 84.0], [150.0, 78.0], [110.0, 78.0]],
+        ]
+    )
+
+    # Blocker 1: O(1) _ring_net_wrapped_lon terminates immediately on extreme finite longitudes
+    for big_lon in (1e19, 1e308):
+        nw = _ring_net_wrapped_lon(
+            [[-big_lon, 75.0], [big_lon, 75.0], [big_lon, 82.0], [-big_lon, 82.0], [-big_lon, 75.0]]
+        )
+        assert math.isfinite(nw)
+
+    # Reproducer 1: CW-flipped r=0 output must NEVER pass evaluate_buffer; densified CCW output passes
+    cw_flipped_repro1 = feature(
+        polygon_geom([[[-100.0, 75.0], [-100.0, 82.0], [100.0, 82.0], [100.0, 75.0], [-100.0, 75.0]]])
+    )
+    ev_cw = evaluate_buffer(
+        {"geom": repro1, "radius": 0.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=cw_flipped_repro1),
+    )
+    assert ev_cw.verdict == Verdict.SUSPECTED_TURF_BUG, ev_cw
+
+    for label, geom, exp_holes in (
+        ("repro1", repro1, 0),
+        ("repro2a", repro2a, 1),
+        ("repro2b", repro2b, 1),
+        ("repro3", repro3, 0),
+        ("concave_wide_l", concave_wide_l, 1),
+    ):
+        for rad_km in (0.0, 10.0, -1.0):
+            _, l0, p0, _, dr, orig_p, exp_p = _prepare_buffer_member_expected(geom, rad_km * 1000.0, 8)
+            assert dr == "", f"{label} r={rad_km}: unexpected domain_reason={dr}"
+            assert orig_p is not None and orig_p.is_valid, f"{label} r={rad_km}: orig_proj invalid"
+            assert exp_p is not None and not exp_p.is_empty
+            if exp_holes > 0:
+                assert isinstance(exp_p, ShpPolygon) and len(exp_p.interiors) == exp_holes
+            good_out = feature(_unproject_geom(exp_p, l0, p0))
+            ev_ok = evaluate_buffer(
+                {"geom": geom, "radius": rad_km, "units": "kilometers", "steps": 8},
+                TurfResult(ok=True, result=good_out),
+            )
+            assert ev_ok.verdict == Verdict.PASS, f"{label} r={rad_km}: {ev_ok}"
+            if exp_holes > 0:
+                dropped_out = feature(polygon_geom([good_out["geometry"]["coordinates"][0]]))
+                ev_drop = evaluate_buffer(
+                    {"geom": geom, "radius": rad_km, "units": "kilometers", "steps": 8},
+                    TurfResult(ok=True, result=dropped_out),
+                )
+                assert ev_drop.verdict == Verdict.SUSPECTED_TURF_BUG, f"{label} r={rad_km} drop masked: {ev_drop}"
+
+    # Pole-crossing cliff without hole (half=91.0, 91.5) must NOT vanish under -5km erosion
+    for half in (91.0, 91.5):
+        g_cliff = polygon_geom([[[-half, 75.0], [half, 75.0], [half, 82.0], [-half, 82.0], [-half, 75.0]]])
+        _, l0, p0, _, dr, orig_p, exp_p = _prepare_buffer_member_expected(g_cliff, -5000.0, 8)
+        assert dr == "" and orig_p is not None and orig_p.is_valid
+        assert exp_p is not None and not exp_p.is_empty
+        ev_undef = evaluate_buffer(
+            {"geom": g_cliff, "radius": -5.0, "units": "kilometers", "steps": 8},
+            TurfResult(ok=True, result=UNDEFINED),
+        )
+        assert ev_undef.verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_critical1_projected_winding_catches_non_am_wide_chord_flip() -> None:
+    """CRITICAL-1: _check_rfc7946_winding in projected mode catches lon/lat winding flip on >180 deg non-AM chord rings."""
+    from oracles import (
+        _aeqd_forward,
+        _aeqd_inverse,
+        _bbox_center,
+        _check_rfc7946_winding,
+        to_shapely,
+    )
+    from shapely.geometry import LineString as ShpLineString
+    from shapely.geometry.polygon import orient as shapely_orient
+
+    # wide95_45N raw un-repaired buffer has >180 deg non-AM chord whose hole bows CCW in lon/lat while staying CW in AEQD
+    wide_loop = linestring_geom([[-95.0, 45.0], [95.0, 45.0], [0.0, 65.0], [-95.0, 45.0]])
+    l0, p0 = _bbox_center(to_shapely(wide_loop))
+    proj_line = ShpLineString([_aeqd_forward(x, y, l0, p0) for x, y in wide_loop["coordinates"]])
+    buf_p = shapely_orient(proj_line.buffer(50_000.0, quad_segs=8), sign=1.0)
+    raw_hole = [list(_aeqd_inverse(float(x), float(y), l0, p0)) for x, y in buf_p.interiors[0].coords]
+    err = _check_rfc7946_winding(
+        polygon_geom([[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]], raw_hole]),
+        lon0=l0,
+        lat0=p0,
+    )
+    assert err is not None, "Non-AM >180 deg bowed CCW hole in projected mode was missed"
+
+    # Genuine antimeridian and polar rings must NOT be falsely rejected in projected mode
+    am_wide_ccw = polygon_geom([[[100.0, 75.0], [-100.0, 75.0], [-100.0, 82.0], [100.0, 82.0], [100.0, 75.0]]])
+    assert _check_rfc7946_winding(am_wide_ccw, lon0=0.0, lat0=78.5) is None
+    am_rect_ccw = polygon_geom([[[170.0, 0.0], [-170.0, 0.0], [-170.0, 10.0], [170.0, 10.0], [170.0, 0.0]]])
+    assert _check_rfc7946_winding(am_rect_ccw, lon0=180.0, lat0=5.0) is None
+    polar_d_ccw = polygon_geom([[[0.0, 50.0], [110.0, 60.0], [170.0, 70.0], [-110.0, 60.0], [0.0, 50.0]]])
+    assert _check_rfc7946_winding(polar_d_ccw, lon0=30.0, lat0=60.0) is None
+    south_polar_d_ccw = polygon_geom([[[0.0, -50.0], [-110.0, -60.0], [170.0, -70.0], [110.0, -60.0], [0.0, -50.0]]])
+    assert _check_rfc7946_winding(south_polar_d_ccw, lon0=30.0, lat0=-60.0) is None
+
+
+def test_critical1_invalid_orig_proj_checks_pos_dist_hole_drop_and_lonlat_validity() -> None:
+    """CRITICAL-1: When orig_proj is invalid (e.g. polarD), evaluate_buffer catches dist_m > 0 hole drops & invalid lon/lat output without island-in-hole FPs."""
+    from oracles import _prepare_buffer_member_expected
+    from shapely.geometry import Polygon as ShpPolygon
+
+    polar_d = polygon_geom(
+        [
+            [[0.0, 50.0], [110.0, 60.0], [170.0, 70.0], [-110.0, 60.0], [0.0, 50.0]],
+            [[50.0, 58.0], [55.0, 65.0], [60.0, 58.0], [50.0, 58.0]],
+        ]
+    )
+    _, _, _, _, dr, orig_p, _ = _prepare_buffer_member_expected(polar_d, 10_000.0, 8)
+    assert dr == "" and orig_p is not None and not orig_p.is_valid
+
+    # Dropping the strictly-surviving 500 km hole at dist_m = +10 km must be SUSPECTED_TURF_BUG (not ORACLE_LIMITATION)
+    dropped_outer_only = feature(polygon_geom([polar_d["coordinates"][0]]))
+    ev_pos_drop = evaluate_buffer(
+        {"geom": polar_d, "radius": 10.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=dropped_outer_only),
+    )
+    assert ev_pos_drop.verdict == Verdict.SUSPECTED_TURF_BUG, ev_pos_drop
+
+    # At huge radius (+600 km) where the hole legitimately closes, dropping it must NOT false-positive as SUSPECTED_TURF_BUG
+    ev_pos_fill = evaluate_buffer(
+        {"geom": polar_d, "radius": 600.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=dropped_outer_only),
+    )
+    assert ev_pos_fill.verdict == Verdict.ORACLE_LIMITATION, ev_pos_fill
+
+    # Blocker 3: MultiPolygon with polarD + island inside its hole buffered by +20 km legitimately merges island with hole wall (0 holes) -> NOT false-flagged
+    mp_polar_island = {
+        "type": "MultiPolygon",
+        "coordinates": [
+            [
+                [[0.0, 50.0], [110.0, 60.0], [170.0, 70.0], [-110.0, 60.0], [0.0, 50.0]],
+                [[50.0, 58.0], [50.0, 65.0], [60.0, 65.0], [60.0, 58.0], [50.0, 58.0]],
+            ],
+            [[[50.1, 58.1], [59.9, 58.1], [59.9, 64.9], [50.1, 64.9], [50.1, 58.1]]],
+        ],
+    }
+    ev_island_merge = evaluate_buffer(
+        {"geom": mp_polar_island, "radius": 20.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=dropped_outer_only),
+    )
+    assert ev_island_merge.verdict == Verdict.ORACLE_LIMITATION, ev_island_merge
+
+    # OGC-invalid lon/lat self-intersecting output when orig_proj is invalid -> SUSPECTED_TURF_BUG
+    bowtie_out = feature(polygon_geom([[[0.0, 50.0], [10.0, 60.0], [10.0, 50.0], [0.0, 60.0], [0.0, 50.0]]]))
+    ev_invalid = evaluate_buffer(
+        {"geom": polar_d, "radius": 10.0, "units": "kilometers", "steps": 8},
+        TurfResult(ok=True, result=bowtie_out),
+    )
+    assert ev_invalid.verdict == Verdict.SUSPECTED_TURF_BUG, ev_invalid
+
+    # Genuine AM & polar polygons must NOT be linearly densified across lon=0
+    am_wide = polygon_geom([[[100.0, 75.0], [-100.0, 75.0], [-100.0, 82.0], [100.0, 82.0], [100.0, 75.0]]])
+    _, _, _, _, dr_am, orig_am, _ = _prepare_buffer_member_expected(am_wide, 0.0, 8)
+    assert dr_am == "" and isinstance(orig_am, ShpPolygon) and len(orig_am.exterior.coords) == 5

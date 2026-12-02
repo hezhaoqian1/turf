@@ -2045,6 +2045,67 @@ def _aeqd_ring_overflows_hemisphere(
     )
 
 
+def _aeqd_wide_edge_is_non_antimeridian(
+    ax: float,
+    ay: float,
+    a_lon: float,
+    bx: float,
+    by: float,
+    b_lon: float,
+    lon0: float,
+    lat0: float,
+    depth: int,
+) -> bool:
+    if abs(b_lon - a_lon) <= 180.0:
+        return True
+    if depth >= 8:
+        return False
+    mx = 0.5 * (ax + bx)
+    my = 0.5 * (ay + by)
+    if (mx == ax and my == ay) or (mx == bx and my == by):
+        return False
+    mlon, mlat = _aeqd_inverse(mx, my, lon0, lat0)
+    if not (math.isfinite(mlon) and math.isfinite(mlat)) or abs(mlat) >= 90.0 - 1e-9:
+        return False
+    lo = min(a_lon, b_lon)
+    hi = max(a_lon, b_lon)
+    if not (lo < mlon < hi):
+        return False
+    return _aeqd_wide_edge_is_non_antimeridian(
+        ax, ay, a_lon, mx, my, mlon, lon0, lat0, depth + 1
+    ) and _aeqd_wide_edge_is_non_antimeridian(
+        mx, my, mlon, bx, by, b_lon, lon0, lat0, depth + 1
+    )
+
+
+def _aeqd_wide_ring_is_non_antimeridian(
+    aeqd_ring: list[tuple[float, float]],
+    ring: list[list[float]],
+    lon0: float,
+    lat0: float,
+) -> bool:
+    """Return True if every >180 deg lon-jump edge of an AEQD ring stays strictly between endpoint longitudes."""
+    n = min(len(aeqd_ring), len(ring)) - 1
+    for i in range(n):
+        a_lon = float(ring[i][0])
+        b_lon = float(ring[i + 1][0])
+        if abs(b_lon - a_lon) <= 180.0:
+            continue
+        if not _aeqd_wide_edge_is_non_antimeridian(
+            aeqd_ring[i][0],
+            aeqd_ring[i][1],
+            a_lon,
+            aeqd_ring[i + 1][0],
+            aeqd_ring[i + 1][1],
+            b_lon,
+            lon0,
+            lat0,
+            0,
+        ):
+            return False
+    return True
+
+
 def _check_single_ring_rfc7946_winding(
     ring: list[list[float]],
     is_hole: bool,
@@ -2085,18 +2146,22 @@ def _check_single_ring_rfc7946_winding(
                 use_projected = False
 
         if use_projected:
+            unproj_max_jump = _ring_max_lon_jump_single(ring)
+            unproj_area_2d = _signed_ring_area_local_2d(ring)
+            unproj_non_am = (
+                unproj_max_jump <= 180.0
+                or _aeqd_wide_ring_is_non_antimeridian(aeqd_ring, ring, proj_lon0, proj_lat0)
+            )
             if max_rho < math.pi / 2.0:
                 aeqd_area_2d = _signed_ring_area_local_2d([[x, y] for x, y in aeqd_ring])
-                unproj_max_jump = _ring_max_lon_jump_single(ring)
-                unproj_area_2d = _signed_ring_area_local_2d(ring)
                 if not is_hole:
-                    if aeqd_area_2d < 0.0 or (unproj_max_jump <= 180.0 and unproj_area_2d < 0.0):
+                    if aeqd_area_2d < 0.0 or (unproj_non_am and unproj_area_2d < 0.0):
                         return (
                             f"{prefix} outer ring violates RFC 7946 spherical winding "
                             f"(aeqdArea={aeqd_area_2d:.6g}, lonlatArea={unproj_area_2d:.6g}, expected CCW > 0)"
                         )
                 else:
-                    if aeqd_area_2d > 0.0 or (unproj_max_jump <= 180.0 and unproj_area_2d > 0.0):
+                    if aeqd_area_2d > 0.0 or (unproj_non_am and unproj_area_2d > 0.0):
                         return (
                             f"{prefix} violates RFC 7946 spherical winding "
                             f"(aeqdArea={aeqd_area_2d:.6g}, lonlatArea={unproj_area_2d:.6g}, expected CW < 0)"
@@ -2107,10 +2172,8 @@ def _check_single_ring_rfc7946_winding(
             span_rad = _aeqd_ring_span_rad(aeqd_ring)
             rel_eps = 1e-12 * span_rad * span_rad
             bipolar = _aeqd_ring_encloses_both_poles(aeqd_ring, proj_lat0)
-            unproj_max_jump = _ring_max_lon_jump_single(ring)
-            unproj_area_2d = _signed_ring_area_local_2d(ring)
             if not is_hole:
-                unproj_inverted = unproj_max_jump <= 180.0 and unproj_area_2d < 0.0
+                unproj_inverted = unproj_non_am and unproj_area_2d < 0.0
                 if sph_aeqd < -rel_eps or sph_aeqd >= two_pi or bipolar or unproj_inverted:
                     return (
                         f"{prefix} outer ring violates RFC 7946 spherical winding "
@@ -2119,7 +2182,7 @@ def _check_single_ring_rfc7946_winding(
                     )
             else:
                 sph_aeqd_rev = -sph_aeqd
-                unproj_inverted = unproj_max_jump <= 180.0 and unproj_area_2d > 0.0
+                unproj_inverted = unproj_non_am and unproj_area_2d > 0.0
                 if sph_aeqd_rev < -rel_eps or sph_aeqd_rev >= two_pi or bipolar or unproj_inverted:
                     return (
                         f"{prefix} violates RFC 7946 spherical winding "
@@ -2806,6 +2869,128 @@ def _bisect_polygon_adaptive_py(
     return None
 
 
+def _ring_net_wrapped_lon(ring: list[list[float]]) -> float:
+    total = 0.0
+    for i in range(len(ring) - 1):
+        d = float(ring[i + 1][0]) - float(ring[i][0])
+        if not math.isfinite(d):
+            return 0.0
+        d = math.fmod(d, 360.0)
+        if d > 180.0:
+            d -= 360.0
+        elif d < -180.0:
+            d += 360.0
+        total += d
+    return total
+
+
+def _is_planar_non_antimeridian_ring(ring: list[list[float]], is_hole: bool) -> bool:
+    if _ring_max_lon_jump_single(ring) <= 180.0:
+        return True
+    if len(ring) < 4:
+        return False
+    sign = -1.0 if is_hole else 1.0
+    if _signed_ring_area_local_2d(ring) * sign <= 0.0:
+        return False
+    ring_360 = [[float(p[0]) % 360.0, float(p[1])] for p in ring]
+    if (
+        _ring_max_lon_jump_single(ring_360) <= 180.0
+        and _signed_ring_area_local_2d(ring_360) * sign > 0.0
+        and Polygon(ring_360).is_valid
+    ):
+        return False
+    net_wrap = _ring_net_wrapped_lon(ring) * sign
+    if abs(net_wrap) > 180.0:
+        n_verts = len(ring) - 1
+        lats = [float(ring[i][1]) for i in range(n_verts)]
+        mid_lat = 0.5 * (min(lats) + max(lats))
+        mean_lat = sum(lats) / n_verts
+        if (net_wrap > 180.0 and (mid_lat >= 0.0 or mean_lat >= 0.0)) or (
+            net_wrap < -180.0 and (mid_lat <= 0.0 or mean_lat <= 0.0)
+        ):
+            return False
+    return True
+
+
+def _is_eligible_for_input_densification(rings: list[list[list[float]]]) -> bool:
+    if not rings:
+        return False
+    if _polygon_max_lon_jump(rings) <= 180.0:
+        return True
+    return all(_is_planar_non_antimeridian_ring(ring, r > 0) for r, ring in enumerate(rings))
+
+
+def _has_wide_edge_aeqd_pole_crossing(
+    ll_rings: list[list[list[float]]],
+    proj_rings: list[list[list[float]]],
+    lon0: float,
+    lat0: float,
+) -> bool:
+    for r in range(min(len(ll_rings), len(proj_rings))):
+        ll_ring = ll_rings[r]
+        proj_ring = proj_rings[r]
+        n = min(len(ll_ring), len(proj_ring)) - 1
+        for i in range(n):
+            lon_a = float(ll_ring[i][0])
+            lon_b = float(ll_ring[i + 1][0])
+            if abs(lon_b - lon_a) <= 180.0:
+                continue
+            min_lon = min(lon_a, lon_b)
+            max_lon = max(lon_a, lon_b)
+            ax, ay = float(proj_ring[i][0]), float(proj_ring[i][1])
+            bx, by = float(proj_ring[i + 1][0]), float(proj_ring[i + 1][1])
+            prev_lon = lon_a
+            for k in (1, 2, 3):
+                t = k * 0.25
+                mlon, mlat = _aeqd_inverse(ax + (bx - ax) * t, ay + (by - ay) * t, lon0, lat0)
+                if (
+                    not (math.isfinite(mlon) and math.isfinite(mlat))
+                    or abs(mlat) >= 90.0 - 1e-9
+                    or not (min_lon < mlon < max_lon)
+                    or abs(mlon - prev_lon) > 180.0
+                ):
+                    return True
+                prev_lon = mlon
+            if abs(lon_b - prev_lon) > 180.0:
+                return True
+    return False
+
+
+def _split_wide_lon_edges(
+    rings: list[list[list[float]]],
+    max_step_deg: float,
+    max_verts: int,
+) -> list[list[list[float]]] | None:
+    total = 0
+    subdivided = False
+    for ring in rings:
+        total += 1
+        for i in range(len(ring) - 1):
+            dlon = abs(float(ring[i + 1][0]) - float(ring[i][0]))
+            n = math.ceil(dlon / max_step_deg) if dlon > 180.0 else 1
+            if n > 1:
+                subdivided = True
+            total += n
+    if not subdivided or total > max_verts:
+        return None
+    out_rings: list[list[list[float]]] = []
+    for ring in rings:
+        out: list[list[float]] = [[float(ring[0][0]), float(ring[0][1])]]
+        for i in range(len(ring) - 1):
+            x1, y1 = float(ring[i][0]), float(ring[i][1])
+            x2, y2 = float(ring[i + 1][0]), float(ring[i + 1][1])
+            dlon = x2 - x1
+            dlat = y2 - y1
+            abs_dlon = abs(dlon)
+            n = math.ceil(abs_dlon / max_step_deg) if abs_dlon > 180.0 else 1
+            for k in range(1, n):
+                t = k / n
+                out.append([x1 + dlon * t, y1 + dlat * t])
+            out.append([x2, y2])
+        out_rings.append(out)
+    return out_rings
+
+
 def _repair_single_projected_polygon(
     rings: list[list[list[float]]],
     orig_poly_proj: BaseGeometry,
@@ -2813,19 +2998,25 @@ def _repair_single_projected_polygon(
     lat0: float,
     max_verts: int,
 ) -> tuple[list[list[list[float]]], Polygon, int] | None:
-    if orig_poly_proj.is_valid and not _polygon_has_orientation_flip(rings, lon0, lat0):
-        return None
-    if not to_shapely({"type": "Polygon", "coordinates": rings}).is_valid:
-        return None
-
     def map_fwd(x: float, y: float) -> tuple[float, float]:
         return _aeqd_forward(float(x), float(y), lon0, lat0)
 
     def proj_rings(ll_rings: list[list[list[float]]]) -> list[list[list[float]]]:
         return [[list(map_fwd(p[0], p[1])) for p in r] for r in ll_rings]
 
+    raw_proj_rings = proj_rings(rings)
+    wide_pole_cross = _has_wide_edge_aeqd_pole_crossing(rings, raw_proj_rings, lon0, lat0)
+    if (
+        not wide_pole_cross
+        and orig_poly_proj.is_valid
+        and not _polygon_has_orientation_flip(rings, lon0, lat0)
+    ):
+        return None
+    if not to_shapely({"type": "Polygon", "coordinates": rings}).is_valid:
+        return None
+
     base_ll = rings
-    base_proj_rings = proj_rings(rings)
+    base_proj_rings = raw_proj_rings
     for step_deg in _BUFFER_DENSIFY_STEPS_DEG:
         est = _estimate_densified_polygon_vertices(rings, step_deg)
         if est == 0 or est > max_verts:
@@ -2838,14 +3029,34 @@ def _repair_single_projected_polygon(
         base_ll = dense_rings
         base_proj_rings = dense_proj_rings
 
+    if wide_pole_cross and base_ll is rings:
+        split_ll = _split_wide_lon_edges(rings, 10.0, max_verts)
+        if split_ll is None:
+            split_ll = _split_wide_lon_edges(rings, 45.0, max_verts)
+        if split_ll is not None:
+            split_proj_rings = proj_rings(split_ll)
+            cand_split = Polygon(split_proj_rings[0], split_proj_rings[1:])
+            if cand_split.is_valid and not _polygon_has_orientation_flip(split_ll, lon0, lat0):
+                return split_ll, cand_split, _polygon_vertex_count(split_ll)
+            base_ll = split_ll
+            base_proj_rings = split_proj_rings
+
+    if (
+        wide_pole_cross
+        and base_ll is rings
+        and orig_poly_proj.is_valid
+        and not _polygon_has_orientation_flip(rings, lon0, lat0)
+    ):
+        return None
+
     adapted = _bisect_polygon_adaptive_py(
         base_ll, base_proj_rings, map_fwd, False, max_verts
     )
     if adapted is not None:
         return adapted[0], adapted[2], adapted[3]
-    if base_ll is not rings:
+    if base_ll is not rings and not wide_pole_cross:
         from_raw = _bisect_polygon_adaptive_py(
-            rings, proj_rings(rings), map_fwd, False, max_verts
+            rings, raw_proj_rings, map_fwd, False, max_verts
         )
         if from_raw is not None:
             return from_raw[0], from_raw[2], from_raw[3]
@@ -3073,11 +3284,11 @@ def _repair_projected_polygonal_input(
     lon0: float,
     lat0: float,
 ) -> BaseGeometry:
-    """Adaptively densify non-antimeridian (<= 180 deg) Polygon members whose AEQD projection breaks validity or flips winding."""
+    """Adaptively densify non-antimeridian, non-polar Polygon members whose AEQD projection breaks validity, flips winding, or sends wide chords across a pole/antimeridian."""
     gtype = unwrapped.get("type")
     if gtype == "Polygon":
         rings = unwrapped.get("coordinates", [])
-        if _polygon_max_lon_jump(rings) > 180.0:
+        if not _is_eligible_for_input_densification(rings):
             return orig_proj
         repaired = _repair_single_projected_polygon(
             rings, orig_proj, lon0, lat0, _BUFFER_MAX_DENSIFIED_VERTICES
@@ -3091,7 +3302,7 @@ def _repair_projected_polygonal_input(
     n_polys = len(polys)
     if n_polys == 0:
         return orig_proj
-    eligible = [_polygon_max_lon_jump(rings) <= 180.0 for rings in polys]
+    eligible = [_is_eligible_for_input_densification(rings) for rings in polys]
     if not any(eligible):
         return orig_proj
 
@@ -3513,26 +3724,53 @@ def evaluate_buffer(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult
         proj_invalid_reason = explain_validity(orig_proj)
         if turf_res.result is not None and turf_res.result is not UNDEFINED:
             struct_errs = validate_geojson_structure(turf_res.result)
-            if not struct_errs:
-                turf_geom_chk = to_shapely(turf_res.result)
-                orig_holes = count_interior_rings(orig)
-                turf_holes = count_interior_rings(turf_geom_chk)
-                if orig_holes > 0 and turf_holes < orig_holes:
-                    if dist_m == 0.0:
-                        return EvalResult(
-                            verdict=Verdict.SUSPECTED_TURF_BUG,
-                            summary=(
-                                f"Turf buffer(0) dropped interior holes ({orig_holes} -> "
-                                f"{turf_holes}) under AEQD distortion ({proj_invalid_reason})"
-                            ),
-                        )
-                    if dist_m < 0.0 and not turf_geom_chk.is_empty:
-                        orig_polys = (
-                            [orig]
-                            if isinstance(orig, Polygon)
-                            else (list(orig.geoms) if isinstance(orig, MultiPolygon) else [])
-                        )
-                        min_surviving = 0
+            if struct_errs:
+                return EvalResult(
+                    verdict=Verdict.SUSPECTED_TURF_BUG,
+                    summary=(
+                        f"Turf buffer returned invalid GeoJSON under AEQD distortion: "
+                        f"{struct_errs[0]}"
+                    ),
+                    metrics={"struct_errors": struct_errs},
+                    rationale="Buffer output must have finite coordinates and closed rings.",
+                )
+            turf_geom_chk = to_shapely(turf_res.result)
+            if not turf_geom_chk.is_valid:
+                lonlat_reason_chk = explain_validity(turf_geom_chk)
+                return EvalResult(
+                    verdict=Verdict.SUSPECTED_TURF_BUG,
+                    summary=(
+                        f"Turf buffer produced OGC-invalid lon/lat geometry "
+                        f"({lonlat_reason_chk}) under AEQD distortion ({proj_invalid_reason})"
+                    ),
+                    turf_summary={"lonlat_valid": False, "reason": lonlat_reason_chk},
+                )
+            winding_err = _check_rfc7946_winding(turf_res.result, lon0=lon0, lat0=lat0)
+            if winding_err:
+                return EvalResult(
+                    verdict=Verdict.SUSPECTED_TURF_BUG,
+                    summary=f"Turf buffer {winding_err} under AEQD distortion ({proj_invalid_reason})",
+                    turf_summary={"lonlat_valid": True, "winding_error": winding_err},
+                )
+            orig_holes = count_interior_rings(orig)
+            turf_holes = count_interior_rings(turf_geom_chk)
+            if orig_holes > 0 and turf_holes < orig_holes:
+                if dist_m == 0.0:
+                    return EvalResult(
+                        verdict=Verdict.SUSPECTED_TURF_BUG,
+                        summary=(
+                            f"Turf buffer(0) dropped interior holes ({orig_holes} -> "
+                            f"{turf_holes}) under AEQD distortion ({proj_invalid_reason})"
+                        ),
+                    )
+                if not turf_geom_chk.is_empty:
+                    orig_polys = (
+                        [orig]
+                        if isinstance(orig, Polygon)
+                        else (list(orig.geoms) if isinstance(orig, MultiPolygon) else [])
+                    )
+                    min_surviving = 0
+                    if dist_m < 0.0:
                         for op in orig_polys:
                             ext_ring = LinearRing(op.exterior.coords)
                             holes = [LinearRing(h.coords) for h in op.interiors]
@@ -3546,15 +3784,40 @@ def evaluate_buffer(payload: dict[str, Any], turf_res: TurfResult) -> EvalResult
                                         d_deg = min(d_deg, float(h_ring.distance(other_h)))
                                 if d_deg * scale_m > 2.5 * abs(dist_m):
                                     min_surviving += 1
-                        if turf_holes < min_surviving:
-                            return EvalResult(
-                                verdict=Verdict.SUSPECTED_TURF_BUG,
-                                summary=(
-                                    f"Turf buffer({radius} {units}) dropped strictly-separated interior holes "
-                                    f"({orig_holes} -> {turf_holes}, >= {min_surviving} must survive) "
-                                    f"under AEQD distortion ({proj_invalid_reason})"
-                                ),
-                            )
+                    elif dist_m > 0.0:
+                        m_per_deg = math.radians(1.0) * TURF_EARTH_RADIUS_M
+                        safe_shrink_deg = (2.5 * dist_m) / m_per_deg
+                        for op in orig_polys:
+                            for h in op.interiors:
+                                h_coords = [[float(c[0]), float(c[1])] for c in h.coords]
+                                if not _is_planar_non_antimeridian_ring(h_coords, is_hole=True):
+                                    continue
+                                if len(orig_polys) > 1:
+                                    hole_poly = Polygon(h_coords)
+                                    if any(
+                                        other is not op and other.intersects(hole_poly)
+                                        for other in orig_polys
+                                    ):
+                                        continue
+                                max_lat_h = max(abs(c[1]) for c in h_coords)
+                                cos_lat = math.cos(math.radians(min(max_lat_h, 89.9999)))
+                                if cos_lat <= 0.0:
+                                    continue
+                                scaled_hole = Polygon([(c[0] * cos_lat, c[1]) for c in h_coords])
+                                if (
+                                    scaled_hole.is_valid
+                                    and not scaled_hole.buffer(-safe_shrink_deg).is_empty
+                                ):
+                                    min_surviving += 1
+                    if turf_holes < min_surviving:
+                        return EvalResult(
+                            verdict=Verdict.SUSPECTED_TURF_BUG,
+                            summary=(
+                                f"Turf buffer({radius} {units}) dropped strictly-separated interior holes "
+                                f"({orig_holes} -> {turf_holes}, >= {min_surviving} must survive) "
+                                f"under AEQD distortion ({proj_invalid_reason})"
+                            ),
+                        )
         return EvalResult(
             verdict=Verdict.ORACLE_LIMITATION,
             summary=f"Valid lon/lat geometry became OGC-invalid in AEQD projection ({proj_invalid_reason})",

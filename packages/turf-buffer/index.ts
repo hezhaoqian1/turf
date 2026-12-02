@@ -2551,8 +2551,169 @@ function bisectMultiPolygonAdaptive(
   return null;
 }
 
-// Repairs a single non-antimeridian (<= 180 deg) Polygon in AEQD projection using Stage 1 coarse
-// uniform densification (matching exact parallel geometry when within budget) followed by Stage 2
+// Computes net wrapped longitude change (in degrees, multiple of 360) around a closed ring
+function ringNetWrappedLon(ring: Position[]): number {
+  let total = 0;
+  for (let i = 0; i < ring.length - 1; i++) {
+    let d = ring[i + 1][0] - ring[i][0];
+    if (!Number.isFinite(d)) return 0;
+    d %= 360;
+    if (d > 180) d -= 360;
+    else if (d < -180) d += 360;
+    total += d;
+  }
+  return total;
+}
+
+// Returns true if a single ring is a planar non-antimeridian, non-polar ring eligible for linear
+// lon/lat input densification. Rings with maxLonJump <= 180 are always eligible.
+function isPlanarNonAntimeridianRing(
+  ring: Position[],
+  isHole: boolean
+): boolean {
+  if (maxRingLonJump(ring) <= 180) return true;
+  if (ring.length < 4) return false;
+  const sign = isHole ? -1 : 1;
+  // Wide (> 180 deg) rings must follow planar RFC 7946 winding (outer CCW > 0, hole CW < 0);
+  // opposite planar winding on a > 180 deg ring is dual to an RFC 7946 antimeridian ring.
+  if (ringSignedArea2d(ring) * sign <= 0) return false;
+
+  // Exclude rings that form a valid RFC 7946 antimeridian ring in [0, 360) longitude space
+  const ring360: Position[] = new Array(ring.length);
+  for (let i = 0; i < ring.length; i++) {
+    ring360[i] = [((ring[i][0] % 360) + 360) % 360, ring[i][1]];
+  }
+  if (
+    maxRingLonJump(ring360) <= 180 &&
+    ringSignedArea2d(ring360) * sign > 0 &&
+    isProjectedPolygonValid([ring360])
+  ) {
+    return false;
+  }
+
+  // Exclude genuine polar-enclosing rings (CCW outer wrapping +360 deg in Northern Hemisphere
+  // or -360 deg in Southern Hemisphere, with opposite sign for polar holes).
+  const netWrap = ringNetWrappedLon(ring) * sign;
+  if (Math.abs(netWrap) > 180) {
+    const nVerts = ring.length - 1;
+    let minLat = ring[0][1];
+    let maxLat = minLat;
+    let sumLat = ring[0][1];
+    for (let i = 1; i < nVerts; i++) {
+      const lat = ring[i][1];
+      if (lat < minLat) minLat = lat;
+      else if (lat > maxLat) maxLat = lat;
+      sumLat += lat;
+    }
+    const midLat = 0.5 * (minLat + maxLat);
+    const meanLat = sumLat / nVerts;
+    if (
+      (netWrap > 180 && (midLat >= 0 || meanLat >= 0)) ||
+      (netWrap < -180 && (midLat <= 0 || meanLat <= 0))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns true if all rings of a Polygon are eligible for linear lon/lat input densification
+function isEligibleForInputDensification(rings: Position[][]): boolean {
+  if (rings.length === 0) return false;
+  if (maxPolygonLonJump(rings) <= 180) return true;
+  for (let r = 0; r < rings.length; r++) {
+    if (!isPlanarNonAntimeridianRing(rings[r], r > 0)) return false;
+  }
+  return true;
+}
+
+// Returns true if any > 180 deg lon-jump edge of llRings projects to a straight AEQD chord whose
+// quarter-points leave the open longitude interval between its endpoints or cross a pole
+function hasWideEdgeAeqdPoleCrossing(
+  llRings: Position[][],
+  projRings: Position[][],
+  projection: GeoProjection
+): boolean {
+  const invert = projection.invert;
+  if (!invert) return false;
+  const count = Math.min(llRings.length, projRings.length);
+  for (let r = 0; r < count; r++) {
+    const llRing = llRings[r];
+    const projRing = projRings[r];
+    const n = Math.min(llRing.length, projRing.length) - 1;
+    for (let i = 0; i < n; i++) {
+      const lonA = llRing[i][0];
+      const lonB = llRing[i + 1][0];
+      if (Math.abs(lonB - lonA) <= 180) continue;
+      const minLon = Math.min(lonA, lonB);
+      const maxLon = Math.max(lonA, lonB);
+      const ax = projRing[i][0];
+      const ay = projRing[i][1];
+      const bx = projRing[i + 1][0];
+      const by = projRing[i + 1][1];
+      let prevLon = lonA;
+      for (let k = 1; k <= 3; k++) {
+        const t = k * 0.25;
+        const inv = invert([ax + (bx - ax) * t, ay + (by - ay) * t]);
+        if (
+          !inv ||
+          !Number.isFinite(inv[0]) ||
+          !Number.isFinite(inv[1]) ||
+          Math.abs(inv[1]) >= 90 - 1e-9 ||
+          !(inv[0] > minLon && inv[0] < maxLon) ||
+          Math.abs(inv[0] - prevLon) > 180
+        ) {
+          return true;
+        }
+        prevLon = inv[0];
+      }
+      if (Math.abs(lonB - prevLon) > 180) return true;
+    }
+  }
+  return false;
+}
+
+// Subdivides only > 180 deg lon-jump edges of a Polygon to <= maxStepDeg, returning null if
+// no edge exceeds 180 deg or the result would exceed maxVerts
+function splitWideLonEdges(
+  rings: Position[][],
+  maxStepDeg: number,
+  maxVerts: number
+): Position[][] | null {
+  let total = 0;
+  let subdivided = false;
+  for (let r = 0; r < rings.length; r++) {
+    const ring = rings[r];
+    total += 1;
+    for (let i = 0; i < ring.length - 1; i++) {
+      const dlon = Math.abs(ring[i + 1][0] - ring[i][0]);
+      const n = dlon > 180 ? Math.ceil(dlon / maxStepDeg) : 1;
+      if (n > 1) subdivided = true;
+      total += n;
+    }
+  }
+  if (!subdivided || total > maxVerts) return null;
+  return rings.map((ring) => {
+    const out: Position[] = [ring[0]];
+    for (let i = 0; i < ring.length - 1; i++) {
+      const a = ring[i];
+      const b = ring[i + 1];
+      const dlon = b[0] - a[0];
+      const dlat = b[1] - a[1];
+      const absDlon = Math.abs(dlon);
+      const n = absDlon > 180 ? Math.ceil(absDlon / maxStepDeg) : 1;
+      for (let k = 1; k < n; k++) {
+        const t = k / n;
+        out.push([a[0] + dlon * t, a[1] + dlat * t]);
+      }
+      out.push(b);
+    }
+    return out;
+  });
+}
+
+// Repairs a single non-antimeridian Polygon in AEQD projection using Stage 1 coarse uniform
+// densification (matching exact parallel geometry when within budget) followed by Stage 2
 // targeted adaptive edge bisection (handling sub-0.0625 deg bowing and high-vertex budgets).
 function repairSingleProjectedPolygon(
   llRings: Position[][],
@@ -2560,7 +2721,13 @@ function repairSingleProjectedPolygon(
   projection: GeoProjection,
   maxVerts: number
 ): { ll: Position[][]; proj: Position[][]; verts: number } | null {
+  const widePoleCross = hasWideEdgeAeqdPoleCrossing(
+    llRings,
+    projRings,
+    projection
+  );
   if (
+    !widePoleCross &&
     !hasPolygonOrientationFlipped(llRings, projRings) &&
     isProjectedPolygonValid(projRings)
   ) {
@@ -2587,6 +2754,39 @@ function repairSingleProjectedPolygon(
     baseProj = denseProj;
   }
 
+  // If Stage 1 exceeded maxVerts while a > 180 deg edge still crosses a pole/antimeridian,
+  // pre-split only > 180 deg edges so chords remain on the planar non-antimeridian side.
+  if (widePoleCross && baseLl === llRings) {
+    const splitLl =
+      splitWideLonEdges(llRings, 10, maxVerts) ??
+      splitWideLonEdges(llRings, 45, maxVerts);
+    if (splitLl !== null) {
+      const splitProj = projectCoords(splitLl, projection) as Position[][];
+      if (!coordsIsNaN(splitProj)) {
+        if (
+          !hasPolygonOrientationFlipped(splitLl, splitProj) &&
+          isProjectedPolygonValid(splitProj)
+        ) {
+          return {
+            ll: splitLl,
+            proj: splitProj,
+            verts: countPolygonVertices(splitLl),
+          };
+        }
+        baseLl = splitLl;
+        baseProj = splitProj;
+      }
+    }
+  }
+  if (
+    widePoleCross &&
+    baseLl === llRings &&
+    !hasPolygonOrientationFlipped(llRings, projRings) &&
+    isProjectedPolygonValid(projRings)
+  ) {
+    return null;
+  }
+
   const mapForward = (pt: Position): Position | null =>
     projection(pt as [number, number]);
   const adapted = bisectPolygonAdaptive(
@@ -2599,7 +2799,7 @@ function repairSingleProjectedPolygon(
   if (adapted !== null) {
     return { ll: adapted.src, proj: adapted.dst, verts: adapted.verts };
   }
-  if (baseLl !== llRings) {
+  if (baseLl !== llRings && !widePoleCross) {
     const fromRaw = bisectPolygonAdaptive(
       llRings,
       projRings,
@@ -2614,8 +2814,9 @@ function repairSingleProjectedPolygon(
   return null;
 }
 
-// Adaptively densifies non-antimeridian (<= 180 deg) Polygon members whose AEQD projection breaks
-// topology or flips ring orientation, leaving > 180 deg antimeridian/polar members untouched.
+// Adaptively densifies non-antimeridian, non-polar Polygon members (including valid wide > 180 deg
+// planar polygons) whose AEQD projection breaks topology, flips ring orientation, or sends wide
+// chords across a pole/antimeridian, leaving genuine antimeridian/polar members untouched.
 function repairProjectedPolygonalInput(
   type: string,
   lonlatCoords: unknown,
@@ -2625,7 +2826,7 @@ function repairProjectedPolygonalInput(
   if (type === "Polygon") {
     const llRings = lonlatCoords as Position[][];
     const projRings = projCoords as Position[][];
-    if (maxPolygonLonJump(llRings) > 180) return projCoords;
+    if (!isEligibleForInputDensification(llRings)) return projCoords;
     const repaired = repairSingleProjectedPolygon(
       llRings,
       projRings,
@@ -2644,7 +2845,7 @@ function repairProjectedPolygonalInput(
   let totalVerts = 0;
   let eligibleCount = 0;
   for (let p = 0; p < nPolys; p++) {
-    eligible[p] = maxPolygonLonJump(llPolys[p]) <= 180;
+    eligible[p] = isEligibleForInputDensification(llPolys[p]);
     if (eligible[p]) eligibleCount++;
     const v = countPolygonVertices(llPolys[p]);
     memberVerts[p] = v;
