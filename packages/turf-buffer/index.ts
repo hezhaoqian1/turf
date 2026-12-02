@@ -2569,7 +2569,8 @@ function ringNetWrappedLon(ring: Position[]): number {
 // lon/lat input densification. Rings with maxLonJump <= 180 are always eligible.
 function isPlanarNonAntimeridianRing(
   ring: Position[],
-  isHole: boolean
+  isHole: boolean,
+  checkPolar = true
 ): boolean {
   if (maxRingLonJump(ring) <= 180) return true;
   if (ring.length < 4) return false;
@@ -2593,25 +2594,27 @@ function isPlanarNonAntimeridianRing(
 
   // Exclude genuine polar-enclosing rings (CCW outer wrapping +360 deg in Northern Hemisphere
   // or -360 deg in Southern Hemisphere, with opposite sign for polar holes).
-  const netWrap = ringNetWrappedLon(ring) * sign;
-  if (Math.abs(netWrap) > 180) {
-    const nVerts = ring.length - 1;
-    let minLat = ring[0][1];
-    let maxLat = minLat;
-    let sumLat = ring[0][1];
-    for (let i = 1; i < nVerts; i++) {
-      const lat = ring[i][1];
-      if (lat < minLat) minLat = lat;
-      else if (lat > maxLat) maxLat = lat;
-      sumLat += lat;
-    }
-    const midLat = 0.5 * (minLat + maxLat);
-    const meanLat = sumLat / nVerts;
-    if (
-      (netWrap > 180 && (midLat >= 0 || meanLat >= 0)) ||
-      (netWrap < -180 && (midLat <= 0 || meanLat <= 0))
-    ) {
-      return false;
+  if (checkPolar) {
+    const netWrap = ringNetWrappedLon(ring) * sign;
+    if (Math.abs(netWrap) > 180) {
+      const nVerts = ring.length - 1;
+      let minLat = ring[0][1];
+      let maxLat = minLat;
+      let sumLat = ring[0][1];
+      for (let i = 1; i < nVerts; i++) {
+        const lat = ring[i][1];
+        if (lat < minLat) minLat = lat;
+        else if (lat > maxLat) maxLat = lat;
+        sumLat += lat;
+      }
+      const midLat = 0.5 * (minLat + maxLat);
+      const meanLat = sumLat / nVerts;
+      if (
+        (netWrap > 180 && (midLat >= 0 || meanLat >= 0)) ||
+        (netWrap < -180 && (midLat <= 0 || meanLat <= 0))
+      ) {
+        return false;
+      }
     }
   }
   return true;
@@ -2621,8 +2624,14 @@ function isPlanarNonAntimeridianRing(
 function isEligibleForInputDensification(rings: Position[][]): boolean {
   if (rings.length === 0) return false;
   if (maxPolygonLonJump(rings) <= 180) return true;
-  for (let r = 0; r < rings.length; r++) {
-    if (!isPlanarNonAntimeridianRing(rings[r], r > 0)) return false;
+  if (!isPlanarNonAntimeridianRing(rings[0], false, true)) return false;
+  const outerIsNonPolar =
+    maxRingLonJump(rings[0]) > 180 ||
+    Math.abs(ringNetWrappedLon(rings[0])) <= 180;
+  for (let r = 1; r < rings.length; r++) {
+    if (!isPlanarNonAntimeridianRing(rings[r], true, !outerIsNonPolar)) {
+      return false;
+    }
   }
   return true;
 }

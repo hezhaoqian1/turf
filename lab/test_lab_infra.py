@@ -5553,3 +5553,160 @@ def test_audit_109_pt2poly_planar_am_seam_split_multipolygon() -> None:
                                 assert ev_bad.verdict == Verdict.SUSPECTED_TURF_BUG, (
                                     f"{label} ({lon},{lat}) bad={bad_val} slipped: {ev_bad.summary}"
                                 )
+
+
+def test_finding_110_1_subdivided_wide_hole_in_wide_planar_polygon() -> None:
+    """Finding #110-1: Subdivided wide (>180 deg) CW holes inside non-polar wide outer rings densify in AEQD."""
+    from oracles import (
+        _aeqd_inverse,
+        _is_eligible_for_input_densification,
+        _is_planar_non_antimeridian_ring,
+        _prepare_buffer_member_expected,
+    )
+    from shapely.geometry import MultiPolygon as ShpMultiPolygon
+    from shapely.geometry import Polygon as ShpPolygon
+    from shapely.geometry.polygon import orient as shapely_orient
+
+    def _unproject_geom(geom_proj: ShpPolygon | ShpMultiPolygon, lon0: float, lat0: float) -> dict:
+        def _rings(p: ShpPolygon) -> list[list[list[float]]]:
+            ccw = shapely_orient(p, sign=1.0)
+            return [
+                [list(_aeqd_inverse(float(x), float(y), lon0, lat0)) for x, y in ccw.exterior.coords],
+                *[
+                    [list(_aeqd_inverse(float(x), float(y), lon0, lat0)) for x, y in h.coords]
+                    for h in ccw.interiors
+                ],
+            ]
+
+        if isinstance(geom_proj, ShpPolygon):
+            return polygon_geom(_rings(geom_proj))
+        return {"type": "MultiPolygon", "coordinates": [_rings(g) for g in geom_proj.geoms]}
+
+    nh_bent = polygon_geom(
+        [
+            [[-120.0, 60.0], [120.0, 60.0], [120.0, 80.0], [-120.0, 80.0], [-120.0, 60.0]],
+            [[-100.0, 65.0], [-100.0, 75.0], [100.0, 75.0], [100.0, 65.0], [0.0, 66.0], [-100.0, 65.0]],
+        ]
+    )
+    nh_collinear = polygon_geom(
+        [
+            [[-120.0, 60.0], [120.0, 60.0], [120.0, 80.0], [-120.0, 80.0], [-120.0, 60.0]],
+            [[-100.0, 65.0], [-100.0, 75.0], [100.0, 75.0], [100.0, 65.0], [0.0, 65.0], [-100.0, 65.0]],
+        ]
+    )
+    sh_bent = polygon_geom(
+        [
+            [[-120.0, -80.0], [120.0, -80.0], [120.0, -60.0], [-120.0, -60.0], [-120.0, -80.0]],
+            [[-100.0, -75.0], [-100.0, -65.0], [0.0, -66.0], [100.0, -65.0], [100.0, -75.0], [-100.0, -75.0]],
+        ]
+    )
+    nh_subdivided_outer_and_hole = polygon_geom(
+        [
+            [[-120.0, 60.0], [120.0, 60.0], [120.0, 80.0], [0.0, 80.0], [-120.0, 80.0], [-120.0, 60.0]],
+            [[-100.0, 65.0], [-100.0, 75.0], [100.0, 75.0], [100.0, 65.0], [0.0, 66.0], [-100.0, 65.0]],
+        ]
+    )
+    sh_subdivided_outer_and_hole = polygon_geom(
+        [
+            [[-120.0, -80.0], [0.0, -80.0], [120.0, -80.0], [120.0, -60.0], [-120.0, -60.0], [-120.0, -80.0]],
+            [[-100.0, -75.0], [-100.0, -65.0], [0.0, -66.0], [100.0, -65.0], [100.0, -75.0], [-100.0, -75.0]],
+        ]
+    )
+    mp_nh = {
+        "type": "MultiPolygon",
+        "coordinates": [
+            nh_bent["coordinates"],
+            [[[-10.0, 83.0], [10.0, 83.0], [10.0, 88.0], [-10.0, 88.0], [-10.0, 83.0]]],
+        ],
+    }
+    mp_sh = {
+        "type": "MultiPolygon",
+        "coordinates": [
+            sh_bent["coordinates"],
+            [[[-10.0, -88.0], [10.0, -88.0], [10.0, -83.0], [-10.0, -83.0], [-10.0, -88.0]]],
+        ],
+    }
+
+    # Direct helper checks: subdivided wide holes inside non-polar outer rings are eligible
+    for poly in (nh_bent, nh_collinear, sh_bent, nh_subdivided_outer_and_hole, sh_subdivided_outer_and_hole):
+        assert _is_eligible_for_input_densification(poly["coordinates"]) is True
+        assert _is_planar_non_antimeridian_ring(poly["coordinates"][1], True) is False
+        assert _is_planar_non_antimeridian_ring(poly["coordinates"][1], True, False) is True
+
+    # Genuine polar caps with holes must remain ineligible and untouched
+    polar_d_holed = polygon_geom(
+        [
+            [[0.0, 50.0], [110.0, 60.0], [170.0, 70.0], [-110.0, 60.0], [0.0, 50.0]],
+            [[50.0, 58.0], [55.0, 65.0], [60.0, 58.0], [50.0, 58.0]],
+        ]
+    )
+    south_polar_d_holed = polygon_geom(
+        [
+            [[0.0, -50.0], [-110.0, -60.0], [170.0, -70.0], [110.0, -60.0], [0.0, -50.0]],
+            [[50.0, -58.0], [60.0, -58.0], [55.0, -65.0], [50.0, -58.0]],
+        ]
+    )
+    for polar_label, polar_geom in (("polar_d_holed", polar_d_holed), ("south_polar_d_holed", south_polar_d_holed)):
+        assert _is_eligible_for_input_densification(polar_geom["coordinates"]) is False, polar_label
+        _, _, _, _, dr_p, orig_pol, _ = _prepare_buffer_member_expected(polar_geom, 0.0, 8)
+        assert dr_p == "" and isinstance(orig_pol, ShpPolygon) and len(orig_pol.exterior.coords) == 5, polar_label
+
+    # Polygon reproducers across r = 0, +10, -1 km
+    for label, geom in (
+        ("nh_bent", nh_bent),
+        ("nh_collinear", nh_collinear),
+        ("sh_bent", sh_bent),
+        ("nh_subdivided_outer_and_hole", nh_subdivided_outer_and_hole),
+        ("sh_subdivided_outer_and_hole", sh_subdivided_outer_and_hole),
+    ):
+        for rad_km in (0.0, 10.0, -1.0):
+            _, l0, p0, _, dr, orig_p, exp_p = _prepare_buffer_member_expected(geom, rad_km * 1000.0, 8)
+            assert dr == "", f"{label} r={rad_km}: unexpected domain_reason={dr}"
+            assert orig_p is not None and orig_p.is_valid, f"{label} r={rad_km}: orig_proj invalid"
+            assert isinstance(exp_p, ShpPolygon) and not exp_p.is_empty and len(exp_p.interiors) == 1, (
+                f"{label} r={rad_km}: expected 1 surviving hole"
+            )
+            good_out = feature(_unproject_geom(exp_p, l0, p0))
+            ev_ok = evaluate_buffer(
+                {"geom": geom, "radius": rad_km, "units": "kilometers", "steps": 8},
+                TurfResult(ok=True, result=good_out),
+            )
+            assert ev_ok.verdict == Verdict.PASS, f"{label} r={rad_km}: {ev_ok}"
+            dropped_out = feature(polygon_geom([good_out["geometry"]["coordinates"][0]]))
+            ev_drop = evaluate_buffer(
+                {"geom": geom, "radius": rad_km, "units": "kilometers", "steps": 8},
+                TurfResult(ok=True, result=dropped_out),
+            )
+            assert ev_drop.verdict == Verdict.SUSPECTED_TURF_BUG, f"{label} r={rad_km} drop masked: {ev_drop}"
+
+        cw_outer_only = feature(polygon_geom([list(reversed(geom["coordinates"][0]))]))
+        ev_cw = evaluate_buffer(
+            {"geom": geom, "radius": 0.0, "units": "kilometers", "steps": 8},
+            TurfResult(ok=True, result=cw_outer_only),
+        )
+        assert ev_cw.verdict == Verdict.SUSPECTED_TURF_BUG, f"{label} r=0 CW flip masked: {ev_cw}"
+
+    # MultiPolygon reproducers across r = 0, +10, -1 km
+    for label, mp_geom in (("mp_nh", mp_nh), ("mp_sh", mp_sh)):
+        for rad_km in (0.0, 10.0, -1.0):
+            _, l0, p0, _, dr, orig_p, exp_p = _prepare_buffer_member_expected(mp_geom, rad_km * 1000.0, 8)
+            assert dr == "", f"{label} r={rad_km}: unexpected domain_reason={dr}"
+            assert orig_p is not None and orig_p.is_valid, f"{label} r={rad_km}: orig_proj invalid"
+            assert isinstance(exp_p, ShpMultiPolygon) and len(exp_p.geoms) == 2, (
+                f"{label} r={rad_km}: expected 2-member MultiPolygon"
+            )
+            hole_counts = sorted(len(g.interiors) for g in exp_p.geoms)
+            assert hole_counts == [0, 1], f"{label} r={rad_km}: unexpected hole counts {hole_counts}"
+            good_out = feature(_unproject_geom(exp_p, l0, p0))
+            ev_ok = evaluate_buffer(
+                {"geom": mp_geom, "radius": rad_km, "units": "kilometers", "steps": 8},
+                TurfResult(ok=True, result=good_out),
+            )
+            assert ev_ok.verdict == Verdict.PASS, f"{label} r={rad_km}: {ev_ok}"
+            dropped_coords = [[rings[0]] for rings in good_out["geometry"]["coordinates"]]
+            dropped_out = feature({"type": "MultiPolygon", "coordinates": dropped_coords})
+            ev_drop = evaluate_buffer(
+                {"geom": mp_geom, "radius": rad_km, "units": "kilometers", "steps": 8},
+                TurfResult(ok=True, result=dropped_out),
+            )
+            assert ev_drop.verdict == Verdict.SUSPECTED_TURF_BUG, f"{label} r={rad_km} drop masked: {ev_drop}"

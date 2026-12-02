@@ -2884,7 +2884,11 @@ def _ring_net_wrapped_lon(ring: list[list[float]]) -> float:
     return total
 
 
-def _is_planar_non_antimeridian_ring(ring: list[list[float]], is_hole: bool) -> bool:
+def _is_planar_non_antimeridian_ring(
+    ring: list[list[float]],
+    is_hole: bool,
+    check_polar: bool = True,
+) -> bool:
     if _ring_max_lon_jump_single(ring) <= 180.0:
         return True
     if len(ring) < 4:
@@ -2899,16 +2903,17 @@ def _is_planar_non_antimeridian_ring(ring: list[list[float]], is_hole: bool) -> 
         and Polygon(ring_360).is_valid
     ):
         return False
-    net_wrap = _ring_net_wrapped_lon(ring) * sign
-    if abs(net_wrap) > 180.0:
-        n_verts = len(ring) - 1
-        lats = [float(ring[i][1]) for i in range(n_verts)]
-        mid_lat = 0.5 * (min(lats) + max(lats))
-        mean_lat = sum(lats) / n_verts
-        if (net_wrap > 180.0 and (mid_lat >= 0.0 or mean_lat >= 0.0)) or (
-            net_wrap < -180.0 and (mid_lat <= 0.0 or mean_lat <= 0.0)
-        ):
-            return False
+    if check_polar:
+        net_wrap = _ring_net_wrapped_lon(ring) * sign
+        if abs(net_wrap) > 180.0:
+            n_verts = len(ring) - 1
+            lats = [float(ring[i][1]) for i in range(n_verts)]
+            mid_lat = 0.5 * (min(lats) + max(lats))
+            mean_lat = sum(lats) / n_verts
+            if (net_wrap > 180.0 and (mid_lat >= 0.0 or mean_lat >= 0.0)) or (
+                net_wrap < -180.0 and (mid_lat <= 0.0 or mean_lat <= 0.0)
+            ):
+                return False
     return True
 
 
@@ -2917,7 +2922,16 @@ def _is_eligible_for_input_densification(rings: list[list[list[float]]]) -> bool
         return False
     if _polygon_max_lon_jump(rings) <= 180.0:
         return True
-    return all(_is_planar_non_antimeridian_ring(ring, r > 0) for r, ring in enumerate(rings))
+    if not _is_planar_non_antimeridian_ring(rings[0], False, True):
+        return False
+    outer_is_non_polar = (
+        _ring_max_lon_jump_single(rings[0]) > 180.0
+        or abs(_ring_net_wrapped_lon(rings[0])) <= 180.0
+    )
+    return all(
+        _is_planar_non_antimeridian_ring(ring, True, not outer_is_non_polar)
+        for ring in rings[1:]
+    )
 
 
 def _has_wide_edge_aeqd_pole_crossing(

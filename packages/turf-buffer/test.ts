@@ -3535,5 +3535,249 @@ test("turf-buffer -- Audit #5 CRITICAL-1 wide (>180 deg) non-antimeridian polygo
     "genuine South Pole cap southPolarD r=0 is not densified across lon=0"
   );
 
+  // Finding #110-1: Subdivided wide (>180 deg) CW holes inside non-polar wide planar outer rings
+  // must NOT be misclassified as polar-enclosing (NH bent, NH collinear, SH bent, and MultiPolygons)
+  const nhSubdividedWideHole: GeoJSON.Polygon = deepFreeze({
+    type: "Polygon",
+    coordinates: [
+      [
+        [-120, 60],
+        [120, 60],
+        [120, 80],
+        [-120, 80],
+        [-120, 60],
+      ],
+      [
+        [-100, 65],
+        [-100, 75],
+        [100, 75],
+        [100, 65],
+        [0, 66],
+        [-100, 65],
+      ],
+    ],
+  });
+  const nhCollinearWideHole: GeoJSON.Polygon = deepFreeze({
+    type: "Polygon",
+    coordinates: [
+      [
+        [-120, 60],
+        [120, 60],
+        [120, 80],
+        [-120, 80],
+        [-120, 60],
+      ],
+      [
+        [-100, 65],
+        [-100, 75],
+        [100, 75],
+        [100, 65],
+        [0, 65],
+        [-100, 65],
+      ],
+    ],
+  });
+  const shSubdividedWideHole: GeoJSON.Polygon = deepFreeze({
+    type: "Polygon",
+    coordinates: [
+      [
+        [-120, -80],
+        [120, -80],
+        [120, -60],
+        [-120, -60],
+        [-120, -80],
+      ],
+      [
+        [-100, -75],
+        [-100, -65],
+        [0, -66],
+        [100, -65],
+        [100, -75],
+        [-100, -75],
+      ],
+    ],
+  });
+  const nhSubdividedOuterAndHole: GeoJSON.Polygon = deepFreeze({
+    type: "Polygon",
+    coordinates: [
+      [
+        [-120, 60],
+        [120, 60],
+        [120, 80],
+        [0, 80],
+        [-120, 80],
+        [-120, 60],
+      ],
+      [
+        [-100, 65],
+        [-100, 75],
+        [100, 75],
+        [100, 65],
+        [0, 66],
+        [-100, 65],
+      ],
+    ],
+  });
+  const shSubdividedOuterAndHole: GeoJSON.Polygon = deepFreeze({
+    type: "Polygon",
+    coordinates: [
+      [
+        [-120, -80],
+        [0, -80],
+        [120, -80],
+        [120, -60],
+        [-120, -60],
+        [-120, -80],
+      ],
+      [
+        [-100, -75],
+        [-100, -65],
+        [0, -66],
+        [100, -65],
+        [100, -75],
+        [-100, -75],
+      ],
+    ],
+  });
+  for (const [label, geom] of [
+    ["nhSubdividedWideHole", nhSubdividedWideHole],
+    ["nhCollinearWideHole", nhCollinearWideHole],
+    ["shSubdividedWideHole", shSubdividedWideHole],
+    ["nhSubdividedOuterAndHole", nhSubdividedOuterAndHole],
+    ["shSubdividedOuterAndHole", shSubdividedOuterAndHole],
+  ] as const) {
+    for (const rad of [0, 10, -1]) {
+      const out = buffer(geom, rad, { units: "kilometers", steps: 8 });
+      t.assert(
+        out && out.geometry.type === "Polygon",
+        `${label} r=${rad}km returns Polygon`
+      );
+      if (out && out.geometry.type === "Polygon") {
+        assertValidPlanarPoly(
+          out.geometry.coordinates,
+          2,
+          `${label} r=${rad}km`
+        );
+      }
+    }
+  }
+
+  const mpNhSubdividedWideHole: GeoJSON.MultiPolygon = deepFreeze({
+    type: "MultiPolygon",
+    coordinates: [
+      nhSubdividedWideHole.coordinates,
+      [
+        [
+          [-10, 83],
+          [10, 83],
+          [10, 88],
+          [-10, 88],
+          [-10, 83],
+        ],
+      ],
+    ],
+  });
+  const mpShSubdividedWideHole: GeoJSON.MultiPolygon = deepFreeze({
+    type: "MultiPolygon",
+    coordinates: [
+      shSubdividedWideHole.coordinates,
+      [
+        [
+          [-10, -88],
+          [10, -88],
+          [10, -83],
+          [-10, -83],
+          [-10, -88],
+        ],
+      ],
+    ],
+  });
+  for (const [label, mpGeom] of [
+    ["mpNhSubdividedWideHole", mpNhSubdividedWideHole],
+    ["mpShSubdividedWideHole", mpShSubdividedWideHole],
+  ] as const) {
+    for (const rad of [0, 10, -1]) {
+      const out = buffer(mpGeom, rad, { units: "kilometers", steps: 8 });
+      t.equal(
+        out?.geometry.type === "MultiPolygon"
+          ? out.geometry.coordinates.length
+          : 0,
+        2,
+        `${label} r=${rad}km returns 2-member MultiPolygon`
+      );
+      if (out && out.geometry.type === "MultiPolygon") {
+        const ringCounts = out.geometry.coordinates
+          .map((poly) => poly.length)
+          .sort((a, b) => a - b);
+        t.deepEqual(
+          ringCounts,
+          [1, 2],
+          `${label} r=${rad}km preserves holed wide member and disjoint sibling`
+        );
+        for (let i = 0; i < out.geometry.coordinates.length; i++) {
+          assertValidPlanarPoly(
+            out.geometry.coordinates[i],
+            out.geometry.coordinates[i].length,
+            `${label} r=${rad}km member[${i}]`
+          );
+        }
+      }
+    }
+  }
+
+  // Genuine polar caps WITH interior holes MUST remain untouched (never densified across lon=0)
+  const polarDHoled: GeoJSON.Polygon = deepFreeze({
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 50],
+        [110, 60],
+        [170, 70],
+        [-110, 60],
+        [0, 50],
+      ],
+      [
+        [50, 58],
+        [55, 65],
+        [60, 58],
+        [50, 58],
+      ],
+    ],
+  });
+  const polarDHoledOut = buffer(polarDHoled, 0);
+  t.equal(
+    polarDHoledOut?.geometry.type === "Polygon"
+      ? polarDHoledOut.geometry.coordinates[0].length
+      : 0,
+    5,
+    "genuine North Pole cap polarD with hole r=0 is not densified across lon=0"
+  );
+  const southPolarDHoled: GeoJSON.Polygon = deepFreeze({
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, -50],
+        [-110, -60],
+        [170, -70],
+        [110, -60],
+        [0, -50],
+      ],
+      [
+        [50, -58],
+        [60, -58],
+        [55, -65],
+        [50, -58],
+      ],
+    ],
+  });
+  const southPolarDHoledOut = buffer(southPolarDHoled, 0);
+  t.equal(
+    southPolarDHoledOut?.geometry.type === "Polygon"
+      ? southPolarDHoledOut.geometry.coordinates[0].length
+      : 0,
+    5,
+    "genuine South Pole cap southPolarD with hole r=0 is not densified across lon=0"
+  );
+
   t.end();
 });
