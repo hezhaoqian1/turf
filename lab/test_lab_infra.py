@@ -5317,3 +5317,239 @@ def test_audit_5_area_major1_and_major3() -> None:
         assert evaluate_area({"geojson": g}, TurfResult(ok=True, result=sp_a)).verdict == Verdict.PASS
         # Ensure buggy 99.4%-dropped value (3.04e12) is caught as SUSPECTED_TURF_BUG
         assert evaluate_area({"geojson": g}, TurfResult(ok=True, result=3.042732e12)).verdict == Verdict.SUSPECTED_TURF_BUG
+
+
+def test_audit_109_pt2poly_planar_am_seam_split_multipolygon() -> None:
+    """[Commit #109] evaluate_point_to_polygon_distance(planar) preserves x=+-180 member seams on AM MultiPolygons."""
+    split_am_mp = {
+        "type": "Feature",
+        "bbox": [170.0, 0.0, -170.0, 10.0],
+        "properties": {},
+        "geometry": {
+            "type": "MultiPolygon",
+            "coordinates": [
+                [[[170.0, 0.0], [180.0, 0.0], [180.0, 10.0], [170.0, 10.0], [170.0, 0.0]]],
+                [[[-180.0, 0.0], [-170.0, 0.0], [-170.0, 10.0], [-180.0, 10.0], [-180.0, 0.0]]],
+            ],
+        },
+    }
+
+    split_am_bare_6d = {
+        "type": "MultiPolygon",
+        "bbox": [170.0, 0.0, 0.0, -170.0, 10.0, 50.0],
+        "coordinates": split_am_mp["geometry"]["coordinates"],
+    }
+
+    # Hole [175..185, 3..7] cut along x=+-180 into two touching C-shaped halves
+    split_am_holed = {
+        "type": "Feature",
+        "bbox": [170.0, 0.0, -170.0, 10.0],
+        "properties": {},
+        "geometry": {
+            "type": "MultiPolygon",
+            "coordinates": [
+                [
+                    [
+                        [170.0, 0.0],
+                        [180.0, 0.0],
+                        [180.0, 3.0],
+                        [175.0, 3.0],
+                        [175.0, 7.0],
+                        [180.0, 7.0],
+                        [180.0, 10.0],
+                        [170.0, 10.0],
+                        [170.0, 0.0],
+                    ]
+                ],
+                [
+                    [
+                        [-180.0, 0.0],
+                        [-170.0, 0.0],
+                        [-170.0, 10.0],
+                        [-180.0, 10.0],
+                        [-180.0, 7.0],
+                        [-175.0, 7.0],
+                        [-175.0, 3.0],
+                        [-180.0, 3.0],
+                        [-180.0, 0.0],
+                    ]
+                ],
+            ],
+        },
+    }
+
+    # Seam-split island [177..183, 4..6] nested inside the seam-split hole
+    split_am_island = {
+        "type": "Feature",
+        "bbox": [170.0, 0.0, -170.0, 10.0],
+        "properties": {},
+        "geometry": {
+            "type": "MultiPolygon",
+            "coordinates": [
+                *split_am_holed["geometry"]["coordinates"],
+                [[[177.0, 4.0], [180.0, 4.0], [180.0, 6.0], [177.0, 6.0], [177.0, 4.0]]],
+                [[[-180.0, 4.0], [-177.0, 4.0], [-177.0, 6.0], [-180.0, 6.0], [-180.0, 4.0]]],
+            ],
+        },
+    }
+
+    # Seam-split MultiPolygon whose east member also has an unsplit interior hole [172..176, 3..7]
+    split_am_member_hole = {
+        "type": "Feature",
+        "bbox": [170.0, 0.0, -170.0, 10.0],
+        "properties": {},
+        "geometry": {
+            "type": "MultiPolygon",
+            "coordinates": [
+                [
+                    [[170.0, 0.0], [180.0, 0.0], [180.0, 10.0], [170.0, 10.0], [170.0, 0.0]],
+                    [[172.0, 3.0], [172.0, 7.0], [176.0, 7.0], [176.0, 3.0], [172.0, 3.0]],
+                ],
+                [[[-180.0, 0.0], [-170.0, 0.0], [-170.0, 10.0], [-180.0, 10.0], [-180.0, 0.0]]],
+            ],
+        },
+    }
+
+    # Invalid 2D-overlapping AM MultiPolygon must remain INVALID_INPUT_DIFF
+    overlapping_am_mp = {
+        "type": "Feature",
+        "bbox": [170.0, 0.0, -170.0, 10.0],
+        "properties": {},
+        "geometry": {
+            "type": "MultiPolygon",
+            "coordinates": [
+                [[[170.0, 0.0], [181.0, 0.0], [181.0, 10.0], [170.0, 10.0], [170.0, 0.0]]],
+                [[[-180.0, 0.0], [-170.0, 0.0], [-170.0, 10.0], [-180.0, 10.0], [-180.0, 0.0]]],
+            ],
+        },
+    }
+    ev_overlap = evaluate_point_to_polygon_distance(
+        {"point": point_geom(179.0, 5.0), "polygon": overlapping_am_mp, "method": "planar", "units": "kilometers"},
+        TurfResult(ok=True, result=-100.0),
+    )
+    assert ev_overlap.verdict == Verdict.INVALID_INPUT_DIFF, ev_overlap.summary
+
+    # Single AM Polygon (not split) still treats [180, 5] as strictly inside (expected_sign == -1)
+    single_am_poly = {
+        "type": "Feature",
+        "bbox": [170.0, 0.0, -170.0, 10.0],
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [
+                [[170.0, 0.0], [-170.0, 0.0], [-170.0, 10.0], [170.0, 10.0], [170.0, 0.0]]
+            ],
+        },
+    }
+
+    with TurfBridge(source_mode="auto") as bridge:
+        live_cases: list[tuple[str, dict, list[tuple[float, float, int]]]] = [
+            (
+                "split_am_mp",
+                split_am_mp,
+                [
+                    (180.0, 5.0, 0),
+                    (-180.0, 5.0, 0),
+                    (179.0, 5.0, -1),
+                    (-179.0, 5.0, -1),
+                    (175.0, 5.0, -1),
+                    (-175.0, 5.0, -1),
+                    (169.0, 5.0, 1),
+                    (0.0, 5.0, 1),
+                ],
+            ),
+            (
+                "split_am_bare_6d",
+                split_am_bare_6d,
+                [(180.0, 5.0, 0), (-180.0, 5.0, 0), (179.0, 5.0, -1), (-179.0, 5.0, -1)],
+            ),
+            (
+                "split_am_holed",
+                split_am_holed,
+                [
+                    (180.0, 5.0, 1),
+                    (-180.0, 5.0, 1),
+                    (178.0, 5.0, 1),
+                    (-178.0, 5.0, 1),
+                    (180.0, 8.5, 0),
+                    (-180.0, 8.5, 0),
+                    (179.0, 8.5, -1),
+                    (-179.0, 8.5, -1),
+                    (172.0, 5.0, -1),
+                    (180.0, 3.0, 0),
+                ],
+            ),
+            (
+                "split_am_island",
+                split_am_island,
+                [
+                    (180.0, 5.0, 0),
+                    (-180.0, 5.0, 0),
+                    (179.0, 5.0, -1),
+                    (-179.0, 5.0, -1),
+                    (176.0, 5.0, 1),
+                    (-176.0, 5.0, 1),
+                    (180.0, 3.5, 1),
+                    (180.0, 8.5, 0),
+                    (179.0, 8.5, -1),
+                ],
+            ),
+            (
+                "split_am_member_hole",
+                split_am_member_hole,
+                [
+                    (174.0, 5.0, 1),
+                    (178.0, 5.0, -1),
+                    (179.0, 5.0, -1),
+                    (180.0, 5.0, 0),
+                    (-180.0, 5.0, 0),
+                    (-179.0, 5.0, -1),
+                    (171.0, 5.0, -1),
+                ],
+            ),
+            (
+                "single_am_poly",
+                single_am_poly,
+                [(180.0, 5.0, -1), (-180.0, 5.0, -1)],
+            ),
+        ]
+
+        for label, poly_obj, pts in live_cases:
+            for lon, lat, exp_sign in pts:
+                for method in ("planar", "geodesic"):
+                    pl = {
+                        "point": point_geom(lon, lat),
+                        "polygon": poly_obj,
+                        "method": method,
+                        "units": "kilometers",
+                    }
+                    res = bridge.call("pointToPolygonDistance", pl)
+                    assert res.ok, f"{label} ({lon},{lat}) {method}: {res.error}"
+                    ev = evaluate_point_to_polygon_distance(pl, res)
+                    assert ev.verdict in (Verdict.PASS, Verdict.EXPECTED_MODEL_DIFF), (
+                        f"{label} ({lon},{lat}) {method}: unexpected {ev.verdict} ({ev.summary})"
+                    )
+                    assert ev.metrics["expected_sign"] == exp_sign, (
+                        f"{label} ({lon},{lat}) {method}: sign={ev.metrics['expected_sign']} != {exp_sign}"
+                    )
+                    if method == "planar":
+                        val = float(res.result)
+                        if exp_sign == 0:
+                            assert val == 0.0
+                            assert ev.verdict == Verdict.PASS
+                            assert ev.metrics["planar_boundary_dist_deg"] <= 1e-12
+                            for bad_val in (-555.975, 1.0, -1e-4):
+                                ev_bad = evaluate_point_to_polygon_distance(pl, TurfResult(ok=True, result=bad_val))
+                                assert ev_bad.verdict == Verdict.SUSPECTED_TURF_BUG, (
+                                    f"{label} ({lon},{lat}) on-seam bad={bad_val} slipped: {ev_bad.summary}"
+                                )
+                        else:
+                            # Inverted sign and off-model perturbations must still be caught as SUSPECTED_TURF_BUG
+                            bad_vals = [-val, val * 1.01, val * 0.99]
+                            if label == "split_am_mp" and abs(lon) == 179.0:
+                                bad_vals.append(-555.9754)
+                            for bad_val in bad_vals:
+                                ev_bad = evaluate_point_to_polygon_distance(pl, TurfResult(ok=True, result=bad_val))
+                                assert ev_bad.verdict == Verdict.SUSPECTED_TURF_BUG, (
+                                    f"{label} ({lon},{lat}) bad={bad_val} slipped: {ev_bad.summary}"
+                                )

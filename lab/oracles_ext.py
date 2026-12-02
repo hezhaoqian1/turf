@@ -1714,6 +1714,32 @@ def _extract_planar_polygon_rings(
     return rings
 
 
+def _unwrap_am_multipolygon_members(poly_geojson: Any) -> list[Polygon]:
+    """Unwrap each RFC 7946 §5.2 AM MultiPolygon member without dissolving x=±180 seams."""
+    if not isinstance(poly_geojson, dict):
+        return []
+    geom = unwrap_geometry(poly_geojson)
+    if geom is None or geom.get("type") != "MultiPolygon":
+        return []
+    coords = geom.get("coordinates")
+    if not isinstance(coords, list):
+        return []
+    is_feature = poly_geojson.get("type") == "Feature"
+    has_geom_bbox = "bbox" in geom
+    members: list[Polygon] = []
+    for poly_coords in coords:
+        member_geom: dict[str, Any] = {"type": "Polygon", "coordinates": poly_coords}
+        if has_geom_bbox:
+            member_geom["bbox"] = geom["bbox"]
+        member_obj: dict[str, Any] = (
+            {**poly_geojson, "geometry": member_geom} if is_feature else member_geom
+        )
+        m_shp, _ = _to_shapely_am_with_flag(member_obj)
+        if isinstance(m_shp, Polygon) and not m_shp.is_empty:
+            members.append(m_shp)
+    return members
+
+
 def evaluate_point_to_line_distance(
     payload: dict[str, Any], turf_res: TurfResult
 ) -> EvalResult:
@@ -2187,12 +2213,27 @@ def evaluate_point_to_polygon_distance(
             summary=f"Invalid input polygon ({explain_validity(poly)})",
         )
 
-    rings_geom = poly_am if has_am and isinstance(poly_am, (Polygon, MultiPolygon)) else poly
+    am_mp_members = _unwrap_am_multipolygon_members(poly_geojson) if has_am else []
+    if am_mp_members:
+        rings_geom: BaseGeometry = MultiPolygon(am_mp_members)
+    else:
+        rings_geom = poly_am if has_am and isinstance(poly_am, (Polygon, MultiPolygon)) else poly
     rings = _extract_planar_polygon_rings(rings_geom, plon, plat, wrap_per_component=has_am)
     sphere_abs_m, wgs84_abs_m = _min_distance_sphere_and_wgs84_m(plon, plat, rings)
 
-    planar_boundary_dist = float(poly.boundary.distance(pt))
-    on_boundary = planar_boundary_dist == 0.0
+    if am_mp_members:
+        planar_boundary_dist = float("inf")
+        for member in am_mp_members:
+            m_minx, _, m_maxx, _ = member.bounds
+            shift = math.ceil((0.5 * (m_minx + m_maxx) - plon) / 360.0 - 0.5)
+            m_plon = plon + 360.0 * shift if shift != 0 else plon
+            d_bnd = float(member.boundary.distance(Point(m_plon, plat)))
+            if d_bnd < planar_boundary_dist:
+                planar_boundary_dist = d_bnd
+        on_boundary = planar_boundary_dist <= 1e-12
+    else:
+        planar_boundary_dist = float(poly.boundary.distance(pt))
+        on_boundary = planar_boundary_dist == 0.0
     strictly_inside = bool(poly.contains(pt))
     expected_sign = 0 if on_boundary else (-1 if strictly_inside else 1)
 
