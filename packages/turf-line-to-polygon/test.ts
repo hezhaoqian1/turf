@@ -3284,3 +3284,710 @@ test("turf-line-to-polygon -- cyclic rotation and CW/CCW reversal invariance for
 
   t.end();
 });
+
+test("turf-line-to-polygon -- spherical geodesic bulges, pole-cut solid angles, meridian tolerance/probes, and unwrapped [0, 360] wide pairs", (t) => {
+  const rotateClosedRing = (ring: Position[], shift: number): Position[] => {
+    const n = ring.length - 1;
+    const s = ((shift % n) + n) % n;
+    const out: Position[] = [];
+    for (let i = 0; i < n; i++) {
+      out.push(ring[(i + s) % n]);
+    }
+    out.push(out[0]);
+    return out;
+  };
+
+  const assertOuterBothOrdersAndOrientations = (
+    outer: Position[],
+    hole: Position[],
+    label: string
+  ): void => {
+    const rotOuter = rotateClosedRing(
+      outer,
+      Math.floor((outer.length - 1) / 2)
+    );
+    const rotHole = rotateClosedRing(hole, Math.floor((hole.length - 1) / 2));
+    const pairs: Array<[string, Position[], Position[]]> = [
+      ["orig", outer, hole],
+      ["rev-outer", outer.slice().reverse(), hole],
+      ["rev-hole", outer, hole.slice().reverse()],
+      ["rot+rev", rotOuter.slice().reverse(), rotHole.slice().reverse()],
+    ];
+    for (const [tag, o, h] of pairs) {
+      const fwd = lineToPolygon(multiLineString([o, h]));
+      t.deepEqual(
+        fwd.geometry.coordinates,
+        [o, h],
+        `${label} (${tag}) [outer, hole] keeps outer first and preserves winding`
+      );
+      const rev = lineToPolygon(multiLineString([h, o]));
+      t.deepEqual(
+        rev.geometry.coordinates,
+        [o, h],
+        `${label} (${tag}) [hole, outer] moves outer first and preserves winding`
+      );
+    }
+  };
+
+  // CRITICAL-1: Polar outer cap with equator-crossing geodesic bulge + disjoint interior AM holes
+  const bulgingNorthCap: Position[] = [
+    [-120, -10],
+    [-60, 60],
+    [0, 60],
+    [60, 60],
+    [120, -10],
+    [-120, -10],
+  ];
+  assertOuterBothOrdersAndOrientations(
+    bulgingNorthCap,
+    [
+      [130, 65],
+      [-130, 65],
+      [180, -15],
+      [130, 65],
+    ],
+    "CRITICAL-1 North polar cap (geodesic bulge to -19.43) + interior AM triangle"
+  );
+  assertOuterBothOrdersAndOrientations(
+    bulgingNorthCap,
+    [
+      [130, -12],
+      [-130, -12],
+      [-130, 65],
+      [130, 65],
+      [130, -12],
+    ],
+    "CRITICAL-1 North polar cap (geodesic bulge) + interior AM rectangle"
+  );
+  // Southern Hemisphere mirror of CRITICAL-1
+  assertOuterBothOrdersAndOrientations(
+    [
+      [120, 10],
+      [60, -60],
+      [0, -60],
+      [-60, -60],
+      [-120, 10],
+      [120, 10],
+    ],
+    [
+      [130, -65],
+      [-130, -65],
+      [180, 15],
+      [130, -65],
+    ],
+    "CRITICAL-1 South polar cap mirror (geodesic bulge to +19.43) + interior AM triangle"
+  );
+  // 180-deg longitude-rotated mirror with C-shaped non-AM hole inside geodesic bulge at lon=0
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-60, -10],
+      [60, -10],
+      [120, 60],
+      [180, 60],
+      [-120, 60],
+      [-60, -10],
+    ],
+    [
+      [-125, 65],
+      [-60, 65],
+      [0, -15],
+      [60, 65],
+      [180, 65],
+      [180, 75],
+      [0, 75],
+      [-125, 75],
+      [-125, 65],
+    ],
+    "CRITICAL-1 180-deg rotated polar cap + C-shaped non-AM hole inside bulge"
+  );
+
+  // CRITICAL-2: Polar outer cap + smaller strictly interior / touching pole-cut holes
+  const southCapPeninsula: Position[] = [
+    [-170, -70],
+    [-120, -70],
+    [-65, -70],
+    [-60, -62],
+    [-55, -70],
+    [0, -70],
+    [60, -70],
+    [120, -70],
+    [170, -70],
+    [-170, -70],
+  ];
+  assertOuterBothOrdersAndOrientations(
+    southCapPeninsula,
+    [
+      [-180, -90],
+      [180, -90],
+      [180, -85],
+      [90, -85],
+      [0, -85],
+      [-59, -85],
+      [-60, -63],
+      [-61, -85],
+      [-120, -85],
+      [-180, -85],
+      [-180, -90],
+    ],
+    "CRITICAL-2 South polar cap (0.335 sr) + interior pole-cut hole with 2-deg peninsula (0.018 sr)"
+  );
+  assertOuterBothOrdersAndOrientations(
+    southCapPeninsula,
+    [
+      [-180, -90],
+      [180, -90],
+      [180, -85],
+      [90, -85],
+      [0, -85],
+      [-59, -85],
+      [-60, -62],
+      [-61, -85],
+      [-120, -85],
+      [-180, -85],
+      [-180, -90],
+    ],
+    "CRITICAL-2 South polar cap + single-vertex-touching pole-cut peninsula hole"
+  );
+  // North Pole mirror of CRITICAL-2 with subdivided pole edge
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-170, 70],
+      [-120, 70],
+      [-65, 70],
+      [-60, 62],
+      [-55, 70],
+      [0, 70],
+      [60, 70],
+      [120, 70],
+      [170, 70],
+      [-170, 70],
+    ],
+    [
+      [-180, 90],
+      [0, 90],
+      [180, 90],
+      [180, 85],
+      [90, 85],
+      [0, 85],
+      [-59, 85],
+      [-60, 63],
+      [-61, 85],
+      [-120, 85],
+      [-180, 85],
+      [-180, 90],
+    ],
+    "CRITICAL-2 North polar cap mirror + pole-cut peninsula hole"
+  );
+  // Coarse 4-vertex South polar outer (-85) + coarse 4-vertex pole-cut inner (-85.1)
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-180, -85],
+      [-90, -85],
+      [0, -85],
+      [90, -85],
+      [-180, -85],
+    ],
+    [
+      [-180, -90],
+      [180, -90],
+      [180, -85.1],
+      [90, -85.1],
+      [0, -85.1],
+      [-90, -85.1],
+      [-180, -85.1],
+      [-180, -90],
+    ],
+    "CRITICAL-2 coarse 4-vtx South cap (-85) + interior 4-vtx pole-cut cap (-85.1)"
+  );
+  // Pole-cut outer + touching smaller pole-cut hole (identical bbox tie broken by solid angle)
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-180, -90],
+      [180, -90],
+      [180, -70],
+      [120, -70],
+      [60, -70],
+      [0, -70],
+      [-55, -70],
+      [-60, -62],
+      [-65, -70],
+      [-120, -70],
+      [-180, -70],
+      [-180, -90],
+    ],
+    [
+      [-180, -90],
+      [180, -90],
+      [180, -85],
+      [90, -85],
+      [0, -85],
+      [-59, -85],
+      [-60, -62],
+      [-61, -85],
+      [-120, -85],
+      [-180, -85],
+      [-180, -90],
+    ],
+    "CRITICAL-2 pole-cut outer + touching smaller pole-cut hole with identical bbox"
+  );
+
+  // CRITICAL-3A: Scaled tolerance in exceedsPolarCapAtMeridian for tiny latSpan (< 1e-9 deg)
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-175, 50],
+      [0, 50],
+      [175, 50],
+      [175, 50 + 5e-10],
+      [0, 50 + 5e-10],
+      [-175, 50 + 5e-10],
+      [-175, 50],
+    ],
+    [
+      [-170, 50 + 2e-10],
+      [0, 50],
+      [170, 50 + 2e-10],
+      [170, 50 + 4e-10],
+      [-170, 50 + 4e-10],
+      [-170, 50 + 2e-10],
+    ],
+    "CRITICAL-3A tiny latSpan=5e-10 planar box (0 AM jumps) + touching polar hole"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-175, -50 - 5e-12],
+      [0, -50 - 5e-12],
+      [175, -50 - 5e-12],
+      [175, -50],
+      [0, -50],
+      [-175, -50],
+      [-175, -50 - 5e-12],
+    ],
+    [
+      [-170, -50 - 4e-12],
+      [170, -50 - 4e-12],
+      [170, -50 - 2e-12],
+      [0, -50],
+      [-170, -50 - 2e-12],
+      [-170, -50 - 4e-12],
+    ],
+    "CRITICAL-3A South mirror tiny latSpan=5e-12 planar box + touching polar hole"
+  );
+
+  // CRITICAL-3B: Multi-touch zigzag touching all 5 hardcoded quantile probe longitudes
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-175, 50],
+      [0, 50],
+      [175, 50],
+      [175, 71],
+      [0, 71],
+      [-175, 71],
+      [-175, 50],
+    ],
+    [
+      [-170, 50],
+      [-125, 51],
+      [-85, 50],
+      [-40, 51],
+      [0, 50],
+      [40, 51],
+      [85, 50],
+      [125, 51],
+      [170, 50],
+      [170, 70],
+      [-170, 70],
+      [-170, 50],
+    ],
+    "CRITICAL-3B 5-probe-touching zigzag hole inside planar box [-175..175]x[50..71]"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-175, -71],
+      [0, -71],
+      [175, -71],
+      [175, -50],
+      [0, -50],
+      [-175, -50],
+      [-175, -71],
+    ],
+    [
+      [-170, -70],
+      [170, -70],
+      [170, -50],
+      [125, -51],
+      [85, -50],
+      [40, -51],
+      [0, -50],
+      [-40, -51],
+      [-85, -50],
+      [-125, -51],
+      [-170, -50],
+      [-170, -70],
+    ],
+    "CRITICAL-3B South mirror 5-probe-touching zigzag hole inside planar box"
+  );
+
+  // MAJOR-1: Unwrapped [0, 360] and [-360, 0] wide planar outer + subdivided touching hole
+  assertOuterBothOrdersAndOrientations(
+    [
+      [10, 50],
+      [350, 50],
+      [350, 70],
+      [10, 70],
+      [10, 50],
+    ],
+    [
+      [20, 50],
+      [340, 50],
+      [340, 65],
+      [180, 65],
+      [20, 65],
+      [20, 50],
+    ],
+    "MAJOR-1 unwrapped [0, 360] box [10..350]x[50..70] + subdivided touching hole"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [10, 0],
+      [350, 0],
+      [350, 20],
+      [10, 20],
+      [10, 0],
+    ],
+    [
+      [20, 0],
+      [340, 0],
+      [340, 15],
+      [180, 15],
+      [20, 15],
+      [20, 0],
+    ],
+    "MAJOR-1 equator unwrapped [0, 360] box [10..350]x[0..20] + subdivided touching hole"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [10, -10],
+      [350, -10],
+      [350, 20],
+      [10, 20],
+      [10, -10],
+    ],
+    [
+      [20, -10],
+      [340, -10],
+      [340, 15],
+      [180, 15],
+      [20, 15],
+      [20, -10],
+    ],
+    "MAJOR-1 cross-equator [0, 360] box [10..350]x[-10..20] + subdivided touching hole"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-350, 50],
+      [-10, 50],
+      [-10, 70],
+      [-350, 70],
+      [-350, 50],
+    ],
+    [
+      [-340, 50],
+      [-20, 50],
+      [-20, 65],
+      [-180, 65],
+      [-340, 65],
+      [-340, 50],
+    ],
+    "MAJOR-1 unwrapped [-360, 0] mirror box + subdivided touching hole"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [10, 50],
+      [350, 50],
+      [350, 70],
+      [180, 70],
+      [10, 70],
+      [10, 50],
+    ],
+    [
+      [20, 50],
+      [340, 50],
+      [340, 65],
+      [180, 65],
+      [20, 65],
+      [20, 50],
+    ],
+    "MAJOR-1 5-vtx unwrapped [0, 360] box + 5-vtx touching hole (both isPolar)"
+  );
+
+  // Blocker 1: Full-lon cylindrical solid-angle continuity (jittered/off-center bands & mixed-frame polar holes)
+  const makePolarCircle36 = (lat: number): Position[] => {
+    const pts: Position[] = [];
+    for (let i = 0; i < 36; i++) {
+      pts.push([-180 + i * 10, lat]);
+    }
+    pts.push(pts[0].slice());
+    return pts;
+  };
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-180, 10],
+      [1e-5, 10],
+      [180, 10],
+      [180, 85],
+      [1e-5, 85],
+      [-180, 85],
+      [-180, 10],
+    ],
+    [
+      [-180, 30],
+      [180, 30],
+      [180, 80],
+      [-180, 80],
+      [-180, 30],
+    ],
+    "Blocker-1 same-frame 6-vtx jittered full-lon band [10..85] + inner band [30..80]"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-180, 50],
+      [50, 50],
+      [180, 50],
+      [180, 85],
+      [-180, 85],
+      [-180, 50],
+    ],
+    [
+      [-180, 51],
+      [180, 51],
+      [180, 84],
+      [-180, 84],
+      [-180, 51],
+    ],
+    "Blocker-1 same-frame 5-vtx off-center full-lon band [50..85] + inner band [51..84]"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [0, 10],
+      [180.00001, 10],
+      [360, 10],
+      [360, 85],
+      [180.00001, 85],
+      [0, 85],
+      [0, 10],
+    ],
+    makePolarCircle36(35),
+    "Blocker-1 mixed-frame [0..360] jittered band [10..85] + [-180..180] polar(35)"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [0, 50],
+      [230, 50],
+      [360, 50],
+      [360, 85],
+      [0, 85],
+      [0, 50],
+    ],
+    makePolarCircle36(54),
+    "Blocker-1 mixed-frame [0..360] off-center band [50..85] + [-180..180] polar(54)"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-180, -90],
+      [180, -90],
+      [180, -85],
+      [1e-5, -85],
+      [-180, -85],
+      [-180, -90],
+    ],
+    makePolarCircle36(-86),
+    "Blocker-1 pole-cut cap with jittered 180-deg coastline split + interior polar(-86)"
+  );
+
+  // Blocker 2: Unwrapped [0, 360] / [-360, 0] geodesic-bulge guard & flat equator cap guard
+  assertOuterBothOrdersAndOrientations(
+    [
+      [60, -10],
+      [120, 60],
+      [180, 60],
+      [240, 60],
+      [300, -10],
+      [60, -10],
+    ],
+    [
+      [310, -12],
+      [50, -12],
+      [50, 65],
+      [310, 65],
+      [310, -12],
+    ],
+    "Blocker-2 CRITICAL-1 shifted to [0, 360] polar cap + interior AM rectangle"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-300, -10],
+      [-240, 60],
+      [-180, 60],
+      [-120, 60],
+      [-60, -10],
+      [-300, -10],
+    ],
+    [
+      [-50, -12],
+      [-310, -12],
+      [-310, 65],
+      [-50, 65],
+      [-50, -12],
+    ],
+    "Blocker-2 CRITICAL-1 shifted to [-360, 0] polar cap + interior AM rectangle"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [300, 10],
+      [240, -60],
+      [180, -60],
+      [120, -60],
+      [60, 10],
+      [300, 10],
+    ],
+    [
+      [310, 12],
+      [50, 12],
+      [50, -65],
+      [310, -65],
+      [310, 12],
+    ],
+    "Blocker-2 CRITICAL-1 South Hemisphere mirror in [0, 360] + interior AM rectangle"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [10, 0],
+      [100, 0],
+      [190, 0],
+      [280, 0],
+      [10, 0],
+    ],
+    [
+      [5, 0],
+      [95, 60],
+      [185, 60],
+      [275, 60],
+      [355, 0],
+      [5, 0],
+    ],
+    "Blocker-2 flat [0, 360] equator cap (latSpan=0) + touching polar hole"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [10, 0],
+      [100, 0],
+      [190, 0],
+      [280, 0],
+      [10, 0],
+    ],
+    [
+      [355, 0],
+      [5, 0],
+      [5, 60],
+      [355, 60],
+      [355, 0],
+    ],
+    "Blocker-2 flat [0, 360] equator cap (latSpan=0) + touching 4-vtx hole"
+  );
+
+  // Near-hemispheric polar caps where geodesic bulge flips smaller-cap polarPole across 2*pi
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-281.615, 20.728],
+      [-230.808, -45.169],
+      [-180, -45.169],
+      [-129.192, -45.169],
+      [-78.385, 20.728],
+      [-281.615, 20.728],
+    ],
+    [
+      [-71.891, 25.021],
+      [-288.109, 25.021],
+      [-288.109, -53.051],
+      [-71.891, -53.051],
+      [-71.891, 25.021],
+    ],
+    "Near-hemispheric [-360, 0] South polar cap (polarPole flipped to +1) + interior AM rect"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-103.933, 17.713],
+      [-51.967, -41.94],
+      [0, -41.94],
+      [51.967, -41.94],
+      [103.933, 17.713],
+      [-103.933, 17.713],
+    ],
+    [
+      [120.273, 24.451],
+      [-120.273, 24.451],
+      [-120.273, -55.571],
+      [120.273, -55.571],
+      [120.273, 24.451],
+    ],
+    "Near-hemispheric [-180, 180] South polar cap (polarPole flipped to +1) + interior AM rect"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [75, -18],
+      [127.5, 43],
+      [180, 43],
+      [232.5, 43],
+      [285, -18],
+      [75, -18],
+    ],
+    [
+      [295, -24],
+      [65, -24],
+      [65, 52],
+      [295, 52],
+      [295, -24],
+    ],
+    "Near-hemispheric [0, 360] North polar cap (polarPole flipped to -1) + interior AM rect"
+  );
+
+  // Cross-equator unwrapped [-360, 0] and [0, 360] wide planar boxes whose own geodesic exceeds hole's bulge
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-323.345, -11.569],
+      [-46.405, -11.569],
+      [-46.405, 14.518],
+      [-323.345, 14.518],
+      [-323.345, -11.569],
+    ],
+    [
+      [-308.45, -7.881],
+      [-57.917, -7.881],
+      [-57.917, 10.566],
+      [-183.184, 10.566],
+      [-308.45, 10.566],
+      [-308.45, -7.881],
+    ],
+    "Cross-equator [-360, 0] planar box exceeding subdivided hole's south geodesic bulge"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [22.884, -19.041],
+      [314.928, -19.041],
+      [314.928, 6.891],
+      [22.884, 6.891],
+      [22.884, -19.041],
+    ],
+    [
+      [42.187, -15.413],
+      [302.893, -15.413],
+      [302.893, 6.891],
+      [172.54, 6.891],
+      [42.187, 6.891],
+      [42.187, -15.413],
+    ],
+    "Cross-equator [0, 360] planar box exceeding top-touching subdivided hole's south geodesic bulge"
+  );
+
+  t.end();
+});
