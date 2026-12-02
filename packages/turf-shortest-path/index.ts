@@ -185,8 +185,28 @@ function shortestPath(
     rawEast - rawWest > 150 ||
     rawWest - lonMargin <= -180 ||
     rawEast + lonMargin >= 180;
-  const useLinearBox = hitsPole || crossesLonWrap;
-  let box: BBox;
+  let useLinearBox = hitsPole || crossesLonWrap;
+  let box: BBox = rawBox;
+  if (!useLinearBox) {
+    box = bbox(scale(bboxPolygon(rawBox), 1.15)); // extend 15%
+    if (
+      !Number.isFinite(box[0]) ||
+      !Number.isFinite(box[1]) ||
+      !Number.isFinite(box[2]) ||
+      !Number.isFinite(box[3]) ||
+      (rawWest >= -180 && box[0] < -180) ||
+      (rawEast <= 180 && box[2] > 180) ||
+      box[2] - box[0] > 150 ||
+      box[1] <= -POLE_LIMIT ||
+      box[3] >= POLE_LIMIT ||
+      box[0] > rawWest ||
+      box[2] < rawEast ||
+      box[1] > rawSouth ||
+      box[3] < rawNorth
+    ) {
+      useLinearBox = true;
+    }
+  }
   if (useLinearBox) {
     const westBound =
       rawWest >= -180
@@ -200,15 +220,13 @@ function shortestPath(
       eastBound,
       Math.min(POLE_LIMIT, rawNorth + latMargin),
     ];
-  } else {
-    box = bbox(scale(bboxPolygon(rawBox), 1.15)); // extend 15%
   }
   const [west, south, east, north] = box;
 
   const refLat =
-    hitsPole && south <= 0 && north >= 0
+    south <= 0 && north >= 0
       ? 0
-      : hitsPole && Math.abs(north) < Math.abs(south)
+      : Math.abs(north) < Math.abs(south)
         ? north
         : south;
   const useUnwrappedWidth = useLinearBox || east - west > 150;

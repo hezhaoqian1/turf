@@ -948,3 +948,281 @@ test("turf-shortest-path -- admissible diagonal heuristic matches exact step cos
 
   t.end();
 });
+
+function isValidWgs84Path(coords: number[][]): boolean {
+  return (
+    coords.length >= 2 &&
+    coords.every(
+      (c) =>
+        Number.isFinite(c[0]) &&
+        Number.isFinite(c[1]) &&
+        c[0] >= -180 &&
+        c[0] <= 180 &&
+        c[1] > -90 &&
+        c[1] < 90
+    )
+  );
+}
+
+test("turf-shortest-path -- southern hemisphere and cross-equator reference latitude (SHP-9)", (t) => {
+  // Repro 1: SH route [10, -85] -> [60, -20] where refLat=south collapses horizontal grid
+  const obsSh = makePolygonFeature([
+    [
+      [30, -60],
+      [40, -60],
+      [40, -50],
+      [30, -50],
+      [30, -60],
+    ],
+  ]);
+  let pathSh: ReturnType<typeof shortestPath> | undefined;
+  t.doesNotThrow(() => {
+    pathSh = shortestPath([10, -85], [60, -20], {
+      obstacles: obsSh,
+      resolution: 100,
+    });
+  }, "SH route [10,-85]->[60,-20] does not throw false no-path-found");
+  t.ok(
+    pathSh !== undefined &&
+      isValidWgs84Path(pathSh.geometry.coordinates) &&
+      !pathCrossesRectInterior(pathSh.geometry.coordinates, 30, -60, 40, -50),
+    "SH route [10,-85]->[60,-20] stays within WGS84 bounds and avoids obstacle"
+  );
+
+  // Repro 2: Cross-equator route [-179, -73] -> [-179, 67] near antimeridian
+  const obsCrossEq = makePolygonFeature([
+    [
+      [-179, -10],
+      [-175, -10],
+      [-175, 10],
+      [-179, 10],
+      [-179, -10],
+    ],
+  ]);
+  let pathCrossEq: ReturnType<typeof shortestPath> | undefined;
+  t.doesNotThrow(() => {
+    pathCrossEq = shortestPath([-179, -73], [-179, 67], {
+      obstacles: obsCrossEq,
+      resolution: 100,
+    });
+  }, "cross-equator route [-179,-73]->[-179,67] does not throw false no-path-found");
+  t.ok(
+    pathCrossEq !== undefined &&
+      isValidWgs84Path(pathCrossEq.geometry.coordinates) &&
+      !pathCrossesRectInterior(
+        pathCrossEq.geometry.coordinates,
+        -179,
+        -10,
+        -175,
+        10
+      ),
+    "cross-equator route [-179,-73]->[-179,67] stays within WGS84 bounds and avoids obstacle"
+  );
+
+  // Repro 3: Wide high-lat SH route [-150, -89] -> [150, -80] where hitsPole=false collapsed columns to 158 deg
+  const obsShWide = makePolygonFeature([
+    [
+      [-10, -86],
+      [10, -86],
+      [10, -83],
+      [-10, -83],
+      [-10, -86],
+    ],
+  ]);
+  let pathShWide: ReturnType<typeof shortestPath> | undefined;
+  t.doesNotThrow(() => {
+    pathShWide = shortestPath([-150, -89], [150, -80], {
+      obstacles: obsShWide,
+      resolution: 100,
+    });
+  }, "wide SH route [-150,-89]->[150,-80] does not throw");
+  const shWideCoords = pathShWide?.geometry.coordinates ?? [];
+  const maxLonShWide =
+    shWideCoords.length > 0
+      ? Math.max(...shWideCoords.map((c) => c[0]))
+      : Infinity;
+  t.ok(
+    pathShWide !== undefined &&
+      isValidWgs84Path(shWideCoords) &&
+      !pathCrossesRectInterior(shWideCoords, -10, -86, 10, -83) &&
+      maxLonShWide <= 155,
+    `wide SH route [-150,-89]->[150,-80] avoids grid collapse overshoot and obstacle (maxLon=${maxLonShWide.toFixed(2)} deg)`
+  );
+
+  // Tight obstacle blocking the single interior column when SH refLat collapses to -89.675
+  const obsShWideTall = makePolygonFeature([
+    [
+      [-10, -88.8],
+      [10, -88.8],
+      [10, -82],
+      [-10, -82],
+      [-10, -88.8],
+    ],
+  ]);
+  let pathShWideTall: ReturnType<typeof shortestPath> | undefined;
+  t.doesNotThrow(() => {
+    pathShWideTall = shortestPath([-150, -89], [150, -80], {
+      obstacles: obsShWideTall,
+      resolution: 100,
+    });
+  }, "wide SH route [-150,-89]->[150,-80] with tall barrier does not collapse grid");
+  t.ok(
+    pathShWideTall !== undefined &&
+      isValidWgs84Path(pathShWideTall.geometry.coordinates) &&
+      !pathCrossesRectInterior(
+        pathShWideTall.geometry.coordinates,
+        -10,
+        -88.8,
+        10,
+        -82
+      ),
+    "wide SH route with tall barrier stays within WGS84 bounds and avoids obstacle"
+  );
+
+  // Repro 4: [10, 0] -> [155, -83.5] combining SH/equator refLat and Mercator scale blowup
+  const obsBlowup = makePolygonFeature([
+    [
+      [70, -50],
+      [90, -50],
+      [90, -30],
+      [70, -30],
+      [70, -50],
+    ],
+  ]);
+  let pathBlowup: ReturnType<typeof shortestPath> | undefined;
+  t.doesNotThrow(() => {
+    pathBlowup = shortestPath([10, 0], [155, -83.5], {
+      obstacles: obsBlowup,
+      resolution: 100,
+    });
+  }, "route [10,0]->[155,-83.5] does not throw");
+  t.ok(
+    pathBlowup !== undefined &&
+      isValidWgs84Path(pathBlowup.geometry.coordinates) &&
+      !pathCrossesRectInterior(
+        pathBlowup.geometry.coordinates,
+        70,
+        -50,
+        90,
+        -30
+      ),
+    "route [10,0]->[155,-83.5] stays within [-180,180]x(-90,90) and avoids obstacle"
+  );
+
+  t.end();
+});
+
+test("turf-shortest-path -- Mercator scale overflow fallback guards (SHP-10)", (t) => {
+  // Repro 5: Bering/Chukchi Sea [-179, 70] -> [-179, 85] where scale(1.15) pushes west past -180
+  const obsBering = makePolygonFeature([
+    [
+      [-179, 76],
+      [-169, 76],
+      [-169, 79],
+      [-179, 79],
+      [-179, 76],
+    ],
+  ]);
+  let pathBering: ReturnType<typeof shortestPath> | undefined;
+  t.doesNotThrow(() => {
+    pathBering = shortestPath([-179, 70], [-179, 85], {
+      obstacles: obsBering,
+      resolution: 50,
+    });
+  }, "Bering/Chukchi route [-179,70]->[-179,85] does not throw");
+  t.ok(
+    pathBering !== undefined &&
+      isValidWgs84Path(pathBering.geometry.coordinates) &&
+      !pathCrossesRectInterior(
+        pathBering.geometry.coordinates,
+        -179,
+        76,
+        -169,
+        79
+      ),
+    "Bering/Chukchi route [-179,70]->[-179,85] stays within [-180,180] and avoids obstacle"
+  );
+
+  // Repro 6: [10, 0] -> [155, -83.7205] where Mercator scale hits south=-90 and throws
+  const obsSouth90 = makePolygonFeature([
+    [
+      [70, -50],
+      [90, -50],
+      [90, -30],
+      [70, -30],
+      [70, -50],
+    ],
+  ]);
+  let pathSouth90: ReturnType<typeof shortestPath> | undefined;
+  t.doesNotThrow(() => {
+    pathSouth90 = shortestPath([10, 0], [155, -83.7205], {
+      obstacles: obsSouth90,
+      resolution: 100,
+    });
+  }, "route [10,0]->[155,-83.7205] does not hit south=-90 and throw");
+  t.ok(
+    pathSouth90 !== undefined &&
+      isValidWgs84Path(pathSouth90.geometry.coordinates) &&
+      !pathCrossesRectInterior(
+        pathSouth90.geometry.coordinates,
+        70,
+        -50,
+        90,
+        -30
+      ),
+    "route [10,0]->[155,-83.7205] stays within [-180,180]x(-90,90) and avoids obstacle"
+  );
+
+  // Symmetric east-antimeridian and northern-pole Mercator overflow guards
+  const obsEastAnti = makePolygonFeature([
+    [
+      [169, 76],
+      [179, 76],
+      [179, 79],
+      [169, 79],
+      [169, 76],
+    ],
+  ]);
+  const pathEastAnti = shortestPath([179, 70], [179, 85], {
+    obstacles: obsEastAnti,
+    resolution: 50,
+  });
+  t.ok(
+    isValidWgs84Path(pathEastAnti.geometry.coordinates) &&
+      !pathCrossesRectInterior(
+        pathEastAnti.geometry.coordinates,
+        169,
+        76,
+        179,
+        79
+      ),
+    "east-antimeridian high-lat route [179,70]->[179,85] stays within [-180,180] and avoids obstacle"
+  );
+
+  const obsNorth90 = makePolygonFeature([
+    [
+      [70, 30],
+      [90, 30],
+      [90, 50],
+      [70, 50],
+      [70, 30],
+    ],
+  ]);
+  const pathNorth90 = shortestPath([10, 0], [155, 83.7205], {
+    obstacles: obsNorth90,
+    resolution: 100,
+  });
+  t.ok(
+    isValidWgs84Path(pathNorth90.geometry.coordinates) &&
+      !pathCrossesRectInterior(
+        pathNorth90.geometry.coordinates,
+        70,
+        30,
+        90,
+        50
+      ),
+    "symmetric NH route [10,0]->[155,83.7205] stays within [-180,180]x(-90,90) and avoids obstacle"
+  );
+
+  t.end();
+});
