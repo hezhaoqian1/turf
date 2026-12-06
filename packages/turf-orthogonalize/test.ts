@@ -686,3 +686,372 @@ test("orthogonalize -- does not mutate input", (t) => {
   t.deepEqual(nearSquare, before);
   t.end();
 });
+
+test("orthogonalize -- leaves RFC 7946 polar-cap rings unchanged", (t) => {
+  const northCap = polygon([
+    [
+      [-180, 89.20135927255093],
+      [-102.07241749169935, 88.69950697286738],
+      [-60.93624683385275, 87.9421419028383],
+      [-29.24741534606642, 87.39642432395993],
+      [0, 87.20135927255092],
+      [29.24741534606642, 87.39642432395993],
+      [60.93624683385269, 87.9421419028383],
+      [102.0724174916993, 88.69950697286738],
+      [180, 89.20135927255093],
+      [180, 90],
+      [0, 90],
+      [-180, 90],
+      [-180, 89.20135927255093],
+    ],
+  ]);
+  const southCap = polygon([
+    northCap.geometry.coordinates[0].map(([lon, lat]) => [lon, -lat]).reverse(),
+  ]);
+  const apexCap = polygon([
+    [
+      [-180, 85],
+      [-60, 85.2],
+      [60, 84.8],
+      [180, 85],
+      [0, 90],
+      [-180, 85],
+    ],
+  ]);
+  const twoVertexRimCap = polygon([
+    [
+      [-180, 85],
+      [180, 85.5],
+      [180, 90],
+      [-180, 90],
+      [-180, 85],
+    ],
+  ]);
+  for (const [label, cap] of [
+    ["north RFC 7946 cap", northCap],
+    ["south RFC 7946 cap", southCap],
+    ["single-pole-apex cap", apexCap],
+    ["2-vertex-rim polar cap", twoVertexRimCap],
+  ] as const) {
+    t.deepEqual(orthogonalize(cap), cap, label);
+    const reversed = polygon([[...cap.geometry.coordinates[0]].reverse()]);
+    t.deepEqual(orthogonalize(reversed), reversed, `${label} reversed`);
+  }
+  t.end();
+});
+
+test("orthogonalize -- rejects shared-vertex overlaps and new shared walls", (t) => {
+  // Pure flat-corner straightening (zero short edges) crossing into neighbor through shared vertices
+  const bDip: Position[] = [
+    [0, 0],
+    [1, 0],
+    [1, 1],
+    [0, 1],
+    [0, 0.563],
+    [-0.001, 0.543],
+    [0, 0.523],
+    [0, 0.52],
+    [-0.001, 0.5],
+    [0, 0.48],
+    [0, 0],
+  ];
+  const flatOpts = { toleranceDegrees: 0, diagonalToleranceDegrees: 0 };
+  const bDipSq = orthogonalize(polygon([bDip]), flatOpts).geometry
+    .coordinates[0];
+  const pTop = bDipSq[6];
+  const pBot = bDipSq[7];
+  const aPlug: Position[] = [
+    [-0.01, 0.5215],
+    [...pBot],
+    [-0.00005, 0.5215],
+    [...pTop],
+    [-0.01, 0.5215],
+  ];
+  const mpFlat = multiPolygon([[aPlug], [bDip]]);
+  t.deepEqual(
+    orthogonalize(mpFlat, flatOpts),
+    mpFlat,
+    "rejects MultiPolygon interior overlap crossing via shared vertices"
+  );
+
+  // MultiPolygon parts overlapping via shared vertices (single isolated short edge)
+  const bSingle: Position[] = [
+    [1, 1],
+    [0, 1],
+    [0, 0.01],
+    [0.005, 0.006],
+    [0.007, 0.0048],
+    [0.01, 0],
+    [1, 0],
+    [1, 1],
+  ];
+  const aSingle: Position[] = [
+    [-0.002, -0.002],
+    [0.01, 0],
+    [0.007, 0.0042],
+    [0.005, 0.006],
+    [-0.002, -0.002],
+  ];
+  const mpSingle = multiPolygon([[aSingle], [bSingle]]);
+  t.deepEqual(
+    orthogonalize(mpSingle, { diagonalToleranceDegrees: 0 }),
+    mpSingle,
+    "rejects MultiPolygon shared-vertex overlap after isolated short-edge merge"
+  );
+
+  const bDipRev = [...bDip].reverse();
+  const bDipRevSq = orthogonalize(polygon([bDipRev]), flatOpts).geometry
+    .coordinates[0];
+  const rBot = bDipRevSq[3];
+  const rTop = bDipRevSq[4];
+  const aPlugRev: Position[] = [
+    [-0.01, 0.5215],
+    [...rTop],
+    [-0.00005, 0.5215],
+    [...rBot],
+    [-0.01, 0.5215],
+  ];
+  const outerBox: Position[] = [
+    [-0.2, -0.2],
+    [1.2, -0.2],
+    [1.2, 1.2],
+    [-0.2, 1.2],
+    [-0.2, -0.2],
+  ];
+  const twoHoles = polygon([outerBox, aPlugRev, bDipRev]);
+  t.deepEqual(
+    orthogonalize(twoHoles, flatOpts),
+    twoHoles,
+    "rejects two holes newly overlapping via shared vertices"
+  );
+
+  // Single hole starting inside concave outer ring and partially escaping through shared vertices
+  const concaveOuter: Position[] = [
+    [-0.2, -0.2],
+    [1.2, -0.2],
+    [1.2, 1.2],
+    [-0.2, 1.2],
+    [-0.2, 0.523],
+    [...rTop],
+    [-0.00005, 0.5215],
+    [...rBot],
+    [-0.2, 0.52],
+    [-0.2, -0.2],
+  ];
+  const escapingHole = polygon([concaveOuter, bDipRev]);
+  t.deepEqual(
+    orthogonalize(escapingHole, flatOpts),
+    escapingHole,
+    "rejects hole partially escaping concave outer via shared vertices"
+  );
+
+  // Disjoint MultiPolygon parts moving onto a newly formed collinear shared wall
+  const aWall: Position[] = [
+    [-0.01, 0.52],
+    [...pBot],
+    [...pTop],
+    [-0.01, 0.523],
+    [-0.01, 0.52],
+  ];
+  const mpWall = multiPolygon([[aWall], [bDip]]);
+  t.deepEqual(
+    orthogonalize(mpWall, flatOpts),
+    mpWall,
+    "rejects newly formed collinear shared wall"
+  );
+  t.end();
+});
+
+test("orthogonalize -- preserves multi-segment curved bays", (t) => {
+  const bigRing: Position[] = [
+    [0, 0],
+    [0.1, 0.001],
+    [0.1, 0.1],
+  ];
+  for (let i = 0; i < 40; i++) {
+    const theta = (i / 40) * Math.PI;
+    bigRing.push([
+      0.05 + 0.0005 * Math.cos(theta),
+      0.1 + 0.0005 * Math.sin(theta),
+    ]);
+  }
+  bigRing.push([0, 0.1], [0, 0]);
+  const bigOut = orthogonalize(polygon([bigRing])).geometry.coordinates[0];
+  t.ok(bigOut.length >= 20, `keeps 176m arc curve (${bigOut.length} verts)`);
+  t.ok(
+    Math.max(...bigOut.map((p) => p[1])) > 0.1004,
+    "preserves 176m arc peak depth"
+  );
+
+  const jogRing: Position[] = [
+    [0, 0],
+    [0.01, 0.0001],
+    [0.01, 0.01],
+  ];
+  for (let i = 1; i <= 20; i++) {
+    const u = i / 20;
+    jogRing.push([
+      0.005 - (u - 0.5) * 0.00008,
+      0.01 + Math.sin(u * Math.PI) * 0.00005,
+    ]);
+  }
+  jogRing.push([0, 0.01], [0, 0]);
+  const jogOut = orthogonalize(polygon([jogRing])).geometry.coordinates[0];
+  t.ok(jogOut.length >= 12, `keeps 16m arc curve (${jogOut.length} verts)`);
+  t.ok(
+    Math.max(...jogOut.map((p) => p[1])) > 0.01004,
+    "preserves 16m arc peak depth"
+  );
+  t.end();
+});
+
+test("orthogonalize -- handles null options, 180° non-polar rings, and vertex-0 NaN", (t) => {
+  type Opts = Parameters<typeof orthogonalize>[1];
+  t.deepEqual(
+    orthogonalize(nearSquare, null as unknown as Opts),
+    orthogonalize(nearSquare),
+    "options = null uses defaults"
+  );
+  for (const bad of ["bad", 123, true, []]) {
+    t.throws(
+      () => orthogonalize(nearSquare, bad as unknown as Opts),
+      /options must be an object/,
+      `rejects non-object options: ${JSON.stringify(bad)}`
+    );
+  }
+  t.throws(
+    () =>
+      orthogonalize(nearSquare, {
+        toleranceDegrees: "15" as unknown as number,
+      }),
+    /toleranceDegrees must be between 0 and 45/,
+    "rejects non-numeric tolerance"
+  );
+
+  const rect180 = polygon([
+    [
+      [-90, 0],
+      [90, 0.5],
+      [90, 10],
+      [-90, 10],
+      [-90, 0],
+    ],
+  ]);
+  t.notDeepEqual(
+    orthogonalize(rect180),
+    rect180,
+    "squares exact 180°-wide non-polar rectangle"
+  );
+
+  const nanV0: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [NaN, 0],
+        [0, 0.001],
+        [0.001, 0.001],
+        [NaN, 0],
+      ],
+    ],
+  };
+  const nanV0Out = orthogonalize(nanV0);
+  t.ok(
+    Number.isNaN(nanV0Out.coordinates[0][0][0]) &&
+      Number.isNaN(nanV0Out.coordinates[0][3][0]),
+    "closed ring with vertex-0 NaN is returned unchanged"
+  );
+
+  const nanUnclosed: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [NaN, 0],
+        [0, 0.001],
+        [0.001, 0.001],
+        [0, 0],
+      ],
+    ],
+  };
+  t.throws(
+    () => orthogonalize(nanUnclosed),
+    /First and last Position are not equivalent/,
+    "unclosed ring with vertex-0 NaN still throws"
+  );
+  t.end();
+});
+
+test("orthogonalize -- allows clean separation and diagonal 7-decimal OSM touches", (t) => {
+  // Slightly overlapping adjacent buildings straightened cleanly disjoint
+  const clipA: Position[] = [
+    [0, 0],
+    [0.001, 0],
+    [0.001, 0.001],
+    [0, 0.001],
+    [0, 0],
+  ];
+  const clipB: Position[] = [
+    [0.00101, 0],
+    [0.002, 0],
+    [0.002, 0.001],
+    [0.00101, 0.001],
+    [0.00099, 0.0005],
+    [0.00101, 0],
+  ];
+  const clipOut = orthogonalize(multiPolygon([[clipA], [clipB]])).geometry
+    .coordinates;
+  t.deepEqual(clipOut[0][0], clipA, "leaves already-square neighbor unchanged");
+  t.notDeepEqual(
+    clipOut[1][0],
+    clipB,
+    "squares slightly overlapping neighbor cleanly apart"
+  );
+  t.ok(
+    clipOut[1][0].every(([x]) => x > 0.001),
+    "separated neighbor stays strictly outside clipA"
+  );
+
+  // Valid 7-decimal OSM Berlin T-junction rowhouses (k = 147)
+  const osmA: Position[] = [
+    [13.404954, 52.520008],
+    [13.4045054, 52.52097],
+    [13.4037149, 52.5208336],
+    [13.4041635, 52.5198715],
+    [13.404954, 52.520008],
+  ];
+  const osmB: Position[] = [
+    [13.404954, 52.520008],
+    [13.4057333, 52.5201685],
+    [13.4055314, 52.5206014],
+    [13.4047297, 52.520489],
+    [13.404954, 52.520008],
+  ];
+  const osmMp = multiPolygon([[osmA], [osmB]]);
+  t.notDeepEqual(
+    orthogonalize(osmMp),
+    osmMp,
+    "squares valid 7-decimal rotated OSM T-junction rowhouses (k=147)"
+  );
+
+  // Valid 7-decimal OSM courtyard hole touching rotated outer at 1 vertex (k = 312)
+  const osmOuter: Position[] = [
+    [13.404954, 52.520008],
+    [13.4037846, 52.5193054],
+    [13.4049394, 52.5185938],
+    [13.4061088, 52.5192965],
+    [13.404954, 52.520008],
+  ];
+  const osmHole: Position[] = [
+    [13.404954, 52.520008],
+    [13.4043693, 52.5196567],
+    [13.4049759, 52.5193185],
+    [13.4055021, 52.5196347],
+    [13.404954, 52.520008],
+  ];
+  const osmCourt = polygon([osmOuter, osmHole]);
+  t.notDeepEqual(
+    orthogonalize(osmCourt),
+    osmCourt,
+    "squares valid 7-decimal rotated courtyard hole touching outer (k=312)"
+  );
+  t.end();
+});

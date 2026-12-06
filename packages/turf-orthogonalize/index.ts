@@ -88,19 +88,25 @@ function orthogonalize<
   } = {}
 ): T {
   // Optional parameters
+  const opts = options ?? {};
+  if (typeof opts !== "object" || Array.isArray(opts)) {
+    throw new Error("options must be an object");
+  }
   const tolerances = {
-    right: options.toleranceDegrees ?? 15,
-    flat: options.flatToleranceDegrees ?? 5,
-    diagonal: options.diagonalToleranceDegrees ?? 8,
+    right: opts.toleranceDegrees ?? 15,
+    flat: opts.flatToleranceDegrees ?? 5,
+    diagonal: opts.diagonalToleranceDegrees ?? 8,
   };
   // Validation
-  if (!(tolerances.right >= 0 && tolerances.right <= 45)) {
+  const inRange = (v: unknown, max: number) =>
+    typeof v === "number" && v >= 0 && v <= max;
+  if (!inRange(tolerances.right, 45)) {
     throw new Error("toleranceDegrees must be between 0 and 45");
   }
-  if (!(tolerances.flat >= 0 && tolerances.flat <= 90)) {
+  if (!inRange(tolerances.flat, 90)) {
     throw new Error("flatToleranceDegrees must be between 0 and 90");
   }
-  if (!(tolerances.diagonal >= 0 && tolerances.diagonal <= 22.5)) {
+  if (!inRange(tolerances.diagonal, 22.5)) {
     throw new Error("diagonalToleranceDegrees must be between 0 and 22.5");
   }
   const result = clone(geojson as AllGeoJSON) as T;
@@ -184,14 +190,37 @@ function orthogonalizeMultiPolygon(
  * @returns {Position[]} the squared ring, with new positions, or the input ring if it was not orthogonalized
  */
 function orthogonalizeRing(ring: Position[], tolerances: Tolerances) {
-  // Only for its validation, which throws on an unclosed or too short ring
-  polygon([ring]);
+  const first = ring[0];
+  const last = ring[ring.length - 1];
+  const isClosed =
+    ring.length >= 4 &&
+    first.length === last.length &&
+    first.every(
+      (v, i) => v === last[i] || (Number.isNaN(v) && Number.isNaN(last[i]))
+    );
+  if (!isClosed) {
+    // Only for its validation, which throws on an unclosed or too short ring
+    polygon([ring]);
+  }
+  if (
+    !ring.every(([lon, lat]) => Number.isFinite(lon) && Number.isFinite(lat))
+  ) {
+    return ring;
+  }
 
-  // A ring around a pole winds through a full turn of longitude, and no flat projection can hold it
+  // A ring around a pole winds through a full turn of longitude, and no flat projection can hold it.
+  // Skip edges touching ±90° so RFC 7946 polar-cap return edges don't cancel the rim, and reject
+  // any edge sweeping along a pole
   let windingDegrees = 0;
   for (let i = 0; i < ring.length - 1; i++) {
-    const longitudeDelta = ring[i + 1][0] - ring[i][0];
-    windingDegrees += longitudeDelta - 360 * Math.round(longitudeDelta / 360);
+    const [lonA, latA] = ring[i];
+    const [lonB, latB] = ring[i + 1];
+    if (Math.abs(latA) === 90 || Math.abs(latB) === 90) {
+      if (latA === latB && lonA !== lonB) return ring;
+      continue;
+    }
+    const rem = (lonB - lonA) % 360;
+    windingDegrees += rem > 180 ? rem - 360 : rem < -180 ? rem + 360 : rem;
   }
   if (Math.abs(windingDegrees) > 180) return ring;
 
@@ -201,6 +230,7 @@ function orthogonalizeRing(ring: Position[], tolerances: Tolerances) {
   const meanLatitude =
     positions.reduce((sum, [, latitude]) => sum + latitude, 0) /
     positions.length;
+  if (Math.abs(meanLatitude) >= 90) return ring;
   const metersPerDegreeLongitude =
     METERS_PER_DEGREE * Math.cos(degreesToRadians(meanLatitude));
   const project = ([longitude, latitude]: Position) => [
@@ -209,18 +239,34 @@ function orthogonalizeRing(ring: Position[], tolerances: Tolerances) {
   ];
   const projected = positions.map(project);
 
-  // Merge away very short edges, including the zero-length ones from repeated vertices
-  const edgeLengths = projected.map(([x, y], i) => {
+  // Merge away very short edges sequentially against the last kept vertex, so repeated vertices and
+  // isolated tiny edges disappear without collapsing a multi-segment curve
+  let perimeter = 0;
+  for (let i = 0; i < projected.length; i++) {
+    const [x, y] = projected[i];
     const [nextX, nextY] = projected[(i + 1) % projected.length];
-    return Math.hypot(nextX - x, nextY - y);
-  });
-  const mergedEdgeLength =
-    (MERGED_EDGE_RATIO * edgeLengths.reduce((sum, length) => sum + length, 0)) /
-    positions.length;
-  const isKept = (_: unknown, i: number) => edgeLengths[i] > mergedEdgeLength;
-  const vertices = positions.filter(isKept);
-  if (vertices.length < 3) return ring;
-  const original = projected.filter(isKept).flat();
+    perimeter += Math.hypot(nextX - x, nextY - y);
+  }
+  const mergedEdgeLength = (MERGED_EDGE_RATIO * perimeter) / positions.length;
+  const keptIndices = [0];
+  for (let i = 1; i < projected.length; i++) {
+    const [lastX, lastY] = projected[keptIndices[keptIndices.length - 1]];
+    if (
+      Math.hypot(projected[i][0] - lastX, projected[i][1] - lastY) >
+      mergedEdgeLength
+    ) {
+      keptIndices.push(i);
+    }
+  }
+  while (keptIndices.length > 1) {
+    const [lastX, lastY] = projected[keptIndices[keptIndices.length - 1]];
+    const [firstX, firstY] = projected[keptIndices[0]];
+    if (Math.hypot(lastX - firstX, lastY - firstY) > mergedEdgeLength) break;
+    keptIndices.pop();
+  }
+  if (keptIndices.length < 3) return ring;
+  const vertices = keptIndices.map((i) => positions[i]);
+  const original = keptIndices.flatMap((i) => projected[i]);
 
   // Pick the corners to square, each toward at most one target angle, right angles first. The rest
   // can still shift when their neighbors do
@@ -458,17 +504,67 @@ function hasNewOverlaps(
     bbox({ type: "LineString", coordinates: ring });
   const isBoxOverlap = (a: number[], b: number[]) =>
     a[2] >= b[0] && b[2] >= a[0] && a[3] >= b[1] && b[3] >= a[1];
-  // A vertex on the other ring's boundary, like a shared wall or a hole's touch point, can't tell
-  // inside from outside, so the first vertex off it decides
-  const isInside = (a: Position[], b: Position[]) => {
-    const ring: Polygon = { type: "Polygon", coordinates: [b] };
-    for (const vertex of a) {
-      if (!booleanPointInPolygon(vertex, ring)) return false;
-      if (booleanPointInPolygon(vertex, ring, { ignoreBoundary: true })) {
-        return true;
+  // Classify ring a against b via vertices and sub-edges split at b's collinear vertices. Without
+  // proper crossings, only sub-edges with both endpoints on ∂b need a midpoint test.
+  // Bits: 1 = strictly inside b, 2 = strictly outside b, 4 = shared collinear edge with b
+  const classifyRing = (a: Position[], b: Position[], crossed: boolean) => {
+    const polyB: Polygon = { type: "Polygon", coordinates: [b] };
+    const count = a.length - 1;
+    const vertexOnB = new Array<boolean>(count);
+    let flags = 0;
+    const testPoint = (pt: Position) => {
+      if (!Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) return false;
+      const hit = !booleanPointInPolygon(pt, polyB)
+        ? 2
+        : booleanPointInPolygon(pt, polyB, { ignoreBoundary: true })
+          ? 1
+          : 0;
+      flags |= hit;
+      return hit === 0;
+    };
+    for (let i = 0; i < count && (flags & 3) !== 3; i++) {
+      vertexOnB[i] = testPoint(a[i]);
+    }
+    for (let i = 0; i < count && flags !== 7; i++) {
+      const [ux, uy] = a[i];
+      const [vx, vy] = a[i + 1];
+      const splits: [Position, boolean][] = [
+        [a[i], vertexOnB[i]],
+        [a[i + 1], vertexOnB[(i + 1) % count]],
+      ];
+      for (let j = 0; j < b.length - 1; j++) {
+        const [wx, wy] = b[j];
+        if (
+          (wx !== ux || wy !== uy) &&
+          (wx !== vx || wy !== vy) &&
+          pointOnSegment(ux, uy, vx, vy, wx, wy)
+        ) {
+          splits.push([b[j], true]);
+        }
+      }
+      if (splits.length > 2) {
+        splits.sort(
+          ([p], [q]) =>
+            Math.hypot(p[0] - ux, p[1] - uy) - Math.hypot(q[0] - ux, q[1] - uy)
+        );
+      }
+      for (let k = 0; k < splits.length - 1 && flags !== 7; k++) {
+        const [[px, py], pOnB] = splits[k];
+        const [[qx, qy], qOnB] = splits[k + 1];
+        if (px === qx && py === qy) continue;
+        const onEdge = b.some(
+          ([cx, cy], j) =>
+            j < b.length - 1 &&
+            pointOnSegment(cx, cy, b[j + 1][0], b[j + 1][1], px, py) &&
+            pointOnSegment(cx, cy, b[j + 1][0], b[j + 1][1], qx, qy)
+        );
+        if (onEdge) flags |= 4;
+        else if ((flags & 3) !== 3 && (crossed || (pOnB && qOnB))) {
+          testPoint([(px + qx) / 2, (py + qy) / 2]);
+        }
       }
     }
-    return false;
+    return flags;
   };
   const squaredBoxes = squaredRings.map(toBox);
   const boxes = rings.map(toBox);
@@ -488,13 +584,18 @@ function hasNewOverlaps(
       ) {
         continue;
       }
+      const sqCrossed = ringsCross(squaredRings[a], squaredRings[b]);
+      const origCrossed = ringsCross(rings[a], rings[b]);
+      if (sqCrossed && !origCrossed) return true;
+      const sqAB = classifyRing(squaredRings[a], squaredRings[b], sqCrossed);
+      const sqBA = classifyRing(squaredRings[b], squaredRings[a], sqCrossed);
+      const origAB = classifyRing(rings[a], rings[b], origCrossed);
+      const origBA = classifyRing(rings[b], rings[a], origCrossed);
       if (
-        (ringsCross(squaredRings[a], squaredRings[b]) &&
-          !ringsCross(rings[a], rings[b])) ||
-        isInside(squaredRings[a], squaredRings[b]) !==
-          isInside(rings[a], rings[b]) ||
-        isInside(squaredRings[b], squaredRings[a]) !==
-          isInside(rings[b], rings[a])
+        (((sqAB | sqBA) & 1) !== 0 && ((origAB | origBA) & 1) === 0) ||
+        (((sqAB | sqBA) & 4) !== 0 && ((origAB | origBA) & 4) === 0) ||
+        ((sqAB & 3) === 1) !== ((origAB & 3) === 1) ||
+        ((sqBA & 3) === 1) !== ((origBA & 3) === 1)
       ) {
         return true;
       }
@@ -535,6 +636,23 @@ function segmentsCross(
     measureOrientation(cx, cy, dx, dy, ax, ay) *
       measureOrientation(cx, cy, dx, dy, bx, by) <
       0
+  );
+}
+
+function pointOnSegment(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  px: number,
+  py: number
+) {
+  return (
+    px >= Math.min(ax, bx) &&
+    px <= Math.max(ax, bx) &&
+    py >= Math.min(ay, by) &&
+    py <= Math.max(ay, by) &&
+    measureOrientation(ax, ay, bx, by, px, py) === 0
   );
 }
 
