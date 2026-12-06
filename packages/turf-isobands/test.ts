@@ -8,11 +8,12 @@ import { envelope } from "@turf/envelope";
 import { pointGrid } from "@turf/point-grid";
 import { truncate } from "@turf/truncate";
 import { getCoords } from "@turf/invariant";
-import { lineString } from "@turf/helpers";
+import { featureCollection, lineString, point } from "@turf/helpers";
 import { randomPolygon } from "@turf/random";
+import { gridToMatrix } from "./lib/grid-to-matrix.js";
 import { matrixToGrid } from "./lib/matrix-to-grid.js";
 import { isobands } from "./index.js";
-import { FeatureCollection, Point } from "geojson";
+import { FeatureCollection, Point, Position } from "geojson";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -135,5 +136,504 @@ test("isobands -- checks for usable grid", (t) => {
   t.throws(() => {
     isobands(input, [0, 1], { zProperty: "z" });
   });
+  t.end();
+});
+
+function makePointGrid(
+  rows: unknown[][],
+  lons?: number[],
+  lats?: number[]
+): FeatureCollection<Point> {
+  const feats = [];
+  for (let y = 0; y < rows.length; y++) {
+    for (let x = 0; x < rows[y].length; x++) {
+      feats.push(
+        point([lons ? lons[x] : x, lats ? lats[y] : y], {
+          elevation: rows[y][x],
+        })
+      );
+    }
+  }
+  return featureCollection(feats);
+}
+
+function ringSignedArea(ring: Position[]): number {
+  let sum = 0;
+  for (let i = 0; i < ring.length - 1; i++) {
+    sum += ring[i][0] * ring[i + 1][1] - ring[i + 1][0] * ring[i][1];
+  }
+  return sum * 0.5;
+}
+
+function multiPolyArea(coords: Position[][][]): number {
+  let total = 0;
+  for (const poly of coords) {
+    for (const ring of poly) total += ringSignedArea(ring);
+  }
+  return total;
+}
+
+test("isobands -- exterior grid border when perimeter is inside band", (t) => {
+  const peak = makePointGrid([
+    [1.2, 1.4, 1.1],
+    [1.3, 7.3, 1.5],
+    [1.0, 1.6, 1.2],
+  ]);
+  const peakRes = isobands(peak, [0, 5, 10]);
+  const pBand0 = peakRes.features[0].geometry.coordinates;
+  const pBand1 = peakRes.features[1].geometry.coordinates;
+  t.equal(pBand0.length, 1, "peak lower band has 1 polygon");
+  t.equal(pBand0[0].length, 2, "peak lower band has outer ring + hole");
+  t.ok(ringSignedArea(pBand0[0][0]) > 0, "peak outer ring is CCW");
+  t.ok(ringSignedArea(pBand0[0][1]) < 0, "peak hole ring is CW");
+  t.ok(
+    Math.abs(multiPolyArea(pBand0) + multiPolyArea(pBand1) - 4) < 1e-9,
+    "peak bands partition grid area"
+  );
+
+  const basin = makePointGrid([
+    [7.2, 7.4, 7.1],
+    [7.3, 1.3, 7.5],
+    [7.0, 7.6, 7.2],
+  ]);
+  const basinRes = isobands(basin, [0, 5, 10]);
+  const bBand0 = basinRes.features[0].geometry.coordinates;
+  const bBand1 = basinRes.features[1].geometry.coordinates;
+  t.equal(bBand1.length, 1, "basin upper band has 1 polygon");
+  t.equal(bBand1[0].length, 2, "basin upper band has outer ring + hole");
+  t.ok(ringSignedArea(bBand1[0][0]) > 0, "basin outer ring is CCW");
+  t.ok(ringSignedArea(bBand1[0][1]) < 0, "basin hole ring is CW");
+  t.ok(
+    Math.abs(multiPolyArea(bBand0) + multiPolyArea(bBand1) - 4) < 1e-9,
+    "basin bands partition grid area"
+  );
+
+  const bullseye = makePointGrid([
+    [1.1, 1.1, 1.1, 1.1, 1.1],
+    [1.1, 6.2, 6.2, 6.2, 1.1],
+    [1.1, 6.2, 1.2, 6.2, 1.1],
+    [1.1, 6.2, 6.2, 6.2, 1.1],
+    [1.1, 1.1, 1.1, 1.1, 1.1],
+  ]);
+  const bullRes = isobands(bullseye, [0, 4, 8]);
+  const bull0 = bullRes.features[0].geometry.coordinates;
+  const bull1 = bullRes.features[1].geometry.coordinates;
+  t.deepEqual(
+    bull0.map((p) => p.length),
+    [2, 1],
+    "bullseye emits holed frame and inner island"
+  );
+  t.ok(
+    Math.abs(multiPolyArea(bull0) + multiPolyArea(bull1) - 16) < 1e-9,
+    "bullseye bands partition grid area"
+  );
+  t.end();
+});
+
+test("isobands -- full-grid fallback checks entire matrix", (t) => {
+  const emptyUpper = isobands(
+    makePointGrid([
+      [3, 0],
+      [3, 1],
+    ]),
+    [0, 1, 2, 3, 4]
+  );
+  t.equal(
+    emptyUpper.features[3].geometry.coordinates.length,
+    0,
+    "empty band 3-4 is not falsely filled"
+  );
+
+  const fullWithUpperCorner = isobands(
+    makePointGrid([
+      [2, 1],
+      [1, 1],
+    ]),
+    [1, 2]
+  );
+  const fullCoords = fullWithUpperCorner.features[0].geometry.coordinates;
+  t.equal(
+    fullCoords.length,
+    1,
+    "full band not dropped when corner equals upper"
+  );
+  t.ok(Math.abs(multiPolyArea(fullCoords) - 1) < 1e-9, "full band covers grid");
+
+  t.equal(
+    isobands(
+      makePointGrid([
+        [2, 2],
+        [2, 2],
+      ]),
+      [0, 2]
+    ).features[0].geometry.coordinates.length,
+    0,
+    "flat grid equal to upperBreak is empty"
+  );
+  t.equal(
+    isobands(
+      makePointGrid([
+        [0, 0],
+        [0, 0],
+      ]),
+      [0, 2]
+    ).features[0].geometry.coordinates.length,
+    1,
+    "flat grid equal to lowerBreak fills grid"
+  );
+  t.end();
+});
+
+test("isobands -- handles +-Infinity and extreme finite z-values", (t) => {
+  const negInf = isobands(
+    makePointGrid([
+      [-Infinity, 10],
+      [10, 10],
+    ]),
+    [0, 5, 15]
+  );
+  const negBig = isobands(
+    makePointGrid([
+      [-1e100, 10],
+      [10, 10],
+    ]),
+    [0, 5, 15]
+  );
+  t.deepEqual(negInf, negBig, "-Infinity matches finite limit without hanging");
+
+  const posInf = isobands(
+    makePointGrid([
+      [Infinity, 0],
+      [0, 0],
+    ]),
+    [0, 5, 15]
+  );
+  const posBig = isobands(
+    makePointGrid([
+      [1e100, 0],
+      [0, 0],
+    ]),
+    [0, 5, 15]
+  );
+  t.deepEqual(posInf, posBig, "+Infinity matches finite limit without hanging");
+
+  const interiorInf = isobands(
+    makePointGrid([
+      [1, 1, 1, 1, 1],
+      [1, 2, 2, 2, 1],
+      [1, 2, Infinity, 2, 1],
+      [1, 2, 2, 2, 1],
+      [1, 1, 1, 1, 1],
+    ]),
+    [0, 5, 15]
+  );
+  t.equal(
+    interiorInf.features[1].geometry.coordinates.length,
+    0,
+    "coincident opposite segments cancel cleanly for interior +Infinity"
+  );
+  t.ok(!JSON.stringify(interiorInf).includes("null"), "no NaN coordinates");
+
+  const huge = isobands(
+    makePointGrid([
+      [-1e308, 1e308],
+      [-1e308, 1e308],
+    ]),
+    [-0.5e308, 0, 0.5e308]
+  );
+  const xs = huge.features[0].geometry.coordinates.flat(2).map((p) => p[0]);
+  t.ok(
+    xs.some((x) => Math.abs(x - 0.5) < 1e-12),
+    "extreme finite difference avoids overflow to NaN/0"
+  );
+  t.end();
+});
+
+test("isobands -- input validation, non-mutation, and numeric coercion", (t) => {
+  try {
+    isobands(featureCollection([]), [0, 1]);
+    t.fail("empty FeatureCollection should throw");
+  } catch (err) {
+    t.notOk(err instanceof TypeError, "does not throw TypeError");
+    t.ok(/2x2/.test((err as Error).message), "reports minimum 2x2 error");
+  }
+
+  const nullProps: FeatureCollection<Point> = {
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        properties: null,
+        geometry: { type: "Point", coordinates: [0, 0] },
+      },
+      {
+        type: "Feature",
+        properties: null,
+        geometry: { type: "Point", coordinates: [1, 0] },
+      },
+      {
+        type: "Feature",
+        properties: null,
+        geometry: { type: "Point", coordinates: [0, 1] },
+      },
+      {
+        type: "Feature",
+        properties: null,
+        geometry: { type: "Point", coordinates: [1, 1] },
+      },
+    ],
+  };
+  isobands(nullProps, [-1, 1]);
+  t.ok(
+    nullProps.features.every((f) => f.properties === null),
+    "properties: null is not mutated"
+  );
+
+  const flagged = structuredClone(nullProps);
+  gridToMatrix(flagged, { flags: true });
+  t.ok(
+    flagged.features.every((f) => Array.isArray(f.properties?.matrixPosition)),
+    "flags: true still records matrixPosition"
+  );
+
+  t.throws(
+    () =>
+      isobands(
+        makePointGrid([
+          [NaN, 1],
+          [1, 1],
+        ]),
+        [0, 2]
+      ),
+    /Invalid z-value/,
+    "NaN z-value throws"
+  );
+  t.throws(
+    () =>
+      isobands(
+        makePointGrid([
+          ["abc", 1],
+          [1, 1],
+        ]),
+        [0, 2]
+      ),
+    /Invalid z-value/,
+    "non-numeric string z-value throws"
+  );
+
+  t.deepEqual(
+    isobands(
+      makePointGrid([
+        ["6", "2"],
+        ["2", "6"],
+      ]),
+      [0, 5, 10]
+    ),
+    isobands(
+      makePointGrid([
+        [6, 2],
+        [2, 6],
+      ]),
+      [0, 5, 10]
+    ),
+    "numeric string saddle matches numeric saddle"
+  );
+
+  const g = makePointGrid([
+    [1, 2],
+    [3, 4],
+  ]);
+  t.throws(
+    () => isobands(g, [10, 5, 0]),
+    /ascending/,
+    "descending breaks throw"
+  );
+  t.throws(() => isobands(g, [0, 10, 5]), /ascending/, "unsorted breaks throw");
+  t.throws(
+    () => isobands(g, [0, 5, 5, 10]),
+    /ascending/,
+    "duplicate breaks throw"
+  );
+  t.throws(() => isobands(g, [0, NaN, 10]), /finite/, "NaN break throws");
+  t.throws(() => isobands(g, [0, Infinity]), /finite/, "Infinity break throws");
+  t.throws(
+    () => isobands(g, [0, "" as unknown as number, 10]),
+    /finite/,
+    "empty string break throws"
+  );
+  t.equal(isobands(g, []).features.length, 0, "empty breaks yields empty FC");
+  t.equal(isobands(g, [5]).features.length, 0, "single break yields empty FC");
+  t.end();
+});
+
+test("isobands -- antimeridian-wrapped pointGrid", (t) => {
+  const z = [
+    [1.2, 8.3, 8.1, 1.4],
+    [1.1, 8.5, 8.2, 1.3],
+    [1.5, 8.0, 8.4, 1.1],
+  ];
+  const wrapped = makePointGrid(z, [178, 179, -179, -178], [0, 1, 2]);
+  wrapped.features.reverse();
+  const snapshot = JSON.stringify(wrapped);
+  const res = isobands(wrapped, [0, 5, 10]);
+  const total =
+    multiPolyArea(res.features[0].geometry.coordinates) +
+    multiPolyArea(res.features[1].geometry.coordinates);
+  t.ok(Math.abs(total - 8) < 1e-9, "unwrapped 4x2 grid area equals 8 deg^2");
+  t.equal(JSON.stringify(wrapped), snapshot, "input coordinates not mutated");
+
+  const z3 = [
+    [1.2, 1.4, 1.1],
+    [1.3, 7.8, 1.5],
+    [1.0, 1.6, 1.2],
+  ];
+  t.deepEqual(
+    isobands(makePointGrid(z3, [179, -180, -179], [10, 11, 12]), [0, 5, 10]),
+    isobands(makePointGrid(z3, [179, 180, 181], [10, 11, 12]), [0, 5, 10]),
+    "wrapped [179, -180, -179] matches extended [179, 180, 181]"
+  );
+
+  const global = isobands(
+    makePointGrid(
+      [
+        [1, 8],
+        [1, 8],
+      ],
+      [-180, 180],
+      [0, 1]
+    ),
+    [0, 5, 10]
+  );
+  const globalArea =
+    multiPolyArea(global.features[0].geometry.coordinates) +
+    multiPolyArea(global.features[1].geometry.coordinates);
+  t.ok(Math.abs(globalArea - 360) < 1e-9, "[-180, 180] is not collapsed");
+  t.end();
+});
+
+test("isobands -- 1-ULP IEEE-754 decimal breaks and collinear +-Infinity rings", (t) => {
+  const linPeak = makePointGrid([
+    [0.5, 0.5, 0.5, 0.5],
+    [0.5, 0.9, 0.5, 0.5],
+    [0.5, 0.5, 0.5, 0.5],
+    [0.5, 0.5, 0.5, 0.3],
+  ]);
+  const lpBand1 = isobands(linPeak, [0, 3 * 0.1, 0.7, 1.0]).features[1].geometry
+    .coordinates;
+  t.equal(lpBand1.length, 1, "3*0.1 peak band has 1 polygon");
+  t.equal(lpBand1[0].length, 2, "3*0.1 peak band keeps CCW border + CW hole");
+  t.ok(
+    Math.abs(multiPolyArea(lpBand1) - 8.5) < 1e-9,
+    "3*0.1 peak band area is 8.5"
+  );
+
+  const g3 = makePointGrid([
+    [0.5, 0.5, 0.5],
+    [0.5, 1.5, 0.5],
+    [0.5, 0.5, 0.3 - 0.2],
+  ]);
+  const g3Band0 = isobands(g3, [0.1, 1.0, 2.0]).features[0].geometry
+    .coordinates;
+  t.equal(g3Band0[0].length, 2, "0.3-0.2 vs 0.1 keeps CCW border + CW hole");
+  t.ok(Math.abs(multiPolyArea(g3Band0) - 3.5) < 1e-9, "0.3-0.2 band area 3.5");
+
+  const g4 = makePointGrid([
+    [0.1, 0.1, 0.1, 0.1],
+    [0.1, 0.8, 0.1, 0.1],
+    [0.1, 0.1, 0.1, 0.1],
+    [0.1, 0.1, 0.1, 0.1 + 0.2],
+  ]);
+  const g4Res = isobands(g4, [0, 0.3, 1.0]);
+  t.equal(
+    g4Res.features[0].geometry.coordinates[0].length,
+    2,
+    "0.1+0.2 vs 0.3 keeps CCW border + CW hole"
+  );
+  t.ok(
+    Math.abs(
+      multiPolyArea(g4Res.features[0].geometry.coordinates) +
+        multiPolyArea(g4Res.features[1].geometry.coordinates) -
+        9
+    ) < 1e-9,
+    "0.1+0.2 bands partition 3x3 area"
+  );
+
+  const cleanFlat = makePointGrid([
+    [0.5, 0.5, 0.5, 0.5],
+    [0.5, 0.5, 0.5, 0.5],
+    [0.5, 0.5, 0.5, 0.5],
+    [0.5, 0.5, 0.5, 0.3],
+  ]);
+  const cfRes = isobands(cleanFlat, [0, 3 * 0.1, 6 * 0.1, 1.0]);
+  t.equal(cfRes.features[0].geometry.coordinates.length, 0, "band 0 empty");
+  t.ok(
+    Math.abs(multiPolyArea(cfRes.features[1].geometry.coordinates) - 9) < 1e-9,
+    "cleanFlat 3*0.1..6*0.1 fills full grid"
+  );
+  t.equal(cfRes.features[2].geometry.coordinates.length, 0, "band 2 empty");
+
+  const epsFlat = isobands(
+    makePointGrid([
+      [1.2, 1.2],
+      [1.2, 0.3 - 0.1 - 0.2],
+    ]),
+    [0, 5]
+  );
+  t.ok(
+    Math.abs(multiPolyArea(epsFlat.features[0].geometry.coordinates) - 1) <
+      1e-9,
+    "0.3-0.1-0.2 vs [0, 5] fills full 1x1 grid"
+  );
+
+  // Collinear +-Infinity ring must not trigger a false outer grid border (area 2)
+  const colRes = isobands(
+    makePointGrid([
+      [Infinity, 3, 0],
+      [-Infinity, -Infinity, 4.3],
+    ]),
+    [0, 1, 2, 3, 4]
+  );
+  const maxOuter = Math.max(
+    0,
+    ...colRes.features.flatMap((f) =>
+      f.geometry.coordinates.map((p) => Math.abs(ringSignedArea(p[0])))
+    )
+  );
+  t.ok(maxOuter < 1.99, "collinear +-Infinity ring emits no false full border");
+
+  // Extreme non-band values still rejected by full-grid fallback
+  t.equal(
+    isobands(
+      makePointGrid([
+        [1.2, Infinity],
+        [Infinity, Infinity],
+      ]),
+      [0, 5]
+    ).features[0].geometry.coordinates.length,
+    0,
+    "Infinity mix does not emit full band"
+  );
+  t.equal(
+    isobands(
+      makePointGrid([
+        [1e100, 1e100],
+        [1e100, 1.2],
+      ]),
+      [0, 5]
+    ).features[0].geometry.coordinates.length,
+    0,
+    "1e100 mix with collapsed corner does not emit full band"
+  );
+  t.equal(
+    isobands(
+      makePointGrid([
+        [-1e100, 1e100],
+        [-1e100, 1e100],
+      ]),
+      [0, 5]
+    ).features[0].geometry.coordinates.length,
+    0,
+    "cancelled opposite +-1e100 segments do not emit full band"
+  );
   t.end();
 });

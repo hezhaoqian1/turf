@@ -19,7 +19,11 @@ import {
   Polygon,
   Feature,
 } from "geojson";
-import { gridToMatrix } from "./lib/grid-to-matrix.js";
+import {
+  getAntimeridianSplit,
+  gridToMatrix,
+  toNumber,
+} from "./lib/grid-to-matrix.js";
 
 type GroupRingProps = { [prop: string]: string };
 type GroupedRings =
@@ -61,6 +65,13 @@ function isobands(
   collectionOf(pointGrid, "Point", "Input must contain Points");
   if (!breaks) throw new Error("breaks is required");
   if (!Array.isArray(breaks)) throw new Error("breaks is not an Array");
+  for (let i = 0; i < breaks.length; i++) {
+    const val = toNumber(breaks[i]);
+    if (!Number.isFinite(val)) throw new Error("breaks must be finite numbers");
+    if (i > 0 && val <= +breaks[i - 1]) {
+      throw new Error("breaks must be strictly ascending");
+    }
+  }
   if (!isObject(commonProperties))
     throw new Error("commonProperties is not an Object");
   if (!Array.isArray(breaksProperties))
@@ -75,10 +86,10 @@ function isobands(
 
   // check that the resulting matrix has consistent x and y dimensions and
   // has at least a 2x2 size so that we can actually build grid squares
-  const dx = matrix[0].length;
-  if (matrix.length < 2 || dx < 2) {
+  if (matrix.length < 2 || matrix[0].length < 2) {
     throw new Error("Matrix of points must be at least 2x2");
   }
+  const dx = matrix[0].length;
   for (let i = 1; i < matrix.length; i++) {
     if (matrix[i].length !== dx) {
       throw new Error("Matrix of points is not uniform in the x dimension");
@@ -151,13 +162,21 @@ function createContourLines(
 
     // use the segments from breaks[i-1] and breaks[i] to create rings, which will
     // then be combined into polygons in the next steps.
-    const rings = assembleRings(prevSegments!.concat(reverseSegments), matrix);
+    const rings = assembleRings(
+      mergeBandSegments(prevSegments!, reverseSegments),
+      matrix
+    );
 
     // as per GeoJson rules for creating a Polygon, make sure the first element
     // in the array of LinearRings represents the exterior ring (i.e. biggest area),
     // and any subsequent elements represent interior rings (i.e. smaller area);
     // this avoids rendering issues of the MultiPolygons on the map
     const orderedRings = orderByArea(rings);
+    const dx = matrix[0].length;
+    const dy = matrix.length;
+    if (needsGridBorder(orderedRings)) {
+      orderedRings.unshift(createGridBorderRing(dx, dy));
+    }
     const polygons = groupNestedRings(orderedRings);
 
     // If we got no polygons, we can infer that the values are either all above, below, or between the thresholds.
@@ -165,20 +184,9 @@ function createContourLines(
     // see https://github.com/Turfjs/turf/issues/1797, https://github.com/Turfjs/turf/issues/2956
     if (
       polygons.length === 0 &&
-      matrix[0][0] < upperBand &&
-      matrix[0][0] >= lowerBand
+      isFullBand(matrix, lowerBand, upperBand, prevSegments!, segments)
     ) {
-      const dx = matrix[0].length;
-      const dy = matrix.length;
-      polygons.push([
-        [
-          [0, 0],
-          [dx - 1, 0],
-          [dx - 1, dy - 1],
-          [0, dy - 1],
-          [0, 0],
-        ],
-      ]);
+      polygons.push([createGridBorderRing(dx, dy)]);
     }
 
     // this can add an entry where groupedRings is exactly an empty array
@@ -366,11 +374,16 @@ function getSegments(
   // get the linear interpolation fraction of how far z is between z0 and z1
   // See https://github.com/fschutt/marching-squares/blob/master/src/lib.rs
   function frac(z0: number, z1: number): number {
-    if (z0 === z1) {
-      return 0.5;
-    }
+    if (z0 === z1) return 0.5;
+    if (!Number.isFinite(z0)) return Number.isFinite(z1) ? 1 : 0.5;
+    if (!Number.isFinite(z1)) return 0;
 
-    let t = (threshold - z0) / (z1 - z0);
+    const denom = z1 - z0;
+    const numer = threshold - z0;
+    const t =
+      Number.isFinite(denom) && Number.isFinite(numer)
+        ? numer / denom
+        : (threshold * 0.5 - z0 * 0.5) / (z1 * 0.5 - z0 * 0.5);
     return t > 1 ? 1 : t < 0 ? 0 : t;
   }
 }
@@ -434,6 +447,7 @@ function assembleRings(
   // Now we loop again, taking the contours and ensuring that all of them are closed rings.
   // Using segments from two different breaks[], and enforcing closed polygons are the
   // two the major difference between the implementation of @turf/isolines and @turf/isobands.
+  let cornersAdded = 0;
   while (contours.length > 0) {
     const contour = contours[0];
 
@@ -444,6 +458,7 @@ function assembleRings(
     ) {
       result.push(contour);
       contours.shift();
+      cornersAdded = 0;
       continue;
     }
 
@@ -496,6 +511,9 @@ function assembleRings(
       // we did not match a contour on this side, so we add a point in the corner to
       // continue creating our linestring in counterclockwise order. The next
       // run of the loop will continue trying to assemble the current contour on the next side.
+      if (++cornersAdded > 4) {
+        throw new Error("Unable to close contour ring along grid boundary");
+      }
       contour.push(corner);
     } else if (match === 0) {
       // We looped back to a contour, and it was ourself. That means that we finished closing the ring.
@@ -504,6 +522,7 @@ function assembleRings(
       contour.push([contour[0][0], contour[0][1]]);
       result.push(contour);
       contours.shift();
+      cornersAdded = 0;
     } else {
       // We matched a contour, but it is not the one we're currently closing.
       // That means that we get to add its points to our own, and remove that contour entirely.
@@ -514,6 +533,7 @@ function assembleRings(
       for (const p of matchedContour) {
         contour.push(p);
       }
+      cornersAdded = 0;
     }
   }
 
@@ -544,12 +564,24 @@ function rescaleContours(
   points: FeatureCollection<Point>
 ): GroupedRings[] {
   // get dimensions (on the map) of the original grid
+  const splitLon = getAntimeridianSplit(points);
   const gridBbox = bbox(points); // [ minX, minY, maxX, maxY ]
-  const originalWidth = gridBbox[2] - gridBbox[0];
+  let x0 = gridBbox[0];
+  let maxX = gridBbox[2];
+  if (splitLon !== null) {
+    x0 = Infinity;
+    maxX = -Infinity;
+    for (const feat of points.features) {
+      const rawX = feat.geometry.coordinates[0];
+      const x = rawX <= splitLon ? rawX + 360 : rawX;
+      if (x < x0) x0 = x;
+      if (x > maxX) maxX = x;
+    }
+  }
+  const originalWidth = maxX - x0;
   const originalHeigth = gridBbox[3] - gridBbox[1];
 
   // get origin, which is the first point of the last row on the rectangular data on the map
-  const x0 = gridBbox[0];
   const y0 = gridBbox[1];
   // get number of cells per side
   const matrixWidth = matrix[0].length - 1;
@@ -706,6 +738,98 @@ function getAdjacentContour(
   }
 
   return match;
+}
+
+// Build counterclockwise outer ring of the matrix grid
+function createGridBorderRing(dx: number, dy: number): Position[] {
+  return [
+    [0, 0],
+    [dx - 1, 0],
+    [dx - 1, dy - 1],
+    [0, dy - 1],
+    [0, 0],
+  ];
+}
+
+// True when largest planar-area ring is clockwise (unclosed interior hole)
+function needsGridBorder(rings: Position[][]): boolean {
+  let maxAbs = 0;
+  let maxSigned = 0;
+  for (const ring of rings) {
+    const [x0, y0] = ring[0];
+    let sum = 0;
+    for (let i = 0; i < ring.length - 1; i++) {
+      sum +=
+        (ring[i][0] - x0) * (ring[i + 1][1] - y0) -
+        (ring[i + 1][0] - x0) * (ring[i][1] - y0);
+    }
+    const abs = Math.abs(sum);
+    if (abs > maxAbs || (abs === maxAbs && sum > maxSigned)) {
+      maxAbs = abs;
+      maxSigned = sum;
+    }
+  }
+  return maxSigned < 0;
+}
+
+// True when the grid lies inside [lowerBand, upperBand), handling 1-ULP collapsed segments
+function isFullBand(
+  matrix: ReadonlyArray<ReadonlyArray<number>>,
+  lowerBand: number,
+  upperBand: number,
+  prev: ReadonlyArray<Position[]>,
+  curr: ReadonlyArray<Position[]>
+): boolean {
+  let allIn = true;
+  let hasStrictBelow = false;
+  for (const row of matrix) {
+    for (const v of row) {
+      if (!(v >= lowerBand && v <= upperBand)) allIn = false;
+      else if (v < upperBand) hasStrictBelow = true;
+    }
+  }
+  if (allIn) return hasStrictBelow;
+  const hasSeg = (s: ReadonlyArray<Position[]>) =>
+    s.some(([a, b]) => a[0] !== b[0] || a[1] !== b[1]);
+  if (hasSeg(prev) || hasSeg(curr)) return false;
+  for (let y = 0; y < matrix.length - 1; y++) {
+    for (let x = 0; x < matrix[0].length - 1; x++) {
+      const avg =
+        matrix[y][x] * 0.25 +
+        matrix[y][x + 1] * 0.25 +
+        matrix[y + 1][x] * 0.25 +
+        matrix[y + 1][x + 1] * 0.25;
+      if (!(avg >= lowerBand && avg < upperBand)) return false;
+    }
+  }
+  return true;
+}
+
+// Cancel exact opposite non-zero-length segments between adjacent thresholds
+function mergeBandSegments(
+  prev: Position[][],
+  rev: Position[][]
+): Position[][] {
+  const revIdx = new Map<string, number[]>();
+  for (let i = 0; i < rev.length; i++) {
+    const [a, b] = rev[i];
+    if (a[0] === b[0] && a[1] === b[1]) continue;
+    const k = `${b[0]},${b[1]}|${a[0]},${a[1]}`;
+    const list = revIdx.get(k);
+    if (list) list.push(i);
+    else revIdx.set(k, [i]);
+  }
+  const skip = new Set<number>();
+  const merged = prev.filter(([a, b]) => {
+    const list = revIdx.get(`${a[0]},${a[1]}|${b[0]},${b[1]}`);
+    if (!list || list.length === 0) return true;
+    skip.add(list.pop()!);
+    return false;
+  });
+  for (let i = 0; i < rev.length; i++) {
+    if (!skip.has(i)) merged.push(rev[i]);
+  }
+  return merged;
 }
 
 export { isobands };

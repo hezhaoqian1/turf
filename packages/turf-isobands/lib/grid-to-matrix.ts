@@ -38,7 +38,7 @@ import { Feature, FeatureCollection, Point } from "geojson";
 export function gridToMatrix(
   grid: FeatureCollection<Point>,
   options: { zProperty?: string; flip?: boolean; flags?: boolean } = {}
-): any {
+): number[][] {
   // Optional parameters
   if (!isObject(options)) throw new Error("options is invalid");
   const { zProperty = "elevation", flip = false, flags = false } = options;
@@ -48,27 +48,57 @@ export function gridToMatrix(
 
   var pointsMatrix = sortPointsByLatLng(grid, flip);
 
-  var matrix = [];
+  var matrix: number[][] = [];
   // create property matrix from sorted points
   // looping order matters here
   for (var r = 0; r < pointsMatrix.length; r++) {
     var pointRow = pointsMatrix[r];
-    var row = [];
+    var row: number[] = [];
     for (var c = 0; c < pointRow.length; c++) {
       var point = pointRow[c];
-      if (point.properties == null) {
-        point.properties = {};
+      const raw = point.properties?.[zProperty];
+      const val = raw == null ? 0 : toNumber(raw);
+      if (Number.isNaN(val)) {
+        throw new Error(`Invalid z-value for property "${zProperty}"`);
       }
-      // Check if zProperty exist
-      if (point.properties[zProperty]) row.push(point.properties[zProperty]);
-      else row.push(0);
-      // add flags
-      if (flags === true) point.properties.matrixPosition = [r, c];
+      row.push(val === 0 ? 0 : val);
+      if (flags === true) {
+        if (point.properties == null) point.properties = {};
+        point.properties.matrixPosition = [r, c];
+      }
     }
     matrix.push(row);
   }
 
   return matrix;
+}
+
+export function toNumber(raw: unknown): number {
+  if (typeof raw === "number") return raw;
+  return typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN;
+}
+
+export function getAntimeridianSplit(
+  points: FeatureCollection<Point>
+): number | null {
+  const lons = points.features
+    .map((f) => getCoords(f)[0])
+    .sort((a, b) => a - b);
+  if (lons.length < 2 || !(lons[0] >= -180 && lons[lons.length - 1] <= 180)) {
+    return null;
+  }
+  let maxGap = 0;
+  let splitIdx = -1;
+  for (let i = 0; i < lons.length - 1; i++) {
+    const gap = lons[i + 1] - lons[i];
+    if (gap > maxGap) {
+      maxGap = gap;
+      splitIdx = i;
+    }
+  }
+  return maxGap > 180 && lons[splitIdx] + 360 > lons[splitIdx + 1]
+    ? lons[splitIdx]
+    : null;
 }
 
 /**
@@ -89,10 +119,15 @@ function sortPointsByLatLng(points: FeatureCollection<Point>, flip: boolean) {
     pointsByLatitude[lat].push(point);
   });
 
-  // sort points (with the same latitude) by longitude
+  // sort points (with the same latitude) by longitude (unwrapping antimeridian grids)
+  const splitLon = getAntimeridianSplit(points);
+  const unwrap = (lon: number) =>
+    splitLon !== null && lon <= splitLon ? lon + 360 : lon;
   const pointMatrix: Feature<Point>[][] = [];
   for (const row of Object.values(pointsByLatitude)) {
-    pointMatrix.push(row.sort((a, b) => getCoords(a)[0] - getCoords(b)[0]));
+    pointMatrix.push(
+      row.sort((a, b) => unwrap(getCoords(a)[0]) - unwrap(getCoords(b)[0]))
+    );
   }
 
   // sort rows (of points with the same latitude) by latitude
