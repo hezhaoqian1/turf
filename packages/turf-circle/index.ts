@@ -282,14 +282,77 @@ function buildSinglePoleCap(
   return [ring];
 }
 
-// Linearly interpolate latitude where segment a->b crosses longitude 180.
-function interpLatAt180(a: [number, number], b: [number, number]): number {
-  const denom = b[0] - a[0];
-  if (denom === 0) {
-    return a[1];
+// Compute sin(deg) without cancellation near +-180 deg for deg in [-180, 180].
+function sinDeg(deg: number): number {
+  if (deg > 90) {
+    return Math.sin(degreesToRadians(180 - deg));
   }
-  const t = (180 - a[0]) / denom;
-  return clamp(a[1] + t * (b[1] - a[1]), -90, 90);
+  if (deg < -90) {
+    return -Math.sin(degreesToRadians(180 + deg));
+  }
+  return Math.sin(degreesToRadians(deg));
+}
+
+// Compute the exact latitude where the spherical great-circle arc a->b crosses longitude 180.
+function interpLatAt180(a: [number, number], b: [number, number]): number {
+  let x1 = a[0];
+  let y1 = a[1];
+  let x2 = b[0];
+  let y2 = b[1];
+  if (x1 === x2) {
+    return clamp(y1, -90, 90);
+  }
+  if (x1 > x2) {
+    x1 = b[0];
+    y1 = b[1];
+    x2 = a[0];
+    y2 = a[1];
+  }
+  if (x1 === 180) {
+    return clamp(y1, -90, 90);
+  }
+  if (x2 === 180) {
+    return clamp(y2, -90, 90);
+  }
+  const dLonDeg = x2 - x1;
+  if (dLonDeg >= 180) {
+    return clamp(y1 + ((180 - x1) / dLonDeg) * (y2 - y1), -90, 90);
+  }
+
+  let sin1: number;
+  let cos1: number;
+  if (Math.abs(y1) > 45) {
+    const c1 = degreesToRadians(90 - Math.abs(y1));
+    sin1 = (y1 < 0 ? -1 : 1) * Math.cos(c1);
+    cos1 = Math.sin(c1);
+  } else {
+    const r1 = degreesToRadians(y1);
+    sin1 = Math.sin(r1);
+    cos1 = Math.cos(r1);
+  }
+
+  let sin2: number;
+  let cos2: number;
+  if (Math.abs(y2) > 45) {
+    const c2 = degreesToRadians(90 - Math.abs(y2));
+    sin2 = (y2 < 0 ? -1 : 1) * Math.cos(c2);
+    cos2 = Math.sin(c2);
+  } else {
+    const r2 = degreesToRadians(y2);
+    sin2 = Math.sin(r2);
+    cos2 = Math.cos(r2);
+  }
+
+  const num = sin1 * cos2 * sinDeg(x2 - 180) - cos1 * sin2 * sinDeg(x1 - 180);
+  const den = cos1 * cos2 * sinDeg(dLonDeg);
+  if (den <= 0 && num === 0) {
+    return clamp(y1 + ((180 - x1) / dLonDeg) * (y2 - y1), -90, 90);
+  }
+  if (Math.abs(num) > den) {
+    const colat = Math.atan2(den, Math.abs(num));
+    return clamp((num < 0 ? -1 : 1) * (90 - (colat * 180) / Math.PI), -90, 90);
+  }
+  return clamp((Math.atan2(num, den) * 180) / Math.PI, -90, 90);
 }
 
 // Build a world exterior + CW hole polygon (Subcase D1).

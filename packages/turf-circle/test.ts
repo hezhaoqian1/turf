@@ -1066,3 +1066,246 @@ test("turf-circle -- CIRCLE-3: DoS/OOM guard on extreme steps", (t) => {
   );
   t.end();
 });
+
+// Exact spherical solid angle (in steradians) of a closed ring via Eriksson half-angle excess anchored at the North Pole.
+function sphericalRingSolidAngle(ring: number[][]): number {
+  const toRad = Math.PI / 180;
+  let total = 0;
+  const n = ring.length - 1;
+  for (let i = 0; i < n; i++) {
+    const p1 = ring[i];
+    const p2 = ring[i + 1];
+    if (p1[1] === 90 || p2[1] === 90) continue;
+    let dLonDeg = p2[0] - p1[0];
+    if (dLonDeg > 180) dLonDeg -= 360;
+    else if (dLonDeg < -180) dLonDeg += 360;
+    const absDLon = Math.abs(dLonDeg);
+    if (absDLon === 180) {
+      if (p1[1] + p2[1] < 0) {
+        total += dLonDeg < 0 ? -2 * Math.PI : 2 * Math.PI;
+      }
+      continue;
+    }
+    const sinDLon =
+      absDLon > 90
+        ? Math.sign(dLonDeg) * Math.sin((180 - absDLon) * toRad)
+        : Math.sin(dLonDeg * toRad);
+    const cosDLon = absDLon === 90 ? 0 : Math.cos(dLonDeg * toRad);
+    const h1 = ((90 - p1[1]) * toRad) / 2;
+    const h2 = ((90 - p2[1]) * toRad) / 2;
+    const prod = Math.sin(h1) * Math.sin(h2);
+    total +=
+      2 *
+      Math.atan2(prod * sinDLon, Math.cos(h1) * Math.cos(h2) + prod * cosDLon);
+  }
+  return Math.abs(total);
+}
+
+function sphericalPolygonSolidAngle(rings: number[][][]): number {
+  let total = sphericalRingSolidAngle(rings[0]);
+  for (let h = 1; h < rings.length; h++) {
+    total -= sphericalRingSolidAngle(rings[h]);
+  }
+  return total;
+}
+
+test("turf-circle -- CIRCLE-5 (117-1): Subcase D2 spherical antimeridian intersection", (t) => {
+  const earthRadiusKm = 6371.0088;
+
+  // 1) Default steps=64: [45, 0], r=10010 km — planar cut caused 220.07 km seam error and false point-in-polygon
+  {
+    const c45 = circle([45, 0], 10010);
+    assertValidCircleGeoJSON(t, c45, "117-1-45E-10010km");
+    const rings = c45.geometry.coordinates;
+    t.equal(rings.length, 1, "117-1-45E-10010km: single notched ring (D2)");
+    const seamVerts = rings[0].filter(
+      (p) => Math.abs(p[0]) === 180 && Math.abs(p[1]) < 90
+    );
+    t.equal(seamVerts.length, 4, "117-1-45E-10010km: 4 interior seam vertices");
+    for (const sv of seamVerts) {
+      const distKm = sphericalDistRad([45, 0], [sv[0], sv[1]]) * earthRadiusKm;
+      const errKm = Math.abs(distKm - 10010);
+      t.true(
+        errKm < 1,
+        `117-1-45E-10010km: seam vertex [${sv[0]}, ${sv[1]}] within 1 km of radius (err=${errKm.toFixed(4)} km)`
+      );
+    }
+    // Points 115.3 km OUTSIDE the 10010 km circle near the antimeridian must NOT test as inside
+    t.false(
+      pointInPolygon([179.9, 88.5], rings),
+      "117-1-45E-10010km: excludes [179.9, 88.5] (115.3 km outside)"
+    );
+    t.false(
+      pointInPolygon([179.9, -88.5], rings),
+      "117-1-45E-10010km: excludes [179.9, -88.5] (115.3 km outside)"
+    );
+    const d1Ref = circle([180, 0], 10010);
+    const areaD2 = sphericalPolygonSolidAngle(rings);
+    const areaD1 = sphericalPolygonSolidAngle(d1Ref.geometry.coordinates);
+    const relErr = Math.abs(areaD2 - areaD1) / areaD1;
+    t.true(
+      relErr < 1e-10,
+      `117-1-45E-10010km: D2 vs D1 spherical area parity (relErr=${relErr})`
+    );
+  }
+
+  // 2) Additional high-lat / odd-step D2 configs: every seam vertex must sit within the exact
+  //    spherical chord sagitta of the inscribed antipodal polygon (no planar chord bow-out)
+  const seamCases: Array<{
+    label: string;
+    center: [number, number];
+    refCenter: [number, number];
+    radiusKm: number;
+    steps: number;
+  }> = [
+    {
+      label: "117-1-45E-30N-13400km-s64",
+      center: [45, 30],
+      refCenter: [180, 30],
+      radiusKm: 13400,
+      steps: 64,
+    },
+    {
+      label: "117-1-45E-30S-13400km-s64",
+      center: [45, -30],
+      refCenter: [180, -30],
+      radiusKm: 13400,
+      steps: 64,
+    },
+    {
+      label: "117-1-0E-0N-10010km-s63",
+      center: [0, 0],
+      refCenter: [180, 0],
+      radiusKm: 10010,
+      steps: 63,
+    },
+  ];
+  for (const sc of seamCases) {
+    const cD2 = circle(sc.center, sc.radiusKm, { steps: sc.steps });
+    const cD1 = circle(sc.refCenter, sc.radiusKm, { steps: sc.steps });
+    assertValidCircleGeoJSON(t, cD2, sc.label);
+    t.equal(cD2.geometry.coordinates.length, 1, `${sc.label}: D2 single ring`);
+    const seamVerts = cD2.geometry.coordinates[0].filter(
+      (p) => Math.abs(p[0]) === 180 && Math.abs(p[1]) < 90
+    );
+    t.true(seamVerts.length >= 2, `${sc.label}: has seam vertices`);
+    const rAntiRad = Math.PI - sc.radiusKm / earthRadiusKm;
+    const rChordMidRad = Math.atan(
+      Math.tan(rAntiRad) * Math.cos(Math.PI / sc.steps)
+    );
+    const maxSagittaKm = (rAntiRad - rChordMidRad) * earthRadiusKm + 1e-3;
+    for (const sv of seamVerts) {
+      const distKm =
+        sphericalDistRad(sc.center, [sv[0], sv[1]]) * earthRadiusKm;
+      const errKm = Math.abs(distKm - sc.radiusKm);
+      t.true(
+        errKm <= maxSagittaKm,
+        `${sc.label}: seam vertex [${sv[0]}, ${sv[1]}] within exact chord sagitta <= ${maxSagittaKm.toFixed(4)} km (got ${errKm.toFixed(4)} km)`
+      );
+    }
+    const areaD2 = sphericalPolygonSolidAngle(cD2.geometry.coordinates);
+    const areaD1 = sphericalPolygonSolidAngle(cD1.geometry.coordinates);
+    const relErr = Math.abs(areaD2 - areaD1) / areaD1;
+    t.true(
+      relErr < 1e-10,
+      `${sc.label}: D2 vs D1 spherical area parity (relErr=${relErr})`
+    );
+  }
+
+  // 3) Low steps (3, 4, 5): exact great-circle chord cut preserves rotational area invariance vs D1
+  {
+    const c3D2 = circle([0, 0], 10010, { steps: 3 });
+    const c3D1 = circle([180, 0], 10010, { steps: 3 });
+    assertValidCircleGeoJSON(t, c3D2, "117-1-0E-10010km-s3");
+    const southSeamVerts = c3D2.geometry.coordinates[0].filter(
+      (p) => Math.abs(p[0]) === 180 && p[1] > -90 && p[1] < 0
+    );
+    t.equal(
+      southSeamVerts.length,
+      2,
+      "117-1-0E-10010km-s3: 2 southern seam vertices"
+    );
+    for (const sv of southSeamVerts) {
+      t.true(
+        sv[1] < -89.9,
+        `117-1-0E-10010km-s3: southern GC seam vertex near -89.956 deg (got ${sv[1]})`
+      );
+    }
+    const areaD2 = sphericalPolygonSolidAngle(c3D2.geometry.coordinates);
+    const areaD1 = sphericalPolygonSolidAngle(c3D1.geometry.coordinates);
+    const relErr = Math.abs(areaD2 - areaD1) / areaD1;
+    t.true(
+      relErr < 1e-10,
+      `117-1-0E-10010km-s3: D2 vs D1 spherical area parity (relErr=${relErr})`
+    );
+  }
+
+  for (const steps of [3, 4, 5]) {
+    const cD2 = circle([45, 0], 10010, { steps });
+    const cD1 = circle([180, 0], 10010, { steps });
+    assertValidCircleGeoJSON(t, cD2, `117-1-45E-10010km-s${steps}`);
+    const areaD2 = sphericalPolygonSolidAngle(cD2.geometry.coordinates);
+    const areaD1 = sphericalPolygonSolidAngle(cD1.geometry.coordinates);
+    const relErr = Math.abs(areaD2 - areaD1) / areaD1;
+    t.true(
+      relErr < 1e-10,
+      `117-1-45E-10010km-s${steps}: D2 vs D1 spherical area parity (relErr=${relErr})`
+    );
+  }
+
+  // 4) Extreme high-lat and near-180-deg chord span edge cases (no pole hits, no NaN, area parity)
+  {
+    const nearPoleD2 = circle([0, 89.9999999], Math.PI - 1e-9, {
+      units: "radians",
+    });
+    const nearPoleD1 = circle([180, 89.9999999], Math.PI - 1e-9, {
+      units: "radians",
+    });
+    assertValidCircleGeoJSON(t, nearPoleD2, "117-1-D2-0E-89.9999999-pi-1e-9");
+    t.equal(
+      nearPoleD2.geometry.coordinates.length,
+      1,
+      "117-1-D2-0E-89.9999999-pi-1e-9: single notched ring"
+    );
+    const seamVerts = nearPoleD2.geometry.coordinates[0].filter(
+      (p) => Math.abs(p[0]) === 180 && Math.abs(p[1]) < 90
+    );
+    t.equal(
+      seamVerts.length,
+      4,
+      "117-1-D2-0E-89.9999999-pi-1e-9: seam vertices stay strictly off +-90"
+    );
+    const areaD2 = sphericalPolygonSolidAngle(nearPoleD2.geometry.coordinates);
+    const areaD1 = sphericalPolygonSolidAngle(nearPoleD1.geometry.coordinates);
+    const relErr = Math.abs(areaD2 - areaD1) / areaD1;
+    t.true(
+      relErr < 1e-10,
+      `117-1-D2-0E-89.9999999-pi-1e-9: D2 vs D1 area parity (relErr=${relErr})`
+    );
+  }
+
+  {
+    const near180SpanD2 = circle([0, 0], Math.PI / 2 + 2e-12, {
+      units: "radians",
+      steps: 3,
+    });
+    const near180SpanD1 = circle([180, 0], Math.PI / 2 + 2e-12, {
+      units: "radians",
+      steps: 3,
+    });
+    assertValidCircleGeoJSON(t, near180SpanD2, "117-1-D2-near-180-span-s3");
+    const areaD2 = sphericalPolygonSolidAngle(
+      near180SpanD2.geometry.coordinates
+    );
+    const areaD1 = sphericalPolygonSolidAngle(
+      near180SpanD1.geometry.coordinates
+    );
+    const relErr = Math.abs(areaD2 - areaD1) / areaD1;
+    t.true(
+      relErr < 1e-9,
+      `117-1-D2-near-180-span-s3: D2 vs D1 area parity (relErr=${relErr})`
+    );
+  }
+
+  t.end();
+});
