@@ -4260,5 +4260,368 @@ test("turf-line-to-polygon -- spherical geodesic bulges, pole-cut solid angles, 
     "#113-2 guard: cross-equator [0, 360] planar box + top-touching subdivided rectangular hole"
   );
 
+  // L2P-AUDIT-1: Near-pole / Web-Mercator-clipped concave seam-cut polar collars & touching stars
+  const makeNorthCollar = (topLat: number): Position[] => [
+    [-180, topLat],
+    [180, topLat],
+    [180, -15],
+    [175, 80],
+    [120, 80],
+    [60, 80],
+    [0, 80],
+    [-60, 80],
+    [-120, 80],
+    [-175, 80],
+    [-180, -15],
+    [-180, topLat],
+  ];
+  for (const topLat of [85.0511287798, 89.9, 89.999999]) {
+    assertOuterBothOrdersAndOrientations(
+      bulgingNorthCap,
+      makeNorthCollar(topLat),
+      `L2P-AUDIT-1 North collar clipped at ${topLat} stays hole inside bulgingNorthCap`
+    );
+  }
+  const bulgingSouthCapAudit: Position[] = [
+    [120, 10],
+    [60, -60],
+    [0, -60],
+    [-60, -60],
+    [-120, 10],
+    [120, 10],
+  ];
+  const makeSouthCollar = (botLat: number): Position[] => [
+    [-180, botLat],
+    [180, botLat],
+    [180, 15],
+    [175, -80],
+    [120, -80],
+    [60, -80],
+    [0, -80],
+    [-60, -80],
+    [-120, -80],
+    [-175, -80],
+    [-180, 15],
+    [-180, botLat],
+  ];
+  for (const botLat of [-85.0511287798, -89.9, -89.999999]) {
+    assertOuterBothOrdersAndOrientations(
+      bulgingSouthCapAudit,
+      makeSouthCollar(botLat),
+      `L2P-AUDIT-1 South collar clipped at ${botLat} stays hole inside bulging South cap`
+    );
+  }
+  const offPoleArcticOuter: Position[] = [
+    [-180, 65],
+    [-150, 65.724],
+    [-120, 67.6285],
+    [-90, 70.2007],
+    [-60, 72.7351],
+    [-30, 74.4326],
+    [0, 75],
+    [30, 74.4326],
+    [60, 72.7351],
+    [90, 70.2007],
+    [120, 67.6285],
+    [150, 65.724],
+    [-180, 65],
+  ];
+  for (const topLat of [89.5, 89.9, 89.999999]) {
+    assertOuterBothOrdersAndOrientations(
+      offPoleArcticOuter,
+      [
+        [-180, topLat],
+        [180, topLat],
+        [180, 65],
+        [150, 67.6109],
+        [120, 73.1128],
+        [90, 79.7765],
+        [60, 85.2392],
+        [30, 88.1449],
+        [0, 89],
+        [-30, 88.1449],
+        [-60, 85.2392],
+        [-90, 79.7765],
+        [-120, 73.1128],
+        [-150, 67.6109],
+        [-180, 65],
+        [-180, topLat],
+      ],
+      `L2P-AUDIT-1 off-pole Arctic circles collar clipped at ${topLat}`
+    );
+  }
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-180, 62],
+      [-175, 70],
+      [-120, 70],
+      [-60, 70],
+      [0, 70],
+      [60, 70],
+      [120, 70],
+      [175, 70],
+      [-180, 62],
+    ],
+    [
+      [-180, 89.9],
+      [180, 89.9],
+      [180, 62],
+      [179, 85],
+      [120, 85],
+      [60, 85],
+      [0, 85],
+      [-60, 85],
+      [-120, 85],
+      [-179, 85],
+      [-180, 62],
+      [-180, 89.9],
+    ],
+    "L2P-AUDIT-1 180-deg rotated CRITICAL-2 peninsula collar clipped at 89.9"
+  );
+  const starCap360: Position[] = [
+    [60, 60],
+    [180, 60.1],
+    [300, 60],
+    [60, 60],
+  ];
+  for (const topLat of [86, 89.9, 89.999999]) {
+    assertOuterBothOrdersAndOrientations(
+      starCap360,
+      [
+        [0, topLat],
+        [360, topLat],
+        [360, 85],
+        [300, 60],
+        [240, 85],
+        [180, 60.1],
+        [120, 85],
+        [60, 60],
+        [0, 85],
+        [0, topLat],
+      ],
+      `L2P-AUDIT-1 [0, 360] 3-vtx North cap + vertex-touching star collar at ${topLat}`
+    );
+  }
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-180, 60],
+      [-60, 60.1],
+      [60, 60],
+      [-180, 60],
+    ],
+    [
+      [-180, 89.9],
+      [180, 89.9],
+      [180, 60],
+      [120, 75],
+      [60, 60],
+      [0, 75],
+      [-60, 60.1],
+      [-120, 75],
+      [-180, 60],
+      [-180, 89.9],
+    ],
+    "L2P-AUDIT-1 [-180, 180] tight 75-deg bay collar at 89.9 uses exact Eriksson solid angle"
+  );
+  assertOuterBothOrdersAndOrientations(
+    starCap360,
+    [
+      [0, 89.9],
+      [360, 89.9],
+      [360, 85],
+      [300, 60],
+      [270, 85],
+      [240, 60.05],
+      [210, 85],
+      [180, 60.1],
+      [150, 85],
+      [120, 60.05],
+      [90, 85],
+      [60, 60],
+      [0, 85],
+      [0, 89.9],
+    ],
+    "L2P-AUDIT-1 [0, 360] star collar touching all vertices AND edge midpoints"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-180, 60],
+      [180, 60],
+      [180, 85],
+      [-180, 85],
+      [-180, 60],
+    ],
+    [
+      [-180, 89.9],
+      [180, 89.9],
+      [180, 55],
+      [175, 88],
+      [120, 88],
+      [60, 88],
+      [0, 88],
+      [-60, 88],
+      [-120, 88],
+      [-175, 88],
+      [-180, 55],
+      [-180, 89.9],
+    ],
+    "L2P-AUDIT-1 genuine full-lon band [60..85] stays outer over concave collar dipping to 55 at +/-180"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-180, -85],
+      [180, -85],
+      [180, 85],
+      [-180, 85],
+      [-180, -85],
+    ],
+    bulgingNorthCap,
+    "L2P-AUDIT-1 guard: genuine Web-Mercator-like world mask [-85..85] stays outer over bulgingNorthCap"
+  );
+
+  // L2P-AUDIT-2: Slanted, chamfered, and jittered wide [0, 360] / [-360, 0] cross-equator rings
+  const auditGuardHole: Position[] = [
+    [20, -15],
+    [180, -15],
+    [340, -15],
+    [340, 10],
+    [20, 10],
+    [20, -15],
+  ];
+  const auditTrapOuter: Position[] = [
+    [10, -20],
+    [350, -20],
+    [345, 10],
+    [15, 10],
+    [10, -20],
+  ];
+  assertOuterBothOrdersAndOrientations(
+    auditTrapOuter,
+    auditGuardHole,
+    "L2P-AUDIT-2 [0, 360] trapezoid outer + top-touching subdivided hole"
+  );
+  assertOuterBothOrdersAndOrientations(
+    auditTrapOuter.map(([x, y]) => [x - 360, y]),
+    auditGuardHole.map(([x, y]) => [x - 360, y]),
+    "L2P-AUDIT-2 [-360, 0] mirror trapezoid outer + top-touching subdivided hole"
+  );
+  const auditChamferOuter: Position[] = [
+    [12, -20],
+    [348, -20],
+    [350, -18],
+    [350, 8],
+    [348, 10],
+    [12, 10],
+    [10, 8],
+    [10, -18],
+    [12, -20],
+  ];
+  assertOuterBothOrdersAndOrientations(
+    auditChamferOuter,
+    auditGuardHole,
+    "L2P-AUDIT-2 [0, 360] chamfered box outer + top-touching subdivided hole"
+  );
+  assertOuterBothOrdersAndOrientations(
+    auditChamferOuter.map(([x, y]) => [x - 360, y]),
+    auditGuardHole.map(([x, y]) => [x - 360, y]),
+    "L2P-AUDIT-2 [-360, 0] mirror chamfered box outer + top-touching subdivided hole"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [10, -20],
+      [350, -20],
+      [350, 10],
+      [10, 10],
+      [10, -20],
+    ],
+    [
+      [25, -15],
+      [180, -15],
+      [335, -15],
+      [340, 10],
+      [20, 10],
+      [25, -15],
+    ],
+    "L2P-AUDIT-2 [0, 360] rectangular outer + trapezoidal top-touching hole"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [10, -20],
+      [350, -20],
+      [350, 10],
+      [10, 10],
+      [10, -20],
+    ],
+    [
+      [180, -15],
+      [340, 10],
+      [20, 10],
+      [180, -15],
+    ],
+    "L2P-AUDIT-2 [0, 360] rectangular outer + triangular top-touching hole"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [10, -10],
+      [350, -10],
+      [345, 20],
+      [15, 20],
+      [10, -10],
+    ],
+    [
+      [20, -10],
+      [340, -10],
+      [340, 15],
+      [180, 15],
+      [20, 15],
+      [20, -10],
+    ],
+    "L2P-AUDIT-2 [0, 360] bottom-touching trapezoid outer + subdivided hole"
+  );
+  for (const jit of [1e-10, 1e-9, 1e-6, 1e-3, 1]) {
+    assertOuterBothOrdersAndOrientations(
+      [
+        [10, -20],
+        [350, -20],
+        [350, 10],
+        [10 + jit, 10],
+        [10, -20],
+      ],
+      auditGuardHole,
+      `L2P-AUDIT-2 [0, 360] corner x-jitter=${jit} has no 1e-9 cliff`
+    );
+  }
+  for (const dy of [1e-10, 1e-9, 1e-6, 0.2, 0.5]) {
+    assertOuterBothOrdersAndOrientations(
+      [
+        [10, -20],
+        [350, -20],
+        [350, 10 + dy],
+        [10, 10 + dy],
+        [10, -20],
+      ],
+      auditGuardHole,
+      `L2P-AUDIT-2 [0, 360] top-edge y-offset=${dy} has no 1e-9 cliff`
+    );
+  }
+  assertOuterBothOrdersAndOrientations(
+    [
+      [60, -10],
+      [60, 60],
+      [180, 60],
+      [300, 60],
+      [300, -10],
+      [60, -10],
+    ],
+    [
+      [310, -10],
+      [50, -10],
+      [50, 65],
+      [310, 65],
+      [310, -10],
+    ],
+    "L2P-AUDIT-2 [0, 360] 5-vtx rect North polar cap (span 240 <= 270) stays outer over AM hole"
+  );
+
   t.end();
 });

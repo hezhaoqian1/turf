@@ -750,24 +750,24 @@ function erikssonTotal(coords: Position[], n: number, flip: 1 | -1): number {
 }
 
 // Exact spherical solid angle in [0, 4*pi] steradians for a full-longitude cylindrical or pole-cut ring.
-function fullLonWorldSolidAngle(
-  coords: Position[],
-  n: number,
-  isPoleCut: boolean
-): number {
-  let useEriksson = isPoleCut;
-  if (useEriksson) {
-    for (let i = 0; i < n; i++) {
-      const p1 = coords[i];
-      const p2 = coords[i + 1 === n ? 0 : i + 1];
-      const onSamePole =
-        Math.abs(p1[1]) >= 90 - GEO_BOUNDARY_TOL &&
-        Math.abs(p2[1]) >= 90 - GEO_BOUNDARY_TOL &&
-        p1[1] * p2[1] > 0;
-      if (!onSamePole && Math.abs(p2[0] - p1[0]) >= 180 - GEO_BOUNDARY_TOL) {
-        useEriksson = false;
-        break;
-      }
+function fullLonWorldSolidAngle(coords: Position[], n: number): number {
+  let useEriksson = true;
+  for (let i = 0; i < n; i++) {
+    const p1 = coords[i];
+    const p2 = coords[i + 1 === n ? 0 : i + 1];
+    const absRawDelta = Math.abs(p2[0] - p1[0]);
+    const onSamePole =
+      Math.abs(p1[1]) >= 90 - GEO_BOUNDARY_TOL &&
+      Math.abs(p2[1]) >= 90 - GEO_BOUNDARY_TOL &&
+      p1[1] * p2[1] > 0;
+    const isFullLonEdge = absRawDelta >= 360 - GEO_BOUNDARY_TOL;
+    if (
+      !onSamePole &&
+      !isFullLonEdge &&
+      absRawDelta >= 180 - GEO_BOUNDARY_TOL
+    ) {
+      useEriksson = false;
+      break;
     }
   }
   const flip = ringFlip(coords, n);
@@ -780,7 +780,8 @@ function fullLonWorldSolidAngle(
       Math.abs(p1[1]) >= 90 - GEO_BOUNDARY_TOL &&
       Math.abs(p2[1]) >= 90 - GEO_BOUNDARY_TOL &&
       p1[1] * p2[1] > 0;
-    if (useEriksson && !onSamePole) {
+    const isFullLonEdge = Math.abs(rawDelta) >= 360 - GEO_BOUNDARY_TOL;
+    if (useEriksson && !onSamePole && !isFullLonEdge) {
       const dLon = rawDelta * PI_OVER_180;
       const halfColat1 = ((90 - flip * p1[1]) * PI_OVER_180) / 2;
       const halfColat2 = ((90 - flip * p2[1]) * PI_OVER_180) / 2;
@@ -902,21 +903,139 @@ function pointInOrOnPlanarRing(
   return inside;
 }
 
-// Check whether all vertices of inner lie inside or on the planar polygon outer.
-function planarRingContainsAllVertices(
-  outer: RingMeta,
-  inner: RingMeta
+// Check whether two 2D segments cross strictly in their interiors outside tol.
+function segmentsProperlyCross(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number,
+  tol: number
 ): boolean {
+  if (
+    Math.max(ax, bx) < Math.min(cx, dx) - tol ||
+    Math.max(cx, dx) < Math.min(ax, bx) - tol ||
+    Math.max(ay, by) < Math.min(cy, dy) - tol ||
+    Math.max(cy, dy) < Math.min(ay, by) - tol
+  ) {
+    return false;
+  }
+  const abx = bx - ax;
+  const aby = by - ay;
+  const cdx = dx - cx;
+  const cdy = dy - cy;
+  const abLenSq = abx * abx + aby * aby;
+  const cdLenSq = cdx * cdx + cdy * cdy;
+  const tolSq = tol * tol;
+  if (abLenSq <= tolSq || cdLenSq <= tolSq) {
+    return false;
+  }
+  const c1 = abx * (cy - ay) - aby * (cx - ax);
+  const c2 = abx * (dy - ay) - aby * (dx - ax);
+  if (
+    !((c1 > 0 && c2 < 0) || (c1 < 0 && c2 > 0)) ||
+    c1 * c1 <= tolSq * abLenSq ||
+    c2 * c2 <= tolSq * abLenSq
+  ) {
+    return false;
+  }
+  const c3 = cdx * (ay - cy) - cdy * (ax - cx);
+  const c4 = cdx * (by - cy) - cdy * (bx - cx);
+  return (
+    ((c3 > 0 && c4 < 0) || (c3 < 0 && c4 > 0)) &&
+    c3 * c3 > tolSq * cdLenSq &&
+    c4 * c4 > tolSq * cdLenSq
+  );
+}
+
+// Check whether all vertices and planar edges of inner lie inside or on the planar polygon outer.
+function planarRingContainsRing(outer: RingMeta, inner: RingMeta): boolean {
   const outerLonSpan = outer.bbox[2] - outer.bbox[0];
   const minDim = outerLonSpan < outer.latSpan ? outerLonSpan : outer.latSpan;
   const edgeTol =
     minDim > 0
       ? Math.min(GEO_BOUNDARY_TOL, Math.max(minDim * 1e-6, 1e-13))
       : GEO_BOUNDARY_TOL;
-  for (let k = 0; k < inner.n; k++) {
-    const p = inner.coords[k];
-    if (!pointInOrOnPlanarRing(p[0], p[1], outer.coords, outer.n, edgeTol)) {
+  const oc = outer.coords;
+  const on = outer.n;
+  const ic = inner.coords;
+  const inLen = inner.n;
+  for (let k = 0; k < inLen; k++) {
+    if (!pointInOrOnPlanarRing(ic[k][0], ic[k][1], oc, on, edgeTol)) {
       return false;
+    }
+  }
+  for (let k = 0; k < inLen; k++) {
+    const a = ic[k];
+    const b = ic[k + 1 === inLen ? 0 : k + 1];
+    const abx = b[0] - a[0];
+    const aby = b[1] - a[1];
+    const abLenSq = abx * abx + aby * aby;
+    if (abLenSq <= edgeTol * edgeTol) {
+      continue;
+    }
+    let hits: number[] | null = null;
+    for (let i = 0; i < on; i++) {
+      const c = oc[i];
+      const d = oc[i + 1 === on ? 0 : i + 1];
+      if (
+        segmentsProperlyCross(
+          a[0],
+          a[1],
+          b[0],
+          b[1],
+          c[0],
+          c[1],
+          d[0],
+          d[1],
+          edgeTol
+        )
+      ) {
+        return false;
+      }
+      if (pointOnSegment(c[0], c[1], a[0], a[1], b[0], b[1], edgeTol)) {
+        const t = ((c[0] - a[0]) * abx + (c[1] - a[1]) * aby) / abLenSq;
+        if (t > 1e-12 && t < 1 - 1e-12) {
+          (hits ??= []).push(t);
+        }
+      }
+    }
+    if (hits === null) {
+      if (
+        !pointInOrOnPlanarRing(
+          0.5 * (a[0] + b[0]),
+          0.5 * (a[1] + b[1]),
+          oc,
+          on,
+          edgeTol
+        )
+      ) {
+        return false;
+      }
+    } else {
+      hits.sort((u, v) => u - v);
+      let prev = 0;
+      for (let h = 0; h <= hits.length; h++) {
+        const curr = h === hits.length ? 1 : hits[h];
+        if (curr - prev > 1e-12) {
+          const tm = 0.5 * (prev + curr);
+          if (
+            !pointInOrOnPlanarRing(
+              a[0] + tm * abx,
+              a[1] + tm * aby,
+              oc,
+              on,
+              edgeTol
+            )
+          ) {
+            return false;
+          }
+        }
+        prev = curr;
+      }
     }
   }
   return true;
@@ -1292,35 +1411,6 @@ function promoteFullLonWorldRings(metas: RingMeta[]): void {
   }
 }
 
-// Check whether all edges of a non-degenerate ring lie on its planar bbox boundary.
-function isAxisAlignedPlanarRect(meta: RingMeta): boolean {
-  const [minX, minY, maxX, maxY] = meta.bbox;
-  const lonSpan = maxX - minX;
-  if (meta.n < 4 || lonSpan <= 0 || meta.latSpan <= 0) {
-    return false;
-  }
-  const tolX = Math.min(GEO_BOUNDARY_TOL, lonSpan * 1e-6);
-  const tolY = Math.min(GEO_BOUNDARY_TOL, meta.latSpan * 1e-6);
-  const coords = meta.coords;
-  const n = meta.n;
-  for (let i = 0; i < n; i++) {
-    const p1 = coords[i];
-    const p2 = coords[i + 1 === n ? 0 : i + 1];
-    const onLeft =
-      Math.abs(p1[0] - minX) <= tolX && Math.abs(p2[0] - minX) <= tolX;
-    const onRight =
-      Math.abs(p1[0] - maxX) <= tolX && Math.abs(p2[0] - maxX) <= tolX;
-    const onBottom =
-      Math.abs(p1[1] - minY) <= tolY && Math.abs(p2[1] - minY) <= tolY;
-    const onTop =
-      Math.abs(p1[1] - maxY) <= tolY && Math.abs(p2[1] - maxY) <= tolY;
-    if (!onLeft && !onRight && !onBottom && !onTop) {
-      return false;
-    }
-  }
-  return true;
-}
-
 // Check whether some non-degenerate ring's planar bbox encloses all other rings' planar bboxes.
 function hasPlanarEnclosingRing(
   metas: RingMeta[],
@@ -1341,36 +1431,28 @@ function hasPlanarEnclosingRing(
         break;
       }
       if (metas[j].isPolar) {
-        if (metas[i].hasPoleCutOpposingWalls) {
+        if (
+          metas[i].hasPoleCutOpposingWalls ||
+          !planarRingContainsRing(metas[i], metas[j])
+        ) {
           enclosesAll = false;
           break;
         }
+        // In unwrapped [0, 360] / [-360, 0] frames, coordinates carry no planar-vs-geodesic metadata:
+        // cross-equator rings spanning > 270 deg (wrapped gap < 90 deg) follow planar containment,
+        // while <= 270 deg (every gap-crossing arc >= 90 deg) are checked for geodesic bulge.
         const crossesEquator = metas[j].bbox[1] < 0 && metas[j].bbox[3] > 0;
-        const southBulgeCandidate =
+        const checkBulge =
           crossesEquator &&
-          metas[j].minGeoLat < metas[j].bbox[1] &&
-          metas[i].bbox[1] >= metas[j].minGeoLat &&
-          (metas[i].bbox[1] < metas[j].bbox[1] ||
-            !(
-              isUnwrapped360Frame &&
-              isAxisAlignedPlanarRect(metas[i]) &&
-              isAxisAlignedPlanarRect(metas[j])
-            ));
-        const northBulgeCandidate =
-          crossesEquator &&
-          metas[j].maxGeoLat > metas[j].bbox[3] &&
-          metas[i].bbox[3] <= metas[j].maxGeoLat &&
-          (metas[i].bbox[3] > metas[j].bbox[3] ||
-            !(
-              isUnwrapped360Frame &&
-              isAxisAlignedPlanarRect(metas[i]) &&
-              isAxisAlignedPlanarRect(metas[j])
-            ));
+          (!isUnwrapped360Frame || metas[j].bbox[2] - metas[j].bbox[0] <= 270);
         const hasGeodesicBulgePastOuter =
-          (southBulgeCandidate &&
+          checkBulge &&
+          ((metas[j].minGeoLat < metas[j].bbox[1] &&
+            metas[i].bbox[1] >= metas[j].minGeoLat &&
             !exceedsPolarCapAtMeridian(metas[i], metas[j], -1, true)) ||
-          (northBulgeCandidate &&
-            !exceedsPolarCapAtMeridian(metas[i], metas[j], 1, true));
+            (metas[j].maxGeoLat > metas[j].bbox[3] &&
+              metas[i].bbox[3] <= metas[j].maxGeoLat &&
+              !exceedsPolarCapAtMeridian(metas[i], metas[j], 1, true)));
         let enclosesPolar: boolean;
         if (
           metas[i].isFullLonWorldRing &&
@@ -1382,7 +1464,6 @@ function hasPlanarEnclosingRing(
         } else if (isUnwrapped360Frame) {
           enclosesPolar =
             !hasGeodesicBulgePastOuter &&
-            planarRingContainsAllVertices(metas[i], metas[j]) &&
             (strictlyContainsEquatorwardOf(metas[i], metas[j]) ||
               (metas[j].latSpan > 0 &&
                 outerArea > calculateArea(metas[j].bbox) &&
@@ -1390,15 +1471,12 @@ function hasPlanarEnclosingRing(
                   (metas[i].bbox[0] < metas[j].bbox[0] &&
                     metas[i].bbox[2] > metas[j].bbox[2]))));
         } else if (strictlyContainsEquatorwardOf(metas[i], metas[j])) {
-          enclosesPolar =
-            !hasGeodesicBulgePastOuter &&
-            planarRingContainsAllVertices(metas[i], metas[j]);
+          enclosesPolar = !hasGeodesicBulgePastOuter;
         } else {
           enclosesPolar =
             !hasGeodesicBulgePastOuter &&
             metas[j].latSpan > 0 &&
             outerArea > calculateArea(metas[j].bbox) &&
-            planarRingContainsAllVertices(metas[i], metas[j]) &&
             exceedsPolarCapAtMeridian(metas[i], metas[j]);
         }
         if (!enclosesPolar) {
@@ -1408,7 +1486,8 @@ function hasPlanarEnclosingRing(
       } else if (metas[j].isFullLonWorldRing) {
         if (
           !metas[i].hasFullHeightOpposingWalls ||
-          outerArea <= calculateArea(metas[j].bbox)
+          outerArea <= calculateArea(metas[j].bbox) ||
+          !planarRingContainsRing(metas[i], metas[j])
         ) {
           enclosesAll = false;
           break;
@@ -1452,11 +1531,7 @@ function computeRingOrderArea(meta: RingMeta, regime: AreaRegime): number {
       return 0;
     }
     if (meta.isFullLonWorldRing) {
-      return fullLonWorldSolidAngle(
-        meta.coords,
-        meta.n,
-        meta.hasPoleCutOpposingWalls
-      );
+      return fullLonWorldSolidAngle(meta.coords, meta.n);
     }
     return meta.isPolar
       ? meta.polarCapArea
