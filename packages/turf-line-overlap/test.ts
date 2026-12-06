@@ -5,7 +5,14 @@ import { fileURLToPath } from "url";
 import { loadJsonFileSync } from "load-json-file";
 import { writeJsonFileSync } from "write-json-file";
 import { featureEach } from "@turf/meta";
-import { featureCollection, lineString } from "@turf/helpers";
+import {
+  featureCollection,
+  lineString,
+  multiLineString,
+  multiPolygon,
+  point,
+  polygon,
+} from "@turf/helpers";
 import { lineOverlap } from "./index.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -101,3 +108,1089 @@ function colorize(features, color = "#F00", width = 25) {
   if (features.type === "Feature") return results[0];
   return featureCollection(results);
 }
+
+function totalPlanarLength(fc) {
+  let total = 0;
+  for (const f of fc.features) {
+    const c = f.geometry.coordinates;
+    for (let i = 1; i < c.length; i++) {
+      total += Math.hypot(c[i][0] - c[i - 1][0], c[i][1] - c[i - 1][1]);
+    }
+  }
+  return total;
+}
+
+test("turf-line-overlap - partial collinear overlaps (LOVL-1)", (t) => {
+  const horiz = lineOverlap(
+    lineString([
+      [0, 0],
+      [4, 0],
+    ]),
+    lineString([
+      [2, 0],
+      [6, 0],
+    ])
+  );
+  t.equal(horiz.features.length, 1, "horizontal partial overlap count");
+  t.true(
+    Math.abs(totalPlanarLength(horiz) - 2) < 1e-12,
+    "horizontal partial overlap length = 2"
+  );
+
+  const horizRev = lineOverlap(
+    lineString([
+      [4, 0],
+      [0, 0],
+    ]),
+    lineString([
+      [6, 0],
+      [2, 0],
+    ])
+  );
+  t.equal(horizRev.features.length, 1, "reversed partial overlap count");
+  t.true(
+    Math.abs(totalPlanarLength(horizRev) - 2) < 1e-12,
+    "reversed partial overlap length = 2"
+  );
+
+  const diag = lineOverlap(
+    lineString([
+      [0, 0],
+      [4, 4],
+    ]),
+    lineString([
+      [2, 2],
+      [6, 6],
+    ])
+  );
+  t.equal(diag.features.length, 1, "diagonal partial overlap count");
+  t.true(
+    Math.abs(totalPlanarLength(diag) - Math.hypot(2, 2)) < 1e-12,
+    "diagonal partial overlap length = sqrt(8)"
+  );
+
+  const vert = lineOverlap(
+    lineString([
+      [1, 0],
+      [1, 4],
+    ]),
+    lineString([
+      [1, 2],
+      [1, 6],
+    ])
+  );
+  t.equal(vert.features.length, 1, "vertical partial overlap count");
+  t.true(
+    Math.abs(totalPlanarLength(vert) - 2) < 1e-12,
+    "vertical partial overlap length = 2"
+  );
+
+  const withTol = lineOverlap(
+    lineString([
+      [0, 0],
+      [4, 0],
+    ]),
+    lineString([
+      [2, 0],
+      [6, 0],
+    ]),
+    { tolerance: 1 }
+  );
+  t.equal(withTol.features.length, 1, "partial collinear with tolerance count");
+  t.true(
+    Math.abs(totalPlanarLength(withTol) - 2) < 1e-12,
+    "partial collinear with tolerance length = 2"
+  );
+
+  const staggered = lineOverlap(
+    lineString([
+      [0, 0],
+      [2, 0],
+      [4, 0],
+    ]),
+    lineString([
+      [1, 0],
+      [3, 0],
+      [5, 0],
+    ])
+  );
+  t.equal(staggered.features.length, 1, "staggered vertices merge into 1 line");
+  t.true(
+    Math.abs(totalPlanarLength(staggered) - 3) < 1e-12,
+    "staggered vertices overlap length = 3"
+  );
+
+  const touchOnly = lineOverlap(
+    lineString([
+      [0, 0],
+      [2, 0],
+    ]),
+    lineString([
+      [2, 0],
+      [4, 0],
+    ])
+  );
+  t.equal(touchOnly.features.length, 0, "endpoint touch is not an overlap");
+  t.end();
+});
+
+test("turf-line-overlap - disjoint overlaps preserved (LOVL-2)", (t) => {
+  const mls = multiLineString([
+    [
+      [0, 0],
+      [1, 0],
+    ],
+    [
+      [5, 0],
+      [6, 0],
+    ],
+    [
+      [10, 0],
+      [11, 0],
+    ],
+  ]);
+  const mlsRes = lineOverlap(mls, mls);
+  t.equal(
+    mlsRes.features.length,
+    3,
+    "MultiLineString self-overlap keeps all 3"
+  );
+  t.true(
+    Math.abs(totalPlanarLength(mlsRes) - 3) < 1e-12,
+    "MultiLineString self-overlap length = 3"
+  );
+
+  const holed = polygon([
+    [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+      [0, 0],
+    ],
+    [
+      [2, 2],
+      [8, 2],
+      [8, 8],
+      [2, 8],
+      [2, 2],
+    ],
+  ]);
+  const holedRes = lineOverlap(holed, holed);
+  t.equal(holedRes.features.length, 2, "holed Polygon keeps exterior and hole");
+  t.true(
+    Math.abs(totalPlanarLength(holedRes) - 64) < 1e-12,
+    "holed Polygon self-overlap length = 64"
+  );
+
+  const mp = multiPolygon([
+    [
+      [
+        [0, 0],
+        [1, 0],
+        [1, 1],
+        [0, 1],
+        [0, 0],
+      ],
+    ],
+    [
+      [
+        [5, 0],
+        [6, 0],
+        [6, 1],
+        [5, 1],
+        [5, 0],
+      ],
+    ],
+  ]);
+  const mpRes = lineOverlap(mp, mp);
+  t.equal(mpRes.features.length, 2, "MultiPolygon self-overlap keeps both");
+  t.true(
+    Math.abs(totalPlanarLength(mpRes) - 8) < 1e-12,
+    "MultiPolygon self-overlap length = 8"
+  );
+
+  const b2Res = lineOverlap(
+    multiLineString([
+      [
+        [0, 0],
+        [2, 0],
+      ],
+      [
+        [5, 0],
+        [7, 0],
+      ],
+    ]),
+    multiLineString([
+      [
+        [0.5, 0],
+        [1.5, 0],
+      ],
+      [
+        [5.5, 0],
+        [6.5, 0],
+      ],
+    ])
+  );
+  t.equal(b2Res.features.length, 2, "branch 2 preserves disjoint matches");
+
+  const b3ToB1 = lineOverlap(
+    multiLineString([
+      [
+        [0.2, 0],
+        [0.4, 0],
+      ],
+      [
+        [0, 0],
+        [1, 0],
+      ],
+    ]),
+    lineString([
+      [0, 0],
+      [1, 0],
+    ])
+  );
+  t.equal(
+    b3ToB1.features.length,
+    2,
+    "branch 3 then branch 1 keeps exact match"
+  );
+  t.true(
+    b3ToB1.features.some(
+      (f) =>
+        Math.abs(
+          Math.hypot(
+            f.geometry.coordinates[1][0] - f.geometry.coordinates[0][0],
+            f.geometry.coordinates[1][1] - f.geometry.coordinates[0][1]
+          ) - 1
+        ) < 1e-12
+    ),
+    "branch 3 then branch 1 retains full [0,0]->[1,0] match"
+  );
+
+  const zLine1 = lineString([
+    [0, 0, 10],
+    [1, 0, 10],
+    [2, 0, 10],
+  ]);
+  const zLine2 = multiLineString([
+    [
+      [0, 0, 10],
+      [1, 0, 20],
+    ],
+    [
+      [1, 0, 30],
+      [2, 0, 40],
+    ],
+  ]);
+  const zRes = lineOverlap(zLine1, zLine2);
+  t.equal(zRes.features.length, 2, "3D mixed-Z joint preserves both segments");
+  t.true(
+    Math.abs(totalPlanarLength(zRes) - 2) < 1e-12,
+    "3D mixed-Z joint total 2D length = 2"
+  );
+  t.end();
+});
+
+test("turf-line-overlap - additionalSegments flushed at end (LOVL-3)", (t) => {
+  const l1 = multiLineString([
+    [
+      [1, 0],
+      [2, 0],
+    ],
+    [
+      [3, 0],
+      [4, 0],
+    ],
+    [
+      [0, 0],
+      [6, 0],
+    ],
+  ]);
+  const lastSeg = lineOverlap(
+    l1,
+    lineString([
+      [0, 0],
+      [6, 0],
+    ])
+  );
+  const nonLastSeg = lineOverlap(
+    l1,
+    lineString([
+      [0, 0],
+      [6, 0],
+      [6, 5],
+    ])
+  );
+  t.equal(lastSeg.features.length, 3, "flushes additionalSegments on last seg");
+  t.equal(
+    nonLastSeg.features.length,
+    3,
+    "matches non-last segment count (branch 1)"
+  );
+
+  const l1b = multiLineString([
+    [
+      [1, 0],
+      [2, 0],
+    ],
+    [
+      [4, 0],
+      [5, 0],
+    ],
+    [
+      [0, 0],
+      [10, 0],
+    ],
+  ]);
+  const lastSegB2 = lineOverlap(
+    l1b,
+    lineString([
+      [0, 0],
+      [6, 0],
+    ])
+  );
+  t.equal(
+    lastSegB2.features.length,
+    3,
+    "flushes additionalSegments on last seg (branch 2)"
+  );
+  t.end();
+});
+
+test("turf-line-overlap - tolerance bbox latitude scaling and wrap (LOVL-4)", (t) => {
+  const lat45 = lineOverlap(
+    lineString([
+      [0, 45],
+      [0, 46],
+    ]),
+    lineString([
+      [0.011, 45],
+      [0.011, 46],
+    ]),
+    { tolerance: 1 }
+  );
+  t.equal(
+    lat45.features.length,
+    1,
+    "matches parallel lines at 45N within 1 km"
+  );
+
+  const lat70 = lineOverlap(
+    lineString([
+      [0, 70],
+      [0, 71],
+    ]),
+    lineString([
+      [0.02, 70],
+      [0.02, 71],
+    ]),
+    { tolerance: 1 }
+  );
+  t.equal(
+    lat70.features.length,
+    1,
+    "matches parallel lines at 70N within 1 km"
+  );
+
+  const polar = lineOverlap(
+    lineString([
+      [0, 89.99],
+      [10, 89.99],
+    ]),
+    lineString([
+      [170, 89.99],
+      [175, 89.99],
+    ]),
+    { tolerance: 5 }
+  );
+  t.equal(polar.features.length, 1, "matches across North Pole safely");
+
+  const am1 = lineString([
+    [179.999, 0],
+    [179.999, 1],
+  ]);
+  const am2 = lineString([
+    [-179.999, 0],
+    [-179.999, 1],
+  ]);
+  t.equal(
+    lineOverlap(am1, am2, { tolerance: 1 }).features.length,
+    1,
+    "matches across antimeridian within 1 km"
+  );
+  t.equal(
+    lineOverlap(am2, am1, { tolerance: 1 }).features.length,
+    1,
+    "matches across antimeridian within 1 km (swapped)"
+  );
+  t.end();
+});
+
+test("turf-line-overlap - float-collinear diagonal segments (LOVL-7)", (t) => {
+  const d1 = lineOverlap(
+    lineString([
+      [0, 0],
+      [0.3, 0.9],
+    ]),
+    lineString([
+      [0.1, 0.3],
+      [0.2, 0.6],
+    ])
+  );
+  t.equal(d1.features.length, 1, "slope-3 diagonal contained overlap");
+
+  const d1Swap = lineOverlap(
+    lineString([
+      [0.1, 0.3],
+      [0.2, 0.6],
+    ]),
+    lineString([
+      [0, 0],
+      [0.3, 0.9],
+    ])
+  );
+  t.equal(d1Swap.features.length, 1, "slope-3 diagonal overlap (swapped)");
+
+  const d2 = lineOverlap(
+    lineString([
+      [0, 0],
+      [3, 1],
+    ]),
+    lineString([
+      [0.3, 0.1],
+      [0.6, 0.2],
+    ])
+  );
+  t.equal(d2.features.length, 1, "slope-1/3 diagonal overlap");
+
+  const dBig = lineOverlap(
+    lineString([
+      [1e6, 2e6],
+      [1e6 + 0.3, 2e6 + 0.9],
+    ]),
+    lineString([
+      [1e6 + 0.1, 2e6 + 0.3],
+      [1e6 + 0.2, 2e6 + 0.6],
+    ])
+  );
+  t.equal(dBig.features.length, 1, "projected 1e6 scale diagonal overlap");
+
+  const dPartial = lineOverlap(
+    lineString([
+      [0, 0],
+      [0.2, 0.6],
+    ]),
+    lineString([
+      [0.1, 0.3],
+      [0.3, 0.9],
+    ])
+  );
+  t.equal(dPartial.features.length, 1, "diagonal partial collinear overlap");
+  t.true(
+    Math.abs(totalPlanarLength(dPartial) - Math.hypot(0.1, 0.3)) < 1e-12,
+    "diagonal partial overlap length"
+  );
+
+  const nearParallel = lineOverlap(
+    lineString([
+      [0, 0],
+      [1, 1],
+    ]),
+    lineString([
+      [0, 1e-9],
+      [1, 1 + 1e-9],
+    ])
+  );
+  t.equal(nearParallel.features.length, 0, "rejects offset parallel 1e-9");
+
+  const microPerp = lineOverlap(
+    lineString([
+      [0, 10],
+      [1, 10],
+    ]),
+    lineString([
+      [0.5, 10],
+      [0.5, 10 + 1e-15],
+    ])
+  );
+  t.equal(microPerp.features.length, 0, "rejects 1-ULP perpendicular stub");
+  t.end();
+});
+
+test("turf-line-overlap - zero-length degenerate segments (LOVL-8)", (t) => {
+  const base = lineString([
+    [0, 0],
+    [5, 0],
+  ]);
+  t.equal(
+    lineOverlap(
+      base,
+      lineString([
+        [2, 0],
+        [2, 0],
+      ])
+    ).features.length,
+    0,
+    "skips standalone zero-length segment"
+  );
+  t.equal(
+    lineOverlap(
+      base,
+      lineString([
+        [0, 1],
+        [2, 0],
+        [2, 0],
+        [4, 1],
+      ])
+    ).features.length,
+    0,
+    "skips duplicated touching vertex"
+  );
+  t.equal(
+    lineOverlap(
+      lineString([
+        [1, 1],
+        [1, 1],
+      ]),
+      lineString([
+        [1, 1],
+        [1, 1],
+      ])
+    ).features.length,
+    0,
+    "skips matching zero-length segments"
+  );
+
+  const midDup = lineOverlap(
+    lineString([
+      [0, 0],
+      [4, 0],
+    ]),
+    lineString([
+      [0, 0],
+      [2, 0],
+      [2, 0],
+      [4, 0],
+    ])
+  );
+  t.equal(midDup.features.length, 1, "zero-length mid-vertex does not split");
+  t.true(
+    Math.abs(totalPlanarLength(midDup) - 4) < 1e-12,
+    "zero-length mid-vertex preserves length = 4"
+  );
+  t.end();
+});
+
+test("turf-line-overlap - out-of-order and ring-seam merging (LOVL-9)", (t) => {
+  const oo = lineOverlap(
+    multiLineString([
+      [
+        [0, 0],
+        [1, 0],
+      ],
+      [
+        [2, 0],
+        [3, 0],
+      ],
+      [
+        [1, 0],
+        [2, 0],
+      ],
+    ]),
+    lineString([
+      [0, 0],
+      [3, 0],
+    ])
+  );
+  t.equal(oo.features.length, 1, "merges out-of-order sub-segments into 1");
+  t.true(
+    Math.abs(totalPlanarLength(oo) - 3) < 1e-12,
+    "merged out-of-order length = 3"
+  );
+
+  const oo5 = lineOverlap(
+    multiLineString([
+      [
+        [0, 0],
+        [1, 0],
+      ],
+      [
+        [4, 0],
+        [5, 0],
+      ],
+      [
+        [2, 0],
+        [3, 0],
+      ],
+      [
+        [1, 0],
+        [2, 0],
+      ],
+      [
+        [3, 0],
+        [4, 0],
+      ],
+    ]),
+    lineString([
+      [0, 0],
+      [5, 0],
+    ])
+  );
+  t.equal(oo5.features.length, 1, "merges 5 scrambled sub-segments into 1");
+  t.true(
+    Math.abs(totalPlanarLength(oo5) - 5) < 1e-12,
+    "merged 5 scrambled length = 5"
+  );
+
+  const sq = polygon([
+    [
+      [0, 0],
+      [1, 0],
+      [1, 1],
+      [0, 1],
+      [0, 0],
+    ],
+  ]);
+  const seamLine = lineString([
+    [0, 1],
+    [0, 0],
+    [1, 0],
+  ]);
+  const seamAB = lineOverlap(seamLine, sq);
+  const seamBA = lineOverlap(sq, seamLine);
+  t.equal(seamAB.features.length, 1, "merges across polygon closing seam");
+  t.equal(
+    seamBA.features.length,
+    1,
+    "merges across polygon closing seam (swapped)"
+  );
+  t.true(
+    Math.abs(totalPlanarLength(seamAB) - 2) < 1e-12,
+    "seam wrap overlap length = 2"
+  );
+  t.end();
+});
+
+test("turf-line-overlap - aliasing and input validation (LOVL-10)", (t) => {
+  const a1 = lineString(
+    [
+      [0, 0],
+      [2, 0],
+    ],
+    { tag: "a1", nested: { k: 1 } }
+  );
+  const a2 = lineString(
+    [
+      [0, 0],
+      [2, 0],
+    ],
+    { tag: "a2", nested: { k: 2 } }
+  );
+  const r1 = lineOverlap(a1, a2);
+  t.notEqual(
+    r1.features[0].geometry.coordinates[0],
+    a2.geometry.coordinates[0],
+    "branch 1 coord is cloned"
+  );
+  t.notEqual(r1.features[0].properties, a2.properties, "branch 1 props cloned");
+  t.notEqual(
+    r1.features[0].properties.nested,
+    a2.properties.nested,
+    "branch 1 nested props cloned"
+  );
+
+  const aSub = lineString(
+    [
+      [0.5, 0],
+      [1.5, 0],
+    ],
+    { tag: "sub", nested: { k: 3 } }
+  );
+  const r3 = lineOverlap(aSub, a2);
+  t.notEqual(
+    r3.features[0].geometry.coordinates[0],
+    aSub.geometry.coordinates[0],
+    "branch 3 coord is cloned"
+  );
+  t.notEqual(
+    r3.features[0].properties,
+    aSub.properties,
+    "branch 3 props cloned"
+  );
+  t.notEqual(
+    r3.features[0].properties.nested,
+    aSub.properties.nested,
+    "branch 3 nested props cloned"
+  );
+
+  const emptyLs = { type: "LineString" as const, coordinates: [] };
+  const onePtLs = { type: "LineString" as const, coordinates: [[0, 0]] };
+  const emptyMls = { type: "MultiLineString" as const, coordinates: [] };
+  const emptyPoly = { type: "Polygon" as const, coordinates: [] };
+  const emptyMp = { type: "MultiPolygon" as const, coordinates: [] };
+  t.doesNotThrow(
+    () =>
+      t.equal(lineOverlap(emptyLs, a1).features.length, 0, "empty line1 => []"),
+    "empty line1 does not throw"
+  );
+  t.equal(lineOverlap(a1, emptyLs).features.length, 0, "empty line2 => []");
+  t.equal(lineOverlap(onePtLs, a1).features.length, 0, "1-pt line1 => []");
+  t.equal(lineOverlap(emptyMls, a1).features.length, 0, "empty MLS => []");
+  t.equal(lineOverlap(emptyPoly, a1).features.length, 0, "empty Polygon => []");
+  t.equal(lineOverlap(emptyMp, a1).features.length, 0, "empty MP => []");
+
+  const callUnsafe = (x: unknown, y?: unknown, opts?: unknown) =>
+    lineOverlap(
+      x as Parameters<typeof lineOverlap>[0],
+      y as Parameters<typeof lineOverlap>[1],
+      opts as Parameters<typeof lineOverlap>[2]
+    );
+
+  t.throws(
+    () => callUnsafe(undefined, a1),
+    /line1 is required/,
+    "missing line1"
+  );
+  t.throws(
+    () => callUnsafe(a1, undefined),
+    /line2 is required/,
+    "missing line2"
+  );
+  t.throws(
+    () => callUnsafe(point([0, 0]), a1),
+    /LineString|MultiLineString|Polygon|MultiPolygon/,
+    "rejects Point input"
+  );
+  t.throws(
+    () => callUnsafe({ type: "Feature", properties: {}, geometry: null }, a1),
+    /geometry/,
+    "rejects Feature with null geometry"
+  );
+  t.throws(
+    () => callUnsafe(a1, a1, null),
+    /options is invalid/,
+    "rejects null options"
+  );
+  t.throws(
+    () => callUnsafe(a1, a1, []),
+    /options is invalid/,
+    "rejects array options"
+  );
+  t.throws(
+    () => callUnsafe(a1, a1, "bad"),
+    /options is invalid/,
+    "rejects string options"
+  );
+  t.throws(
+    () => callUnsafe(a1, a1, { tolerance: -1 }),
+    /tolerance/,
+    "rejects negative tolerance"
+  );
+  t.throws(
+    () => callUnsafe(a1, a1, { tolerance: NaN }),
+    /tolerance/,
+    "rejects NaN tolerance"
+  );
+  t.throws(
+    () => callUnsafe(a1, a1, { tolerance: Infinity }),
+    /tolerance/,
+    "rejects Infinity tolerance"
+  );
+  t.throws(
+    () => callUnsafe(a1, a1, { tolerance: "0.5" }),
+    /tolerance/,
+    "rejects string tolerance"
+  );
+  t.throws(
+    () =>
+      callUnsafe(
+        lineString([
+          [0, 0],
+          [NaN, 0],
+        ]),
+        a1
+      ),
+    /finite/,
+    "rejects NaN coordinate"
+  );
+  t.throws(
+    () =>
+      callUnsafe(
+        a1,
+        lineString([
+          [0, 0],
+          [Infinity, 0],
+        ])
+      ),
+    /finite/,
+    "rejects Infinity coordinate"
+  );
+  t.end();
+});
+
+test("turf-line-overlap - antimeridian crossings (LOVL-11 A1)", (t) => {
+  const amCross = lineString([
+    [179, 0],
+    [-179, 0],
+  ]);
+  const prime = lineString([
+    [0, 0],
+    [10, 0],
+  ]);
+  t.equal(
+    lineOverlap(amCross, prime).features.length,
+    0,
+    "antimeridian does not match prime meridian"
+  );
+  t.equal(
+    lineOverlap(prime, amCross).features.length,
+    0,
+    "prime meridian does not match antimeridian"
+  );
+  t.equal(
+    lineOverlap(amCross, prime, { tolerance: 1 }).features.length,
+    0,
+    "antimeridian does not match prime meridian with tolerance"
+  );
+
+  const amInner = lineString([
+    [179.5, 0],
+    [-179.5, 0],
+  ]);
+  t.equal(
+    lineOverlap(amCross, amInner).features.length,
+    1,
+    "antimeridian contains inner antimeridian crossing"
+  );
+
+  const amEast = lineOverlap(
+    amCross,
+    lineString([
+      [178, 0],
+      [179.5, 0],
+    ])
+  );
+  t.equal(amEast.features.length, 1, "antimeridian east partial overlap");
+  t.deepEqual(
+    amEast.features[0]?.geometry.coordinates,
+    [
+      [179, 0],
+      [179.5, 0],
+    ],
+    "antimeridian east partial exact coords"
+  );
+
+  const amWest = lineOverlap(
+    amCross,
+    lineString([
+      [-179.5, 0],
+      [-178, 0],
+    ])
+  );
+  t.equal(amWest.features.length, 1, "antimeridian west partial overlap");
+  t.deepEqual(
+    amWest.features[0]?.geometry.coordinates,
+    [
+      [-179.5, 0],
+      [-179, 0],
+    ],
+    "antimeridian west partial exact coords"
+  );
+
+  const amStraddle = lineOverlap(
+    amCross,
+    lineString([
+      [179.5, 0],
+      [-178.5, 0],
+    ])
+  );
+  t.equal(
+    amStraddle.features.length,
+    1,
+    "antimeridian straddling partial overlap"
+  );
+  t.deepEqual(
+    amStraddle.features[0]?.geometry.coordinates,
+    [
+      [179.5, 0],
+      [-179, 0],
+    ],
+    "antimeridian straddling partial exact coords"
+  );
+
+  const meridian = lineOverlap(
+    lineString([
+      [180, 0],
+      [180, 1],
+    ]),
+    lineString([
+      [-180, 0],
+      [-180, 1],
+    ])
+  );
+  t.equal(
+    meridian.features.length,
+    1,
+    "+180 and -180 meridians overlap identically"
+  );
+
+  const meridianPartial = lineOverlap(
+    lineString([
+      [180, -5],
+      [180, 5],
+    ]),
+    lineString([
+      [-180, -2],
+      [-180, 8],
+    ])
+  );
+  t.equal(
+    meridianPartial.features.length,
+    1,
+    "+180 and -180 partial overlap count"
+  );
+  t.deepEqual(
+    meridianPartial.features[0]?.geometry.coordinates,
+    [
+      [-180, -2],
+      [-180, 5],
+    ],
+    "+180 and -180 partial overlap keeps consistent meridian lon"
+  );
+  t.end();
+});
+
+test("turf-line-overlap - R2 proxy dedup and tol=0 tree immutability", (t) => {
+  // Single-box polar query covering both east/west antimeridian proxies (no 3-vertex loop)
+  const polarAm = lineOverlap(
+    lineString([
+      [179, 89.99],
+      [-179, 89.99],
+    ]),
+    lineString([
+      [180, 89.99],
+      [0, 89.94],
+    ]),
+    { tolerance: 5 }
+  );
+  t.equal(polarAm.features.length, 1, "polar AM proxy dedup emits 1 feature");
+  t.equal(
+    polarAm.features[0].geometry.coordinates.length,
+    2,
+    "polar AM proxy dedup emits 2 vertices (no backtracking loop)"
+  );
+
+  // High-latitude wide tolerance single-box fallback
+  const highLatAm = lineOverlap(
+    lineString([
+      [179, 85],
+      [-179, 85],
+    ]),
+    lineString([
+      [179, 85],
+      [179, 60],
+    ]),
+    { tolerance: 1800 }
+  );
+  t.equal(highLatAm.features.length, 1, "high-lat AM proxy dedup emits 1");
+  t.equal(
+    highLatAm.features[0].geometry.coordinates.length,
+    2,
+    "high-lat AM proxy dedup emits 2 vertices"
+  );
+
+  // Unwrapped wide line2 at tolerance === 0
+  const wideAm = lineOverlap(
+    lineString([
+      [179, 0],
+      [-179, 0],
+    ]),
+    lineString([
+      [-181, 0],
+      [181, 0],
+    ])
+  );
+  t.equal(wideAm.features.length, 1, "wide AM tol=0 dedup emits 1");
+  t.equal(
+    wideAm.features[0].geometry.coordinates.length,
+    2,
+    "wide AM tol=0 dedup emits 2 vertices"
+  );
+
+  // Revisited line1 segment at tolerance === 0 must not mutate tree or drop partial overlaps
+  const revisitDrop = lineOverlap(
+    lineString([
+      [0, 0],
+      [2, 0],
+      [4, 0],
+    ]),
+    multiLineString([
+      [
+        [0, 0],
+        [3, 0],
+      ],
+      [
+        [-1, 0],
+        [1, 0],
+      ],
+    ])
+  );
+  t.equal(
+    revisitDrop.features.length,
+    2,
+    "revisited tol=0 match keeps second partial overlap without folding"
+  );
+  t.deepEqual(
+    revisitDrop.features.map((f) => f.geometry.coordinates),
+    [
+      [
+        [0, 0],
+        [2, 0],
+        [3, 0],
+      ],
+      [
+        [0, 0],
+        [1, 0],
+      ],
+    ],
+    "revisited tol=0 match exact coordinates (no dropped piece, no 180 fold)"
+  );
+
+  const revisitHalf = lineOverlap(
+    lineString([
+      [0, 0],
+      [2, 0],
+      [4, 0],
+    ]),
+    multiLineString([
+      [
+        [0, 0],
+        [3, 0],
+      ],
+      [
+        [1, 0],
+        [5, 0],
+      ],
+    ])
+  );
+  t.equal(revisitHalf.features.length, 2, "revisited tol=0 half overlap count");
+  t.deepEqual(
+    revisitHalf.features.map((f) => f.geometry.coordinates),
+    [
+      [
+        [0, 0],
+        [2, 0],
+        [3, 0],
+      ],
+      [
+        [1, 0],
+        [2, 0],
+        [4, 0],
+      ],
+    ],
+    "revisited tol=0 half overlap retains [1,0]->[2,0] piece"
+  );
+
+  t.end();
+});
