@@ -2,6 +2,7 @@ import {
   Feature,
   GeoJSON,
   GeometryCollection,
+  Point,
   Polygon,
   Position,
 } from "geojson";
@@ -903,6 +904,626 @@ test("rotate -- polar-crossing rotation preserves winding, holes, and bounds (RO
   t.ok(
     maxJump < 5,
     "equatorial farSmall rotates continuously from 11 deg to 12 deg without backward jump"
+  );
+  t.end();
+});
+
+function sphericalAngleDeg(a: Position, b: Position): number {
+  const d2r = Math.PI / 180;
+  const p1 = a[1] * d2r;
+  const l1 = a[0] * d2r;
+  const p2 = b[1] * d2r;
+  const l2 = b[0] * d2r;
+  const dot =
+    Math.cos(p1) * Math.cos(l1) * Math.cos(p2) * Math.cos(l2) +
+    Math.cos(p1) * Math.sin(l1) * Math.cos(p2) * Math.sin(l2) +
+    Math.sin(p1) * Math.sin(p2);
+  return Math.acos(Math.max(-1, Math.min(1, dot))) * (180 / Math.PI);
+}
+
+test("rotate -- antimeridian-bbox pivot vertex stays in part frame (ROTATE-8 / 120-1)", (t) => {
+  const amPoly = polygon(
+    [
+      [
+        [175, -10],
+        [-175, -10],
+        [-175, 10],
+        [175, 10],
+        [175, -10],
+      ],
+    ],
+    {},
+    { bbox: [175, -10, -175, 10] }
+  );
+  const rotAmPoly = rotate(amPoly, 45, { pivot: [-175, -10] });
+  const amRing = rotAmPoly.geometry.coordinates[0];
+  const amLons = amRing.map((p) => p[0]);
+  t.ok(
+    ringSignedArea(amRing) > 150,
+    "antimeridian-bbox Polygon around pivot vertex stays CCW without bowtie flip"
+  );
+  t.ok(
+    Math.max(...amLons) - Math.min(...amLons) < 30,
+    "antimeridian-bbox Polygon around pivot vertex has no 360-deg tear"
+  );
+  t.ok(
+    Math.abs(amRing[1][1] - -10) < 1e-12 &&
+      Math.abs(((((amRing[1][0] - -175 + 180) % 360) + 360) % 360) - 180) <
+        1e-12,
+    "antimeridian-bbox Polygon pivot vertex stays stationary"
+  );
+
+  const amHoled = polygon(
+    [
+      [
+        [175, -10],
+        [-175, -10],
+        [-175, 10],
+        [175, 10],
+        [175, -10],
+      ],
+      [
+        [178, -4],
+        [178, 4],
+        [-178, 4],
+        [-178, -4],
+        [178, -4],
+      ],
+    ],
+    {},
+    { bbox: [175, -10, -175, 10] }
+  );
+  const rotAmHoled = rotate(amHoled, 45, { pivot: [-178, -4] });
+  const amOuter = rotAmHoled.geometry.coordinates[0];
+  const amHole = rotAmHoled.geometry.coordinates[1];
+  t.ok(
+    ringSignedArea(amOuter) > 150,
+    "antimeridian-bbox holed Polygon outer stays CCW"
+  );
+  t.ok(
+    ringSignedArea(amHole) < -25,
+    "antimeridian-bbox holed Polygon hole stays CW (not flipped positive)"
+  );
+  t.ok(
+    Math.min(...amHole.map((p) => p[0])) >
+      Math.min(...amOuter.map((p) => p[0])) &&
+      Math.max(...amHole.map((p) => p[0])) <
+        Math.max(...amOuter.map((p) => p[0])),
+    "antimeridian-bbox holed Polygon hole stays strictly inside outer longitude bounds"
+  );
+
+  const amLine = lineString(
+    [
+      [175, 0],
+      [-175, 0],
+    ],
+    {},
+    { bbox: [175, 0, -175, 0] }
+  );
+  const rotAmLine = rotate(amLine, 45, { pivot: [-175, 0] });
+  const lineLons = rotAmLine.geometry.coordinates.map((p) => p[0]);
+  t.ok(
+    Math.max(...lineLons) - Math.min(...lineLons) < 15,
+    "antimeridian-bbox LineString around endpoint pivot has no 360-deg tear"
+  );
+  t.end();
+});
+
+test("rotate -- post-rotation part shifts on RFC 7946 antimeridian splits (ROTATE-9 / 120-2)", (t) => {
+  const fijiSplit = multiPolygon([
+    [
+      [
+        [179.4, -17.0],
+        [180.0, -17.0],
+        [180.0, -16.0],
+        [179.4, -16.0],
+        [179.4, -17.0],
+      ],
+    ],
+    [
+      [
+        [-180.0, -17.0],
+        [-179.4, -17.0],
+        [-179.4, -16.0],
+        [-180.0, -16.0],
+        [-180.0, -17.0],
+      ],
+    ],
+  ]);
+
+  // Regime 1 (North Pole pivot): halves join cleanly at [134.4..135.6]
+  const fijiNP = rotate(fijiSplit, 45, { pivot: [0, 90] });
+  const fijiNPAll = fijiNP.geometry.coordinates.flat(2);
+  t.ok(
+    fijiNPAll.every((p) => p[0] >= 134 && p[0] <= 136),
+    "fijiSplit rotated 45 deg around North Pole joins seamlessly in [134, 136]"
+  );
+
+  // Regime 1 (South Pole pivot): halves join cleanly at [-135.6..-134.4]
+  const fijiSP = rotate(fijiSplit, 45, { pivot: [0, -90] });
+  const fijiSPAll = fijiSP.geometry.coordinates.flat(2);
+  t.ok(
+    fijiSPAll.every((p) => p[0] >= -136 && p[0] <= -134),
+    "fijiSplit rotated 45 deg around South Pole joins seamlessly in [-136, -134]"
+  );
+
+  // Regime 2 (nearby off-180 pivot): halves join cleanly in [176..179]
+  const fijiNear = rotate(fijiSplit, 45, { pivot: [170, -16.5] });
+  const fijiNearAll = fijiNear.geometry.coordinates.flat(2);
+  t.ok(
+    fijiNearAll.every((p) => p[0] >= 176 && p[0] <= 179),
+    "fijiSplit rotated 45 deg around [170, -16.5] joins seamlessly in [176, 179]"
+  );
+
+  // Regime 2 (180 deg rotation around default centroid): halves swap cleanly inside [-180, 180]
+  const fiji180 = rotate(fijiSplit, 180);
+  const fiji180P0 = fiji180.geometry.coordinates[0][0];
+  const fiji180P1 = fiji180.geometry.coordinates[1][0];
+  t.ok(
+    fiji180P0.every((p) => p[0] >= -180.05 && p[0] <= -179.3),
+    "fijiSplit 180 deg swaps east half cleanly into [-180, -179.3]"
+  );
+  t.ok(
+    fiji180P1.every((p) => p[0] >= 179.3 && p[0] <= 180.05),
+    "fijiSplit 180 deg swaps west half cleanly into [179.3, 180]"
+  );
+  t.ok(
+    ringSignedArea(fiji180P0) > 0 && ringSignedArea(fiji180P1) > 0,
+    "fijiSplit 180 deg preserves CCW winding on both halves"
+  );
+
+  // Regime 3 (Arctic antimeridian split around [170, 88])
+  const arcticFiji = multiPolygon([
+    [
+      [
+        [175, 82],
+        [180, 82],
+        [180, 86],
+        [175, 86],
+        [175, 82],
+      ],
+    ],
+    [
+      [
+        [-180, 82],
+        [-175, 82],
+        [-175, 86],
+        [-180, 86],
+        [-180, 82],
+      ],
+    ],
+  ]);
+  const rotArctic170 = rotate(arcticFiji, 180, { pivot: [170, 88] });
+  const aP0 = rotArctic170.geometry.coordinates[0][0];
+  const aP1 = rotArctic170.geometry.coordinates[1][0];
+  t.ok(
+    [...aP0, ...aP1].every(
+      (p) => p[0] >= -180 && p[0] <= 180 && p[1] > -90 && p[1] < 90
+    ),
+    "arcticFiji rotated 180 deg around [170, 88] stays strictly within [-180, 180] x (-90, 90)"
+  );
+  t.ok(
+    Math.hypot(aP0[1][0] - aP1[0][0], aP0[1][1] - aP1[0][1]) < 1e-9 &&
+      Math.hypot(aP0[2][0] - aP1[3][0], aP0[2][1] - aP1[3][1]) < 1e-9,
+    "arcticFiji rotated 180 deg around [170, 88] keeps shared seam edge joined"
+  );
+  t.ok(
+    ringSignedArea(aP0) > 0 && ringSignedArea(aP1) > 0,
+    "arcticFiji rotated 180 deg around [170, 88] preserves CCW winding on both halves"
+  );
+
+  // Regime 3B (Arctic antimeridian split with pole-hitting vertex around [180, 88])
+  const rotArctic180 = rotate(arcticFiji, 180, { pivot: [180, 88] });
+  const a180P0 = rotArctic180.geometry.coordinates[0][0];
+  const a180P1 = rotArctic180.geometry.coordinates[1][0];
+  t.ok(
+    [...a180P0, ...a180P1].every(
+      (p) => p[0] >= -180 && p[0] <= 180 && p[1] > -90 && p[1] < 90
+    ),
+    "arcticFiji rotated 180 deg around [180, 88] stays inside [-180, 180] x (-90, 90)"
+  );
+  t.ok(
+    ringSignedArea(a180P0) > 0 && ringSignedArea(a180P1) > 0,
+    "arcticFiji rotated 180 deg around [180, 88] preserves CCW winding"
+  );
+  t.end();
+});
+
+test("rotate -- spherical polar-crossing rotation, feature independence, and continuity (ROTATE-10 / 120-3)", (t) => {
+  // Single Point across North Pole preserves exact spherical position & geodesic distance
+  const p85 = rotate(point([0, 85]), 180, { pivot: [0, 88] });
+  t.ok(
+    Math.abs(p85.geometry.coordinates[1] - 89) < 1e-9 &&
+      Math.abs(Math.abs(p85.geometry.coordinates[0]) - 180) < 1e-9,
+    "point([0, 85]) rotated 180 deg around [0, 88] lands at [+/-180, 89]"
+  );
+
+  const p50 = rotate(point([0, 50]), 180, { pivot: [0, 88] });
+  t.ok(
+    Math.abs(p50.geometry.coordinates[1] - 54) < 1e-9 &&
+      Math.abs(Math.abs(p50.geometry.coordinates[0]) - 180) < 1e-9,
+    "point([0, 50]) rotated 180 deg around [0, 88] lands at [+/-180, 54]"
+  );
+
+  // Involution R(180) o R(180) = Identity across the pole
+  const p85Back = rotate(p85, 180, { pivot: [0, 88] });
+  const p50Back = rotate(p50, 180, { pivot: [0, 88] });
+  t.ok(
+    sphericalAngleDeg(p85Back.geometry.coordinates, [0, 85]) < 1e-9 &&
+      sphericalAngleDeg(p50Back.geometry.coordinates, [0, 50]) < 1e-9,
+    "R(180) o R(180) = Identity for polar-crossing points"
+  );
+
+  // Smooth orbit across 0..180 deg (no jump between 120 deg and 130 deg)
+  let maxOrbitStep = 0;
+  let maxDistErr = 0;
+  let prevPt = point([0, 85]).geometry.coordinates;
+  for (let a = 10; a <= 180; a += 10) {
+    const cur = rotate(point([0, 85]), a, { pivot: [0, 88] }).geometry
+      .coordinates;
+    maxOrbitStep = Math.max(maxOrbitStep, sphericalAngleDeg(prevPt, cur));
+    maxDistErr = Math.max(
+      maxDistErr,
+      Math.abs(sphericalAngleDeg(cur, [0, 88]) - 3)
+    );
+    prevPt = cur;
+  }
+  t.ok(
+    maxOrbitStep < 0.6,
+    "point([0, 85]) orbits [0, 88] smoothly across 0..180 deg (no 120->130 jump)"
+  );
+  t.ok(
+    maxDistErr < 1e-9,
+    "point([0, 85]) preserves exact 3 deg geodesic distance to [0, 88] across 0..180 deg"
+  );
+
+  // LineString across pole: [0, 87] must reach [0, 89], not drag to 87.999999
+  const polarLine = rotate(
+    lineString([
+      [0, 85],
+      [0, 87],
+    ]),
+    180,
+    { pivot: [0, 88] }
+  );
+  const pl0 = polarLine.geometry.coordinates[0];
+  const pl1 = polarLine.geometry.coordinates[1];
+  t.ok(
+    Math.abs(pl0[1] - 89) < 1e-9 && Math.abs(Math.abs(pl0[0]) - 180) < 1e-9,
+    "LineString vertex [0, 85] rotates over pole to [+/-180, 89]"
+  );
+  t.ok(
+    Math.abs(pl1[1] - 89) < 1e-9 && Math.abs(pl1[0]) < 1e-9,
+    "LineString vertex [0, 87] rotates cleanly to [0, 89] without being dragged onto pivot"
+  );
+
+  // FeatureCollection independence: 40N polygon must NOT teleport Arctic point
+  const midPoly = polygon([
+    [
+      [0, 40],
+      [2, 40],
+      [2, 42],
+      [0, 42],
+      [0, 40],
+    ],
+  ]);
+  const arcticPt = point([0, 85]);
+  const fc = featureCollection<Polygon | Point>([midPoly, arcticPt]);
+  const rotFC = rotate(fc, 180, { pivot: [0, 88] });
+  const rotMidSolo = rotate(midPoly, 180, { pivot: [0, 88] });
+  const rotPtSolo = rotate(arcticPt, 180, { pivot: [0, 88] });
+  t.deepEqual(
+    rotFC.features[0].geometry,
+    rotMidSolo.geometry,
+    "FeatureCollection rotates mid-latitude polygon identically to standalone call"
+  );
+  t.deepEqual(
+    rotFC.features[1].geometry,
+    rotPtSolo.geometry,
+    "FeatureCollection rotates Arctic point identically to standalone call (no teleportation)"
+  );
+  const midOutRing = (rotFC.features[0].geometry as Polygon).coordinates[0];
+  t.ok(
+    ringSignedArea(midOutRing) > 0 &&
+      midOutRing.every((p) => p[1] > 43.5 && p[1] < 46.5),
+    "40N polygon rotated 180 deg around [0, 88] lands near 44..46N with CCW winding"
+  );
+
+  // Mixed FeatureCollection with pole-enclosing polygon + independent Arctic point
+  const highBox = polygon([
+    [
+      [-10, 82],
+      [10, 82],
+      [10, 86],
+      [-10, 86],
+      [-10, 82],
+    ],
+    [
+      [-4, 83],
+      [-4, 85],
+      [4, 85],
+      [4, 83],
+      [-4, 83],
+    ],
+  ]);
+  const mixedFC = rotate(
+    featureCollection<Polygon | Point>([highBox, arcticPt]),
+    180,
+    {
+      pivot: [0, 88],
+    }
+  );
+  t.deepEqual(
+    mixedFC.features[1].geometry,
+    rotPtSolo.geometry,
+    "pole-enclosing polygon in FeatureCollection does not contaminate independent point"
+  );
+
+  // Regime 1 <-> Regime 3 continuity on building at pivot=[0, 90] vs [0, 90 - 2e-12]
+  const building = polygon([
+    [
+      [0, 89.99],
+      [0.002, 89.99],
+      [0.002, 89.991],
+      [0, 89.991],
+      [0, 89.99],
+    ],
+  ]);
+  const bldgPole = rotate(building, 180, { pivot: [0, 90] }).geometry
+    .coordinates[0];
+  const bldgNear = rotate(building, 180, { pivot: [0, 90 - 2e-12] }).geometry
+    .coordinates[0];
+  let maxBldgDiff = 0;
+  for (let i = 0; i < bldgPole.length; i++) {
+    maxBldgDiff = Math.max(
+      maxBldgDiff,
+      sphericalAngleDeg(bldgPole[i], bldgNear[i]),
+      Math.abs(bldgPole[i][1] - bldgNear[i][1])
+    );
+  }
+  t.ok(
+    maxBldgDiff < 1e-8,
+    "building rotated 180 deg converges continuously from pivot=[0, 90-2e-12] to pivot=[0, 90]"
+  );
+
+  // Regime 1 <-> Regime 3 continuity on smallSouth at pivot=[0, -90] vs [0, -90 + 2e-12]
+  const smallSouth = polygon([
+    [
+      [0, -89.991],
+      [0.002, -89.991],
+      [0.002, -89.99],
+      [0, -89.99],
+      [0, -89.991],
+    ],
+  ]);
+  const ssPole = rotate(smallSouth, 180, { pivot: [0, -90] }).geometry
+    .coordinates[0];
+  const ssNear = rotate(smallSouth, 180, { pivot: [0, -90 + 2e-12] }).geometry
+    .coordinates[0];
+  let maxSSDiff = 0;
+  for (let i = 0; i < ssPole.length; i++) {
+    maxSSDiff = Math.max(
+      maxSSDiff,
+      sphericalAngleDeg(ssPole[i], ssNear[i]),
+      Math.abs(ssPole[i][1] - ssNear[i][1])
+    );
+  }
+  t.ok(
+    maxSSDiff < 1e-8,
+    "smallSouth rotated 180 deg converges continuously from pivot=[0, -90+2e-12] to pivot=[0, -90]"
+  );
+
+  // Huge tallHoled polygon across polar-crossing pivot stays valid CCW outer / CW hole in (-90, 90)
+  const tallHoled = polygon([
+    [
+      [-10, -89],
+      [10, -89],
+      [10, 89],
+      [-10, 89],
+      [-10, -89],
+    ],
+    [
+      [-4, -40],
+      [-4, 40],
+      [4, 40],
+      [4, -40],
+      [-4, -40],
+    ],
+  ]);
+  for (const [piv, ang] of [
+    [[0, 88], 180],
+    [[0, 20], 90],
+  ] as [Position, number][]) {
+    const out = rotate(tallHoled, ang, { pivot: piv });
+    const oRing = out.geometry.coordinates[0];
+    const hRing = out.geometry.coordinates[1];
+    t.ok(
+      [...oRing, ...hRing].every((p) => p[1] > -90 && p[1] < 90),
+      `tallHoled pivot=[${piv}] angle=${ang} stays strictly inside (-90, 90)`
+    );
+    t.ok(
+      ringSignedArea(oRing) > 0 && ringSignedArea(hRing) < 0,
+      `tallHoled pivot=[${piv}] angle=${ang} preserves CCW outer and CW hole`
+    );
+  }
+  t.end();
+});
+
+test("rotate -- closed LineString parity, wide polygon area bound, and mid-lat rhumb continuity (ROTATE-11 / R-1..R-3)", (t) => {
+  // R-1: Pole-enclosing closed LineString stays closed and matches between mutate: true (aliased) and mutate: false
+  const aliasedLoop: Position[] = [
+    [-10, 82],
+    [10, 82],
+    [10, 86],
+    [-10, 86],
+  ];
+  aliasedLoop.push(aliasedLoop[0]);
+  const unaliasedLoop: Position[] = [
+    [-10, 82],
+    [10, 82],
+    [10, 86],
+    [-10, 86],
+    [-10, 82],
+  ];
+  const rotLoopMut = rotate(lineString(aliasedLoop), 180, {
+    pivot: [0, 86.5],
+    mutate: true,
+  }).geometry.coordinates;
+  const rotLoopClone = rotate(lineString(unaliasedLoop), 180, {
+    pivot: [0, 86.5],
+    mutate: false,
+  }).geometry.coordinates;
+  t.deepEqual(
+    rotLoopClone[0],
+    rotLoopClone[rotLoopClone.length - 1],
+    "R-1: unaliased pole-enclosing closed LineString stays exactly closed under mutate: false"
+  );
+  t.deepEqual(
+    rotLoopClone,
+    rotLoopMut,
+    "R-1: pole-enclosing closed LineString matches identically between mutate: false and mutate: true"
+  );
+  t.ok(
+    rotLoopClone.every((p) => p[0] >= -180 && p[0] <= 180),
+    "R-1: pole-enclosing closed LineString stays inside [-180, 180]"
+  );
+
+  // R-1: Non-pole-enclosing closed LineString snaps closing vertex with zero drift
+  const rotNonEnc = rotate(lineString(unaliasedLoop), 180, {
+    pivot: [0, 89],
+    mutate: false,
+  }).geometry.coordinates;
+  t.deepEqual(
+    rotNonEnc[0],
+    rotNonEnc[rotNonEnc.length - 1],
+    "R-1: non-enclosing closed LineString snaps closing vertex exactly under mutate: false"
+  );
+
+  // R-2: Wide (>180 deg) polygons rotated 80..90 deg must not explode in area across antimeridian
+  const wideRect = polygon([
+    [
+      [-100, -10],
+      [100, -10],
+      [100, 10],
+      [-100, 10],
+      [-100, -10],
+    ],
+  ]);
+  for (const ang of [80, 90]) {
+    const out = rotate(wideRect, ang);
+    const area = ringSignedArea(out.geometry.coordinates[0]);
+    t.ok(
+      area > 1000 && area < 8000,
+      `R-2: wideRect angle=${ang} stays compact CCW without 10x area explosion (area=${area.toFixed(1)})`
+    );
+  }
+  const wideHoled = polygon([
+    [
+      [-100, -10],
+      [100, -10],
+      [100, 10],
+      [-100, 10],
+      [-100, -10],
+    ],
+    [
+      [-50, -5],
+      [-50, 5],
+      [50, 5],
+      [50, -5],
+      [-50, -5],
+    ],
+  ]);
+  for (const ang of [80, 90]) {
+    const out = rotate(wideHoled, ang);
+    const oArea = ringSignedArea(out.geometry.coordinates[0]);
+    const hArea = ringSignedArea(out.geometry.coordinates[1]);
+    t.ok(
+      oArea > 1000 && oArea < 8000 && hArea < -200 && hArea > -2000,
+      `R-2: wideHoled angle=${ang} keeps compact CCW outer and CW hole`
+    );
+  }
+
+  // R-3: Mid-latitude touching squares around [0, 45] stay on exact rhumb with zero seam tear
+  const sqN = polygon([
+    [
+      [0, 0.1],
+      [2, 0.1],
+      [2, 2.1],
+      [0, 2.1],
+      [0, 0.1],
+    ],
+  ]);
+  const sqS = polygon([
+    [
+      [0, -1.9],
+      [2, -1.9],
+      [2, 0.1],
+      [0, 0.1],
+      [0, -1.9],
+    ],
+  ]);
+  for (const ang of [10, 45, 90]) {
+    const rotPair = rotate(featureCollection([sqN, sqS]), ang, {
+      pivot: [0, 45],
+    });
+    const sharedN = rotPair.features[0].geometry.coordinates[0][0];
+    const sharedS = rotPair.features[1].geometry.coordinates[0][3];
+    t.ok(
+      Math.hypot(sharedN[0] - sharedS[0], sharedN[1] - sharedS[1]) < 1e-12,
+      `R-3: touching squares at pivot=[0, 45] angle=${ang} have zero seam tear`
+    );
+  }
+
+  // R-3: Equatorial [89.9, 0] vs [90.1, 0] rotated 45 deg around [0, 0] stays continuous
+  const eqA = rotate(point([89.9, 0]), 45, { pivot: [0, 0] }).geometry
+    .coordinates;
+  const eqB = rotate(point([90.1, 0]), 45, { pivot: [0, 0] }).geometry
+    .coordinates;
+  t.ok(
+    sphericalAngleDeg(eqA, eqB) < 0.5,
+    "R-3: equatorial points [89.9, 0] and [90.1, 0] rotate continuously around [0, 0]"
+  );
+
+  // R-3: 2.2 km pivot shift around [0, 44.99] vs [0, 45.01] for [0, 0] at 90 deg stays continuous
+  const pivA = rotate(point([0, 0]), 90, { pivot: [0, 44.99] }).geometry
+    .coordinates;
+  const pivB = rotate(point([0, 0]), 90, { pivot: [0, 45.01] }).geometry
+    .coordinates;
+  t.ok(
+    sphericalAngleDeg(pivA, pivB) < 0.5,
+    "R-3: point([0, 0]) rotated 90 deg around [0, 44.99] vs [0, 45.01] stays continuous"
+  );
+
+  // R-3: farSmall stays smooth across 10..20 deg around [0, 0]
+  const farSmall = polygon([
+    [
+      [170, 0],
+      [172, 0],
+      [172, 2],
+      [170, 2],
+      [170, 0],
+    ],
+  ]);
+  let maxFarStep = 0;
+  let prevRing = rotate(farSmall, 10, { pivot: [0, 0] }).geometry
+    .coordinates[0];
+  for (let a = 11; a <= 20; a++) {
+    const curRing = rotate(farSmall, a, { pivot: [0, 0] }).geometry
+      .coordinates[0];
+    for (let i = 0; i < curRing.length; i++) {
+      maxFarStep = Math.max(
+        maxFarStep,
+        Math.hypot(
+          curRing[i][0] - prevRing[i][0],
+          curRing[i][1] - prevRing[i][1]
+        )
+      );
+    }
+    prevRing = curRing;
+  }
+  t.ok(
+    maxFarStep < 5,
+    "R-3: farSmall rotates smoothly across 10..20 deg around [0, 0]"
   );
   t.end();
 });
