@@ -95,16 +95,16 @@ function concave(
     return null;
   }
 
-  const { pts, unwrapped } = unwrapAntimeridian(extracted.pts);
-  if (pts.length < 3) {
+  const { pts: unwrappedPts, unwrapped } = unwrapAntimeridian(extracted.pts);
+  if (unwrappedPts.length < 3) {
     return null;
   }
 
-  const normalized = normalizePoints(pts);
+  const normalized = normalizePoints(unwrappedPts);
   if (!normalized) {
     return null;
   }
-  const { normPts, dmax } = normalized;
+  const { pts, normPts, dmax } = normalized;
 
   const hullArea = convexHullArea(normPts);
   if (hullArea === 0) {
@@ -173,6 +173,9 @@ function concave(
     const dissolved = dissolve(
       featureCollection(keptFeatures)
     ) as unknown as MultiPolygon;
+    if (dissolved.coordinates.length === 0) {
+      return null;
+    }
     if (dissolved.coordinates.length === 1) {
       geometry = {
         type: "Polygon",
@@ -182,7 +185,15 @@ function concave(
       geometry = dissolved;
     }
   } else {
-    geometry = extractBoundaryGeometry(keptIndices, normPts, outCoords);
+    const extractedGeom = extractBoundaryGeometry(
+      keptIndices,
+      normPts,
+      outCoords
+    );
+    if (!extractedGeom) {
+      return null;
+    }
+    geometry = extractedGeom;
   }
 
   if (unwrapped) {
@@ -286,7 +297,12 @@ function unwrapAntimeridian(pts: ExtractedPoint[]): {
     if (sx > maxShift) maxShift = sx;
   }
 
-  if (maxShift - minShift >= maxRaw - minRaw) {
+  if (
+    minRaw >= 0 ||
+    maxRaw <= 0 ||
+    maxRaw - minRaw <= 180 ||
+    maxShift - minShift >= maxRaw - minRaw
+  ) {
     return { pts, unwrapped: false };
   }
 
@@ -307,20 +323,32 @@ function unwrapAntimeridian(pts: ExtractedPoint[]): {
   return { pts: shifted, unwrapped: true };
 }
 
-// Shifts polygon components lying strictly in [180, 360) back into [-180, 0).
+// Shifts [180, 360) components back to [-180, 0) unless any component straddles 180.
 function restoreAntimeridianComponents(geometry: Polygon | MultiPolygon): void {
   const polys =
     geometry.type === "Polygon" ? [geometry.coordinates] : geometry.coordinates;
+  const minLons: number[] = new Array(polys.length);
   for (let p = 0; p < polys.length; p++) {
-    const rings = polys[p];
-    const outer = rings[0];
+    const outer = polys[p][0];
     let minLon = Infinity;
+    let maxLon = -Infinity;
     for (let i = 0; i < outer.length; i++) {
-      if (outer[i][0] < minLon) {
-        minLon = outer[i][0];
+      const lon = outer[i][0];
+      if (lon < minLon) {
+        minLon = lon;
+      }
+      if (lon > maxLon) {
+        maxLon = lon;
       }
     }
-    if (minLon >= 180) {
+    if (minLon < 180 && maxLon > 180) {
+      return;
+    }
+    minLons[p] = minLon;
+  }
+  for (let p = 0; p < polys.length; p++) {
+    if (minLons[p] >= 180) {
+      const rings = polys[p];
       for (let r = 0; r < rings.length; r++) {
         const ring = rings[r];
         for (let i = 0; i < ring.length; i++) {
@@ -331,16 +359,16 @@ function restoreAntimeridianComponents(geometry: Polygon | MultiPolygon): void {
   }
 }
 
-// Shifts to origin and scales by an exact power of 2 into [0, 2].
+// Scales by an exact power of 2 without origin subtraction when normal, deduplicating any collapse.
 function normalizePoints(
-  pts: ExtractedPoint[]
-): { normPts: Point2D[]; dmax: number } | null {
+  rawPts: ExtractedPoint[]
+): { pts: ExtractedPoint[]; normPts: Point2D[]; dmax: number } | null {
   let minX = Infinity;
   let maxX = -Infinity;
   let minY = Infinity;
   let maxY = -Infinity;
-  for (let i = 0; i < pts.length; i++) {
-    const p = pts[i];
+  for (let i = 0; i < rawPts.length; i++) {
+    const p = rawPts[i];
     if (p.x < minX) minX = p.x;
     if (p.x > maxX) maxX = p.x;
     if (p.y < minY) minY = p.y;
@@ -348,40 +376,37 @@ function normalizePoints(
   }
   const dx = maxX - minX;
   const dy = maxY - minY;
-  const dmax = dx > dy ? dx : dy;
-  if (dmax === 0) {
+  if (dx === 0 || dy === 0) {
     return null;
   }
+  const dmax = dx > dy ? dx : dy;
 
   const finiteSpan = Number.isFinite(dmax);
-  let scale: number;
-  if (finiteSpan) {
-    scale = Math.pow(2, -Math.floor(Math.log2(dmax)));
-  } else {
-    const absMax = Math.max(
-      Math.abs(minX),
-      Math.abs(maxX),
-      Math.abs(minY),
-      Math.abs(maxY)
-    );
-    scale = 0.5 / absMax;
-  }
+  const exp = finiteSpan ? -Math.floor(Math.log2(dmax)) : -1022;
+  const subnormalSpan = finiteSpan && exp > 1022;
+  const scale = subnormalSpan
+    ? Math.pow(2, exp - 512)
+    : Math.pow(2, Math.max(exp, -1022));
+  const preScale = Math.pow(2, 512);
 
-  const normPts: Point2D[] = new Array(pts.length);
-  const scaledMinX = minX * scale;
-  const scaledMinY = minY * scale;
-  for (let i = 0; i < pts.length; i++) {
-    normPts[i] = finiteSpan
-      ? {
-          x: (pts[i].x - minX) * scale,
-          y: (pts[i].y - minY) * scale,
-        }
-      : {
-          x: pts[i].x * scale - scaledMinX,
-          y: pts[i].y * scale - scaledMinY,
-        };
+  const pts: ExtractedPoint[] = [];
+  const normPts: Point2D[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < rawPts.length; i++) {
+    const p = rawPts[i];
+    const nx = subnormalSpan ? (p.x - minX) * preScale * scale : p.x * scale;
+    const ny = subnormalSpan ? (p.y - minY) * preScale * scale : p.y * scale;
+    const key = coordKey(nx, ny);
+    if (!seen.has(key)) {
+      seen.add(key);
+      pts.push(p);
+      normPts.push({ x: nx, y: ny });
+    }
   }
-  return { normPts, dmax };
+  if (pts.length < 3) {
+    return null;
+  }
+  return { pts, normPts, dmax };
 }
 
 // Exact floating-point expansion helpers (Shewchuk 1997).
@@ -735,10 +760,25 @@ function triangulateDelaunay(pts: Point2D[]): TriIndex[] {
   for (let i = 0; i < n; i++) order[i] = i;
   order.sort((a, b) => pts[a].x - pts[b].x || pts[a].y - pts[b].y);
 
+  const uniqueOrder: number[] = [order[0]];
+  for (let i = 1; i < n; i++) {
+    const prev = pts[order[i - 1]];
+    const cur = pts[order[i]];
+    if (cur.x !== prev.x || cur.y !== prev.y) {
+      uniqueOrder.push(order[i]);
+    }
+  }
+  const mCount = uniqueOrder.length;
+  if (mCount < 3) return [];
+
   let k = 2;
   let orient = 0;
-  while (k < n) {
-    orient = orient2dExact(pts[order[0]], pts[order[1]], pts[order[k]]);
+  while (k < mCount) {
+    orient = orient2dExact(
+      pts[uniqueOrder[0]],
+      pts[uniqueOrder[1]],
+      pts[uniqueOrder[k]]
+    );
     if (orient !== 0) break;
     k++;
   }
@@ -778,12 +818,12 @@ function triangulateDelaunay(pts: Point2D[]): TriIndex[] {
   const hullPrev = new Int32Array(n).fill(-1);
   const hullTri = new Int32Array(n).fill(-1);
 
-  const pk = order[k];
+  const pk = uniqueOrder[k];
   if (orient > 0) {
     let prevShared = -1;
     for (let i = 0; i < k - 1; i++) {
-      const u = order[i];
-      const v = order[i + 1];
+      const u = uniqueOrder[i];
+      const v = uniqueOrder[i + 1];
       const e0 = addTri(u, v, pk, -1, -1, prevShared);
       hullNext[u] = v;
       hullPrev[v] = u;
@@ -803,8 +843,8 @@ function triangulateDelaunay(pts: Point2D[]): TriIndex[] {
   } else {
     let prevShared = -1;
     for (let i = 0; i < k - 1; i++) {
-      const u = order[i];
-      const v = order[i + 1];
+      const u = uniqueOrder[i];
+      const v = uniqueOrder[i + 1];
       const e0 = addTri(v, u, pk, -1, prevShared, -1);
       hullNext[v] = u;
       hullPrev[u] = v;
@@ -824,8 +864,8 @@ function triangulateDelaunay(pts: Point2D[]): TriIndex[] {
   }
 
   let lastHullVert = pk;
-  for (let m = k + 1; m < n; m++) {
-    const p = order[m];
+  for (let m = k + 1; m < mCount; m++) {
+    const p = uniqueOrder[m];
     let start = lastHullVert;
     let end = lastHullVert;
 
@@ -834,6 +874,9 @@ function triangulateDelaunay(pts: Point2D[]): TriIndex[] {
     }
     while (orient2dExact(pts[hullPrev[start]], pts[start], pts[p]) < 0) {
       start = hullPrev[start];
+    }
+    if (start === end) {
+      continue;
     }
 
     let u = start;
@@ -965,7 +1008,7 @@ function extractBoundaryGeometry(
   keptTris: TriIndex[],
   normPts: Point2D[],
   outCoords: Position[]
-): Polygon | MultiPolygon {
+): Polygon | MultiPolygon | null {
   const n = normPts.length;
   const tCount = keptTris.length;
 
@@ -1134,6 +1177,9 @@ function extractBoundaryGeometry(
     }
   }
 
+  if (polygons.length === 0) {
+    return null;
+  }
   if (polygons.length === 1) {
     return {
       type: "Polygon",

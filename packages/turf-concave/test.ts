@@ -646,3 +646,301 @@ test("concave -- outlier scale, convexity, and precision edge cases", (t) => {
 
   t.end();
 });
+
+test("concave -- 1-ULP reprojection jitter never collapses hull or holes", (t) => {
+  // Repro 1: toWgs84(toMercator(point([-28.25, 0]))) -> [-28.250000000000004, 0]
+  // Previously collapsed under (x - minX) and returned empty MultiPolygon.
+  {
+    const hull = concave(
+      featureCollection([
+        point([-120, 0]),
+        point([-28.25, 0]),
+        point([-28.250000000000004, 0]),
+        point([-27.25, 0]),
+        point([-28.25, 1]),
+      ]),
+      { maxEdge: 200 }
+    );
+    assertValidSimpleRings(t, hull, "1-ULP Mercator round-trip triangle");
+    t.equal(
+      hull?.geometry.type,
+      "Polygon",
+      "1-ULP Mercator round-trip returns Polygon (not empty MultiPolygon)"
+    );
+    if (hull && hull.geometry.type === "Polygon") {
+      t.equal(
+        hull.geometry.coordinates.length,
+        1,
+        "1-ULP Mercator round-trip has 1 ring"
+      );
+      const area = geometryPlanarArea(hull.geometry);
+      t.ok(
+        Math.abs(area - 0.5) < 1e-12,
+        `1-ULP Mercator round-trip area is 0.5 deg^2 (got ${area})`
+      );
+    }
+  }
+
+  // Repro 2a: pure convex hull with 1-ULP lon jitter must not tear 50% of area
+  {
+    const hull = concave(
+      featureCollection([
+        point([-120, -10]),
+        point([-120, 10]),
+        point([-28.25, 0]),
+        point([-28.250000000000004, 0]),
+        point([10, -10]),
+        point([10, 10]),
+      ])
+    );
+    assertValidSimpleRings(t, hull, "1-ULP lon jitter convex hull");
+    t.equal(
+      hull?.geometry.type,
+      "Polygon",
+      "1-ULP lon jitter convex hull is single Polygon"
+    );
+    if (hull && hull.geometry.type === "Polygon") {
+      t.equal(
+        hull.geometry.coordinates[0].length,
+        5,
+        "1-ULP lon jitter convex hull has 4 exterior vertices"
+      );
+      const area = geometryPlanarArea(hull.geometry);
+      t.ok(
+        Math.abs(area - 2600) < 1e-9,
+        `1-ULP lon jitter convex hull area is 2600 deg^2 (got ${area})`
+      );
+    }
+  }
+
+  // Repro 2b: pure convex hull with 1-ULP lat jitter
+  // toWgs84(toMercator(point([0, -12.9]))) -> [0, -12.899999999999999]
+  {
+    const hull = concave(
+      featureCollection([
+        point([-10, -60]),
+        point([10, -60]),
+        point([0, -12.9]),
+        point([0, -12.899999999999999]),
+        point([-10, 20]),
+        point([10, 20]),
+      ])
+    );
+    assertValidSimpleRings(t, hull, "1-ULP lat jitter convex hull");
+    t.equal(
+      hull?.geometry.type,
+      "Polygon",
+      "1-ULP lat jitter convex hull is single Polygon"
+    );
+    if (hull && hull.geometry.type === "Polygon") {
+      t.equal(
+        hull.geometry.coordinates[0].length,
+        5,
+        "1-ULP lat jitter convex hull has 4 exterior vertices"
+      );
+      const area = geometryPlanarArea(hull.geometry);
+      t.ok(
+        Math.abs(area - 1600) < 1e-9,
+        `1-ULP lat jitter convex hull area is 1600 deg^2 (got ${area})`
+      );
+    }
+  }
+
+  // Repro 3: holed 5x5 grid + outlier + 1e-14 jitter on [10.4, 40.2] preserves hole
+  {
+    const pts = [point([-120, 40])];
+    for (let ix = 0; ix < 5; ix++) {
+      for (let iy = 0; iy < 5; iy++) {
+        if (ix === 2 && iy === 2) continue;
+        pts.push(point([10 + ix * 0.2, 40 + iy * 0.2]));
+      }
+    }
+    pts.push(point([10.4 + 1e-14, 40.2]));
+    const hull = concave(featureCollection(pts), { maxEdge: 35 });
+    assertValidSimpleRings(t, hull, "holed 5x5 grid + outlier + 1e-14 jitter");
+    t.equal(
+      hull?.geometry.type,
+      "Polygon",
+      "holed 5x5 grid + jitter returns single Polygon"
+    );
+    if (hull && hull.geometry.type === "Polygon") {
+      t.equal(
+        hull.geometry.coordinates.length,
+        2,
+        "holed 5x5 grid + jitter preserves exterior + hole ring"
+      );
+      const area = geometryPlanarArea(hull.geometry);
+      t.ok(
+        Math.abs(area - 0.56) < 1e-9,
+        `holed 5x5 grid + jitter area is 0.56 deg^2 (got ${area})`
+      );
+    }
+  }
+
+  // Repro 4: exterior vertex [20, 5] must not be dropped when [10, 10] has 1e-14 jitter
+  {
+    const hull = concave(
+      featureCollection([
+        point([-120, 0]),
+        point([0, 0]),
+        point([10, 0]),
+        point([10, 10]),
+        point([10 + 1e-14, 10]),
+        point([0, 10]),
+        point([20, 5]),
+      ])
+    );
+    assertValidSimpleRings(t, hull, "1e-14 jitter with exterior vertex");
+    t.equal(
+      hull?.geometry.type,
+      "Polygon",
+      "1e-14 jitter with exterior vertex returns Polygon"
+    );
+    if (hull && hull.geometry.type === "Polygon") {
+      const hasRightVertex = hull.geometry.coordinates[0].some(
+        (c) => c[0] === 20 && c[1] === 5
+      );
+      t.ok(hasRightVertex, "exterior vertex [20, 5] is preserved on hull");
+      const area = geometryPlanarArea(hull.geometry);
+      t.ok(
+        Math.abs(area - 750) < 1e-9,
+        `hull area with [20, 5] is 750 deg^2 (got ${area})`
+      );
+    }
+  }
+
+  // Micro-triangle separated by 1e-14 near -28.25 with distant outlier [-120, 0]
+  {
+    const delta = 1e-14;
+    const hull = concave(
+      featureCollection([
+        point([-120, 0]),
+        point([-28.25, 0]),
+        point([-28.25 + delta, 0]),
+        point([-28.25, delta]),
+      ]),
+      { maxEdge: 1 }
+    );
+    assertValidSimpleRings(t, hull, "1e-14 micro-triangle + outlier");
+    t.equal(
+      hull?.geometry.type,
+      "Polygon",
+      "1e-14 micro-triangle + outlier returns Polygon"
+    );
+  }
+
+  // Extreme +/-1e308 span with underflowing near-origin pair stays valid via normPts dedup
+  {
+    const hull = concave(
+      featureCollection([
+        point([-1e308, -1e308]),
+        point([1e308, -1e308]),
+        point([0, 1e308]),
+        point([0, 0]),
+        point([1e-300, 0]),
+      ])
+    );
+    t.equal(
+      hull?.geometry.type,
+      "Polygon",
+      "extreme +/-1e308 span with underflowing pair returns Polygon"
+    );
+    if (hull && hull.geometry.type === "Polygon") {
+      t.equal(
+        hull.geometry.coordinates[0].length,
+        4,
+        "extreme +/-1e308 triangle has 3 distinct vertices (closed length 4)"
+      );
+    }
+  }
+
+  t.end();
+});
+
+test("concave -- antimeridian MultiPolygon keeps straddling hole-island coherent", (t) => {
+  // Outer annulus straddling lon=180 + inner island strictly east of 180 inside the hole
+  const pts = [];
+  for (let ix = -10; ix <= 10; ix++) {
+    for (let iy = -10; iy <= 10; iy++) {
+      const dx = ix * 0.1;
+      const dy = iy * 0.1;
+      const r = Math.hypot(dx, dy);
+      const inOuter = r >= 0.7;
+      const inIsland = dx >= 0.1 && dx <= 0.3 && Math.abs(dy) <= 0.15;
+      if (inOuter || inIsland) {
+        const rawLon = 180 + dx;
+        const lon = rawLon > 180 ? rawLon - 360 : rawLon;
+        pts.push(point([lon, dy]));
+      }
+    }
+  }
+  const hull = concave(featureCollection(pts), { maxEdge: 20 });
+  assertValidSimpleRings(t, hull, "antimeridian annulus + east hole-island");
+  t.equal(
+    hull?.geometry.type,
+    "MultiPolygon",
+    "antimeridian annulus + east island emits MultiPolygon"
+  );
+  if (hull && hull.geometry.type === "MultiPolygon") {
+    t.equal(
+      hull.geometry.coordinates.length,
+      2,
+      "antimeridian annulus + east island has 2 components"
+    );
+    const outerPoly = hull.geometry.coordinates.find((p) => p.length === 2);
+    const islandPoly = hull.geometry.coordinates.find((p) => p.length === 1);
+    t.ok(outerPoly && islandPoly, "has holed outer polygon and island polygon");
+    if (outerPoly && islandPoly) {
+      const holeLons = outerPoly[1].map((c) => c[0]);
+      const islandLons = islandPoly[0].map((c) => c[0]);
+      const allLons = hull.geometry.coordinates.flat(2).map((c) => c[0]);
+      const span = Math.max(...allLons) - Math.min(...allLons);
+      t.ok(
+        span <= 2.01,
+        `coherent unwrapped bbox lon span <= 2.01 deg (got ${span})`
+      );
+      t.ok(
+        Math.min(...islandLons) >= Math.min(...holeLons) &&
+          Math.max(...islandLons) <= Math.max(...holeLons),
+        "east island remains inside straddling outer hole (not ejected by 360 deg)"
+      );
+    }
+  }
+
+  // Non-straddling antimeridian MultiPolygon (fijiRFC7946 at maxEdge=18) still restores to [-180, 180]
+  const fijiRFC7946 = featureCollection([
+    point([179.8, -16.8]),
+    point([179.9, -16.8]),
+    point([179.9, -16.9]),
+    point([179.8, -16.9]),
+    point([-179.9, -16.8]),
+    point([-179.8, -16.8]),
+    point([-179.8, -16.9]),
+    point([-179.9, -16.9]),
+  ]);
+  const splitHull = concave(fijiRFC7946, {
+    maxEdge: 18,
+    units: "kilometers",
+  });
+  t.equal(
+    splitHull?.geometry.type,
+    "MultiPolygon",
+    "non-straddling Fiji split returns MultiPolygon"
+  );
+  if (splitHull && splitHull.geometry.type === "MultiPolygon") {
+    const lons = splitHull.geometry.coordinates.flat(2).map((c) => c[0]);
+    const allWrapped = lons.every((lon) => lon >= -180 && lon <= 180);
+    t.ok(
+      allWrapped,
+      "non-straddling Fiji split restores east island into [-180, 180]"
+    );
+    const hasWest = lons.some((lon) => lon > 179 && lon < 180);
+    const hasEast = lons.some((lon) => lon > -180 && lon < -179);
+    t.ok(
+      hasWest && hasEast,
+      "non-straddling Fiji split has both [179.8, 179.9] and [-179.9, -179.8]"
+    );
+  }
+
+  t.end();
+});
