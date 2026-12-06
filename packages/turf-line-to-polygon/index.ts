@@ -1292,6 +1292,35 @@ function promoteFullLonWorldRings(metas: RingMeta[]): void {
   }
 }
 
+// Check whether all edges of a non-degenerate ring lie on its planar bbox boundary.
+function isAxisAlignedPlanarRect(meta: RingMeta): boolean {
+  const [minX, minY, maxX, maxY] = meta.bbox;
+  const lonSpan = maxX - minX;
+  if (meta.n < 4 || lonSpan <= 0 || meta.latSpan <= 0) {
+    return false;
+  }
+  const tolX = Math.min(GEO_BOUNDARY_TOL, lonSpan * 1e-6);
+  const tolY = Math.min(GEO_BOUNDARY_TOL, meta.latSpan * 1e-6);
+  const coords = meta.coords;
+  const n = meta.n;
+  for (let i = 0; i < n; i++) {
+    const p1 = coords[i];
+    const p2 = coords[i + 1 === n ? 0 : i + 1];
+    const onLeft =
+      Math.abs(p1[0] - minX) <= tolX && Math.abs(p2[0] - minX) <= tolX;
+    const onRight =
+      Math.abs(p1[0] - maxX) <= tolX && Math.abs(p2[0] - maxX) <= tolX;
+    const onBottom =
+      Math.abs(p1[1] - minY) <= tolY && Math.abs(p2[1] - minY) <= tolY;
+    const onTop =
+      Math.abs(p1[1] - maxY) <= tolY && Math.abs(p2[1] - maxY) <= tolY;
+    if (!onLeft && !onRight && !onBottom && !onTop) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Check whether some non-degenerate ring's planar bbox encloses all other rings' planar bboxes.
 function hasPlanarEnclosingRing(
   metas: RingMeta[],
@@ -1312,15 +1341,36 @@ function hasPlanarEnclosingRing(
         break;
       }
       if (metas[j].isPolar) {
+        if (metas[i].hasPoleCutOpposingWalls) {
+          enclosesAll = false;
+          break;
+        }
         const crossesEquator = metas[j].bbox[1] < 0 && metas[j].bbox[3] > 0;
-        const hasGeodesicBulgePastOuter =
+        const southBulgeCandidate =
           crossesEquator &&
-          ((metas[i].bbox[1] < metas[j].bbox[1] &&
-            metas[i].bbox[1] >= metas[j].minGeoLat &&
+          metas[j].minGeoLat < metas[j].bbox[1] &&
+          metas[i].bbox[1] >= metas[j].minGeoLat &&
+          (metas[i].bbox[1] < metas[j].bbox[1] ||
+            !(
+              isUnwrapped360Frame &&
+              isAxisAlignedPlanarRect(metas[i]) &&
+              isAxisAlignedPlanarRect(metas[j])
+            ));
+        const northBulgeCandidate =
+          crossesEquator &&
+          metas[j].maxGeoLat > metas[j].bbox[3] &&
+          metas[i].bbox[3] <= metas[j].maxGeoLat &&
+          (metas[i].bbox[3] > metas[j].bbox[3] ||
+            !(
+              isUnwrapped360Frame &&
+              isAxisAlignedPlanarRect(metas[i]) &&
+              isAxisAlignedPlanarRect(metas[j])
+            ));
+        const hasGeodesicBulgePastOuter =
+          (southBulgeCandidate &&
             !exceedsPolarCapAtMeridian(metas[i], metas[j], -1, true)) ||
-            (metas[i].bbox[3] > metas[j].bbox[3] &&
-              metas[i].bbox[3] <= metas[j].maxGeoLat &&
-              !exceedsPolarCapAtMeridian(metas[i], metas[j], 1, true)));
+          (northBulgeCandidate &&
+            !exceedsPolarCapAtMeridian(metas[i], metas[j], 1, true));
         let enclosesPolar: boolean;
         if (
           metas[i].isFullLonWorldRing &&

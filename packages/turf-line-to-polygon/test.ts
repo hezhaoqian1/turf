@@ -3989,5 +3989,276 @@ test("turf-line-to-polygon -- spherical geodesic bulges, pole-cut solid angles, 
     "Cross-equator [0, 360] planar box exceeding top-touching subdivided hole's south geodesic bulge"
   );
 
+  // Audit #113-1: Pole-cut polar holes whose equatorward coastline touches +/-180 (and [0, 360] star)
+  assertOuterBothOrdersAndOrientations(
+    bulgingNorthCap,
+    [
+      [-180, 90],
+      [180, 90],
+      [180, -15],
+      [175, 80],
+      [120, 80],
+      [60, 80],
+      [0, 80],
+      [-60, 80],
+      [-120, 80],
+      [-175, 80],
+      [-180, -15],
+      [-180, 90],
+    ],
+    "#113-1 disjoint pole-cut hole (0.1135 sr) inside CRITICAL-1 North cap (3.8549 sr)"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [120, 10],
+      [60, -60],
+      [0, -60],
+      [-60, -60],
+      [-120, 10],
+      [120, 10],
+    ],
+    [
+      [-180, -90],
+      [180, -90],
+      [180, 15],
+      [175, -80],
+      [120, -80],
+      [60, -80],
+      [0, -80],
+      [-60, -80],
+      [-120, -80],
+      [-175, -80],
+      [-180, 15],
+      [-180, -90],
+    ],
+    "#113-1 South Pole mirror disjoint pole-cut hole inside bulging South cap"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-180, 65],
+      [-150, 65.724],
+      [-120, 67.6285],
+      [-90, 70.2007],
+      [-60, 72.7351],
+      [-30, 74.4326],
+      [0, 75],
+      [30, 74.4326],
+      [60, 72.7351],
+      [90, 70.2007],
+      [120, 67.6285],
+      [150, 65.724],
+      [-180, 65],
+    ],
+    [
+      [-180, 90],
+      [180, 90],
+      [180, 65],
+      [150, 67.6109],
+      [120, 73.1128],
+      [90, 79.7765],
+      [60, 85.2392],
+      [30, 88.1449],
+      [0, 89],
+      [-30, 88.1449],
+      [-60, 85.2392],
+      [-90, 79.7765],
+      [-120, 73.1128],
+      [-150, 67.6109],
+      [-180, 65],
+      [-180, 90],
+    ],
+    "#113-1 internally tangent off-pole Arctic circles along +/-180 meridian"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-180, 62],
+      [-175, 70],
+      [-120, 70],
+      [-60, 70],
+      [0, 70],
+      [60, 70],
+      [120, 70],
+      [175, 70],
+      [-180, 62],
+    ],
+    [
+      [-180, 90],
+      [180, 90],
+      [180, 62],
+      [179, 85],
+      [120, 85],
+      [60, 85],
+      [0, 85],
+      [-60, 85],
+      [-120, 85],
+      [-179, 85],
+      [-180, 62],
+      [-180, 90],
+    ],
+    "#113-1 180-deg rotated CRITICAL-2 North cap + touching pole-cut peninsula at +/-180"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [60, 60],
+      [180, 60.1],
+      [300, 60],
+      [60, 60],
+    ],
+    [
+      [0, 90],
+      [360, 90],
+      [360, 85],
+      [300, 60],
+      [240, 85],
+      [180, 60.1],
+      [120, 85],
+      [60, 60],
+      [0, 85],
+      [0, 90],
+    ],
+    "#113-1 unwrapped [0, 360] 3-vtx North cap + vertex-touching pole-cut star hole"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-180, -90],
+      [0, -90],
+      [180, -90],
+      [180, 90],
+      [0, 90],
+      [-180, 90],
+      [-180, -90],
+    ],
+    bulgingNorthCap,
+    "#113-1 6-vtx full-globe world mask (4*pi) stays outer over bulging polar cap"
+  );
+
+  // Audit #113-2: Interior AM holes sharing outer polar cap's vertex latitude inside geodesic bulge
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-105, 20],
+      [-52, -40],
+      [0, -40],
+      [52, -40],
+      [105, 20],
+      [-105, 20],
+    ],
+    [
+      [120, 20],
+      [-120, 20],
+      [-120, -55],
+      [120, -55],
+      [120, 20],
+    ],
+    "#113-2 [-180, 180] near-hemispheric South cap + interior AM hole with maxLat === outer.bbox[3]"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [105, -20],
+      [52, 40],
+      [0, 40],
+      [-52, 40],
+      [-105, -20],
+      [105, -20],
+    ],
+    [
+      [120, -20],
+      [-120, -20],
+      [-120, 55],
+      [120, 55],
+      [120, -20],
+    ],
+    "#113-2 [-180, 180] near-hemispheric North cap + interior AM hole with minLat === outer.bbox[1]"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [60, -10],
+      [120, 60],
+      [180, 60],
+      [240, 60],
+      [300, -10],
+      [60, -10],
+    ],
+    [
+      [310, -10],
+      [50, -10],
+      [50, 65],
+      [310, 65],
+      [310, -10],
+    ],
+    "#113-2 [0, 360] North cap + interior AM hole with minLat === outer.bbox[1]"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [60, -10],
+      [120, 60],
+      [180, 60],
+      [240, 60],
+      [300, -10],
+      [60, -10],
+    ],
+    [
+      [310, -10],
+      [50, -10],
+      [50, 62],
+      [310, 62],
+      [310, -10],
+    ],
+    "#113-2 [0, 360] North cap + interior AM hole (maxLat <= maxGeoLat) with minLat === outer.bbox[1]"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-60, 10],
+      [-120, -60],
+      [-180, -60],
+      [-240, -60],
+      [-300, 10],
+      [-60, 10],
+    ],
+    [
+      [-310, 10],
+      [-50, 10],
+      [-50, -65],
+      [-310, -65],
+      [-310, 10],
+    ],
+    "#113-2 [-360, 0] South cap mirror + interior AM hole with maxLat === outer.bbox[3]"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [75, -20],
+      [128, 40],
+      [180, 40],
+      [232, 40],
+      [285, -20],
+      [75, -20],
+    ],
+    [
+      [300, -20],
+      [60, -20],
+      [60, 55],
+      [300, 55],
+      [300, -20],
+    ],
+    "#113-2 [0, 360] near-hemispheric North cap + interior AM hole with minLat === outer.bbox[1]"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [10, -20],
+      [350, -20],
+      [350, 10],
+      [10, 10],
+      [10, -20],
+    ],
+    [
+      [20, -15],
+      [180, -15],
+      [340, -15],
+      [340, 10],
+      [20, 10],
+      [20, -15],
+    ],
+    "#113-2 guard: cross-equator [0, 360] planar box + top-touching subdivided rectangular hole"
+  );
+
   t.end();
 });
