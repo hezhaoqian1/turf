@@ -2233,3 +2233,592 @@ test("turf-boolean-equal -- F5 full N-D vertical and near-vertical 3D/4D project
   );
   t.end();
 });
+
+test("turf-boolean-equal -- F106-1 unified L2 curve metric and collinear-vertex invariance", (t) => {
+  // 2D LineString shifted by [0.8e-6, 0.8e-6]: L_inf = 0.8e-6 < 1e-6, L_2 = 1.131e-6 >= 1e-6
+  const base2d = lineString([
+    [0, 0],
+    [0.3, 0.9],
+  ]);
+  const col2d = lineString([
+    [0, 0],
+    [0.1, 0.3],
+    [0.3, 0.9],
+  ]);
+  const shift2dFail = lineString([
+    [0.8e-6, 0.8e-6],
+    [0.3 + 0.8e-6, 0.9 + 0.8e-6],
+  ]);
+  const shift2dPass = lineString([
+    [0.7e-6, 0.7e-6],
+    [0.3 + 0.7e-6, 0.9 + 0.7e-6],
+  ]);
+
+  t.false(
+    equal(base2d, shift2dFail, { precision: 6 }),
+    "106-1 2D LineString [0.8e-6, 0.8e-6] rejected (L2 >= tol) AB"
+  );
+  t.false(
+    equal(shift2dFail, base2d, { precision: 6 }),
+    "106-1 2D LineString [0.8e-6, 0.8e-6] rejected (L2 >= tol) BA"
+  );
+  t.false(
+    equal(col2d, shift2dFail, { precision: 6 }),
+    "106-1 2D LineString with exact collinear midpoint rejected consistently"
+  );
+  t.equal(
+    equal(base2d, shift2dFail, { precision: 6 }),
+    equal(col2d, shift2dFail, { precision: 6 }),
+    "106-1 2D LineString collinear-vertex invariance (reject)"
+  );
+  t.true(
+    equal(base2d, shift2dPass, { precision: 6 }),
+    "106-1 2D LineString [0.7e-6, 0.7e-6] accepted (L2 < tol)"
+  );
+  t.true(
+    equal(col2d, shift2dPass, { precision: 6 }),
+    "106-1 2D LineString collinear-vertex invariance (accept)"
+  );
+
+  // 3D LineString shifted by [0.6e-6, 0.6e-6, 0.6e-6]: L_2 = 1.039e-6 >= 1e-6
+  const base3d = lineString([
+    [0, 0, 0],
+    [0.3, 0.9, 3],
+  ]);
+  const col3d = lineString([
+    [0, 0, 0],
+    [0.1, 0.3, 1],
+    [0.3, 0.9, 3],
+  ]);
+  const shift3dFail = lineString([
+    [0.6e-6, 0.6e-6, 0.6e-6],
+    [0.3 + 0.6e-6, 0.9 + 0.6e-6, 3 + 0.6e-6],
+  ]);
+  const shift3dPass = lineString([
+    [0.57e-6, 0.57e-6, 0.57e-6],
+    [0.3 + 0.57e-6, 0.9 + 0.57e-6, 3 + 0.57e-6],
+  ]);
+
+  t.false(
+    equal(base3d, shift3dFail, { precision: 6 }),
+    "106-1 3D LineString [0.6e-6, 0.6e-6, 0.6e-6] rejected (L2 >= tol) AB"
+  );
+  t.false(
+    equal(col3d, shift3dFail, { precision: 6 }),
+    "106-1 3D LineString with exact collinear midpoint rejected consistently"
+  );
+  t.true(
+    equal(base3d, shift3dPass, { precision: 6 }),
+    "106-1 3D LineString [0.57e-6, 0.57e-6, 0.57e-6] accepted (L2 < tol)"
+  );
+  t.true(
+    equal(col3d, shift3dPass, { precision: 6 }),
+    "106-1 3D LineString collinear-vertex invariance (accept)"
+  );
+
+  // Polygon and closed LineString collinear-vertex invariance under unified L2
+  const polyBase = [
+    [0, 0],
+    [0.3, 0.9],
+    [0.3, 2],
+    [0, 2],
+    [0, 0],
+  ];
+  const polyCol = [
+    [0, 0],
+    [0.1, 0.3],
+    [0.3, 0.9],
+    [0.3, 2],
+    [0, 2],
+    [0, 0],
+  ];
+  const polyShiftFail = polyBase.map(([x, y]) => [x + 0.8e-6, y + 0.8e-6]);
+  const polyShiftPass = polyBase.map(([x, y]) => [x + 0.7e-6, y + 0.7e-6]);
+
+  t.false(
+    equal(polygon([polyBase]), polygon([polyShiftFail]), { precision: 6 }),
+    "106-1 Polygon [0.8e-6, 0.8e-6] rejected (L2 >= tol)"
+  );
+  t.false(
+    equal(polygon([polyCol]), polygon([polyShiftFail]), { precision: 6 }),
+    "106-1 Polygon with collinear midpoint rejected consistently"
+  );
+  t.false(
+    equal(lineString(polyBase), lineString(polyShiftFail), { precision: 6 }),
+    "106-1 closed LineString [0.8e-6, 0.8e-6] rejected (L2 >= tol)"
+  );
+  t.true(
+    equal(polygon([polyBase]), polygon([polyShiftPass]), { precision: 6 }),
+    "106-1 Polygon [0.7e-6, 0.7e-6] accepted (L2 < tol)"
+  );
+  t.true(
+    equal(polygon([polyCol]), polygon([polyShiftPass]), { precision: 6 }),
+    "106-1 Polygon collinear-vertex invariance (accept)"
+  );
+
+  // Rotation invariance on same-vertex-count direct path under unified L2
+  const horiz = lineString([
+    [0, 0],
+    [10, 0],
+  ]);
+  const horizShift = lineString([
+    [0.8e-6, 0.8e-6],
+    [10 + 0.8e-6, 0.8e-6],
+  ]);
+  const rot45 = (p: number[]): number[] => {
+    const s = Math.SQRT1_2;
+    return [p[0] * s - p[1] * s, p[0] * s + p[1] * s];
+  };
+  t.false(
+    equal(horiz, horizShift, { precision: 6 }),
+    "106-1 direct horizontal [0.8e-6, 0.8e-6] rejected (L2 >= tol)"
+  );
+  t.false(
+    equal(
+      lineString(transformCoords(horiz.geometry.coordinates, rot45)),
+      lineString(transformCoords(horizShift.geometry.coordinates, rot45)),
+      { precision: 6 }
+    ),
+    "106-1 45deg-rotated [0.8e-6, 0.8e-6] rejected consistently (rotation invariance)"
+  );
+
+  // Holed Polygon & MultiPolygon 106-1 unified L2 check
+  const holeBase = [
+    [0.05, 0.5],
+    [0.15, 0.5],
+    [0.15, 1.5],
+    [0.05, 1.5],
+    [0.05, 0.5],
+  ];
+  const holeShiftFail = holeBase.map(([x, y]) => [x + 0.8e-6, y + 0.8e-6]);
+  t.false(
+    equal(polygon([polyBase, holeBase]), polygon([polyBase, holeShiftFail]), {
+      precision: 6,
+    }),
+    "106-1 Polygon hole shifted by [0.8e-6, 0.8e-6] rejected (L2 >= tol)"
+  );
+
+  // Point/MultiPoint preserve existing per-coordinate L_inf semantics
+  t.true(
+    equal(point([0, 0]), point([0.8e-6, 0.8e-6]), { precision: 6 }),
+    "106-1 Point preserves per-coordinate L_inf tolerance"
+  );
+  t.end();
+});
+
+test("turf-boolean-equal -- F106-2 diagonal dPerp cancellation and sub-ULP backtrack precision", (t) => {
+  // Part A-1: 3D WebMercator diagonal [+/-13627665, +/-4548123, +/-5000] at precision 9
+  const wm3A = [-13627665, -4548123, -5000];
+  const wm3C = [13627665, 4548123, 5000];
+  const wm3LenXY = Math.hypot(wm3C[0] - wm3A[0], wm3C[1] - wm3A[1]);
+  const wm3Nx = -(wm3C[1] - wm3A[1]) / wm3LenXY;
+  const wm3Ny = (wm3C[0] - wm3A[0]) / wm3LenXY;
+  const tol9 = 1e-9;
+  t.true(
+    equal(
+      lineString([wm3A, wm3C]),
+      lineString([wm3A, [0.1 * tol9 * wm3Nx, 0.1 * tol9 * wm3Ny, 0], wm3C]),
+      { precision: 9 }
+    ),
+    "106-2A 3D WebMercator diagonal d=0.1*tol accepted at prec=9 AB"
+  );
+  t.true(
+    equal(
+      lineString([wm3A, [0.1 * tol9 * wm3Nx, 0.1 * tol9 * wm3Ny, 0], wm3C]),
+      lineString([wm3A, wm3C]),
+      { precision: 9 }
+    ),
+    "106-2A 3D WebMercator diagonal d=0.1*tol accepted at prec=9 BA"
+  );
+  t.false(
+    equal(
+      lineString([wm3A, wm3C]),
+      lineString([wm3A, [3 * tol9 * wm3Nx, 3 * tol9 * wm3Ny, 0], wm3C]),
+      { precision: 9 }
+    ),
+    "106-2A 3D WebMercator diagonal d=3*tol rejected at prec=9"
+  );
+
+  // Part A-2: 2D WebMercator diagonals at precision 10
+  const tol10 = 1e-10;
+  for (const [ax, ay, label] of [
+    [3123457, 2718283, "wm-3.1e6"],
+    [13627665, 4548123, "wm-1.36e7"],
+  ] as Array<[number, number, string]>) {
+    const segLen = Math.hypot(2 * ax, 2 * ay);
+    const nx = (-2 * ay) / segLen;
+    const ny = (2 * ax) / segLen;
+    const base = lineString([
+      [-ax, -ay],
+      [ax, ay],
+    ]);
+    const nearMid = lineString([
+      [-ax, -ay],
+      [0.1 * tol10 * nx, 0.1 * tol10 * ny],
+      [ax, ay],
+    ]);
+    const farMid = lineString([
+      [-ax, -ay],
+      [3 * tol10 * nx, 3 * tol10 * ny],
+      [ax, ay],
+    ]);
+    t.true(
+      equal(base, nearMid, { precision: 10 }),
+      `106-2A 2D WebMercator ${label} d=0.1*tol accepted at prec=10 AB`
+    );
+    t.true(
+      equal(nearMid, base, { precision: 10 }),
+      `106-2A 2D WebMercator ${label} d=0.1*tol accepted at prec=10 BA`
+    );
+    t.false(
+      equal(base, farMid, { precision: 10 }),
+      `106-2A 2D WebMercator ${label} d=3*tol rejected at prec=10`
+    );
+  }
+
+  // Part A-3: WGS84 diagonals at precision 14 (audit FN on 256,214 and FP on 452,746)
+  t.true(
+    equal(
+      lineString([
+        [0, 0],
+        [256, 214],
+      ]),
+      lineString([
+        [0, 0],
+        [110.08, 92.02],
+        [256, 214],
+      ]),
+      { precision: 14 }
+    ),
+    "106-2A WGS84 [0,0]->[256,214] [110.08,92.02] d=0.196*tol accepted at prec=14"
+  );
+  t.false(
+    equal(
+      lineString([
+        [0, 0],
+        [452, 746],
+      ]),
+      lineString([
+        [0, 0],
+        [167.24, 276.02],
+        [452, 746],
+      ]),
+      { precision: 14 }
+    ),
+    "106-2A WGS84 [0,0]->[452,746] [167.24,276.02] d=1.72*tol rejected at prec=14"
+  );
+  t.true(
+    equal(
+      lineString([
+        [0, 0],
+        [256, 214],
+      ]),
+      lineString([
+        [0, 0],
+        [(256 * 3) / 7, (214 * 3) / 7],
+        [256, 214],
+      ]),
+      { precision: 14 }
+    ),
+    "106-2A WGS84 [0,0]->[256,214] d=0.077*tol accepted at prec=14"
+  );
+  t.false(
+    equal(
+      lineString([
+        [0, 0],
+        [452, 746],
+      ]),
+      lineString([
+        [0, 0],
+        [(452 * 5) / 6, (746 * 5) / 6],
+        [452, 746],
+      ]),
+      { precision: 14 }
+    ),
+    "106-2A WGS84 [0,0]->[452,746] d=3.58*tol rejected at prec=14"
+  );
+
+  // Part A-4: Rotated [-5e10, -3e10] -> [5e10, 3e10] at default precision 6
+  const bigLen = Math.hypot(1e11, 6e10);
+  const bigNx = -6e10 / bigLen;
+  const bigNy = 1e11 / bigLen;
+  const bigBase = lineString([
+    [-5e10, -3e10],
+    [5e10, 3e10],
+  ]);
+  t.true(
+    equal(
+      bigBase,
+      lineString([
+        [-5e10, -3e10],
+        [0.05e-6 * bigNx, 0.05e-6 * bigNy],
+        [5e10, 3e10],
+      ]),
+      { precision: 6 }
+    ),
+    "106-2A rotated [-5e10,-3e10]->[5e10,3e10] d=0.05*tol accepted at prec=6"
+  );
+  t.false(
+    equal(
+      bigBase,
+      lineString([
+        [-5e10, -3e10],
+        [3e-6 * bigNx, 3e-6 * bigNy],
+        [5e10, 3e10],
+      ]),
+      { precision: 6 }
+    ),
+    "106-2A rotated [-5e10,-3e10]->[5e10,3e10] d=3*tol rejected at prec=6"
+  );
+
+  // Part A-5: 4D diagonal WebMercator at precision 9
+  const wm4A = [-13627665, -4548123, -5000, -1000];
+  const wm4C = [13627665, 4548123, 5000, 1000];
+  t.true(
+    equal(
+      lineString([wm4A, wm4C]),
+      lineString([wm4A, [0.1 * tol9 * wm3Nx, 0.1 * tol9 * wm3Ny, 0, 0], wm4C]),
+      { precision: 9 }
+    ),
+    "106-2A 4D WebMercator diagonal d=0.1*tol accepted at prec=9"
+  );
+  t.false(
+    equal(
+      lineString([wm4A, wm4C]),
+      lineString([wm4A, [3 * tol9 * wm3Nx, 3 * tol9 * wm3Ny, 0, 0], wm4C]),
+      { precision: 9 }
+    ),
+    "106-2A 4D WebMercator diagonal d=3*tol rejected at prec=9"
+  );
+
+  // Part B-1: WebMercator [-1.5e7, 0] -> [1.5e7, 0] at precision 10 backtrack
+  const wmLine = lineString([
+    [-1.5e7, 0],
+    [1.5e7, 0],
+  ]);
+  const wmOffBase = -0.01 * 1.5e7;
+  const wmBacktrackFail = lineString([
+    [-1.5e7, 0],
+    [wmOffBase + 6.11e-10, 0],
+    [wmOffBase - 6.11e-10, 0],
+    [1.5e7, 0],
+  ]);
+  const wmBacktrackTightFail = lineString([
+    [-1.5e7, 0],
+    [0, 0],
+    [-2.02e-10, 0],
+    [1.5e7, 0],
+  ]);
+  const wmBacktrackTightPass = lineString([
+    [-1.5e7, 0],
+    [0, 0],
+    [-1.98e-10, 0],
+    [1.5e7, 0],
+  ]);
+  t.false(
+    equal(wmLine, wmBacktrackFail, { precision: 10 }),
+    "106-2B WebMercator prec=10 backtrack 1.222e-9 (6.11x tol) rejected AB"
+  );
+  t.false(
+    equal(wmBacktrackFail, wmLine, { precision: 10 }),
+    "106-2B WebMercator prec=10 backtrack 1.222e-9 (6.11x tol) rejected BA"
+  );
+  t.false(
+    equal(wmLine, wmBacktrackTightFail, { precision: 10 }),
+    "106-2B WebMercator prec=10 backtrack 2.02e-10 (dF=1.01*tol) rejected"
+  );
+  t.true(
+    equal(wmLine, wmBacktrackTightPass, { precision: 10 }),
+    "106-2B WebMercator prec=10 backtrack 1.98e-10 (dF=0.99*tol) accepted"
+  );
+
+  // Part B-2: Large-coord [-1e11, 0] -> [1e11, 0] at precision 6 backtrack
+  const bigLine = lineString([
+    [-1e11, 0],
+    [1e11, 0],
+  ]);
+  const bigOffBase = -0.01 * 1e11;
+  const bigBacktrackFail = lineString([
+    [-1e11, 0],
+    [bigOffBase + 4.44e-6, 0],
+    [bigOffBase - 4.44e-6, 0],
+    [1e11, 0],
+  ]);
+  const bigBacktrackSubUlpFail = lineString([
+    [-1e11, 0],
+    [0, 0],
+    [-5e-6, 0],
+    [1e11, 0],
+  ]);
+  const bigBacktrackPass = lineString([
+    [-1e11, 0],
+    [0, 0],
+    [-1.9e-6, 0],
+    [1e11, 0],
+  ]);
+  t.false(
+    equal(bigLine, bigBacktrackFail, { precision: 6 }),
+    "106-2B [-1e11,0]->[1e11,0] prec=6 backtrack 8.88e-6 (4.44x tol) rejected AB"
+  );
+  t.false(
+    equal(bigBacktrackFail, bigLine, { precision: 6 }),
+    "106-2B [-1e11,0]->[1e11,0] prec=6 backtrack 8.88e-6 (4.44x tol) rejected BA"
+  );
+  t.false(
+    equal(bigLine, bigBacktrackSubUlpFail, { precision: 6 }),
+    "106-2B [-1e11,0]->[1e11,0] prec=6 sub-ULP backtrack 5e-6 (2.5x tol) rejected"
+  );
+  t.true(
+    equal(bigLine, bigBacktrackPass, { precision: 6 }),
+    "106-2B [-1e11,0]->[1e11,0] prec=6 backtrack 1.9e-6 (0.95x tol) accepted"
+  );
+
+  // Part B-3: 1e12 61x-tol backtrack and diagonal 1e11 backtrack at prec=6
+  t.false(
+    equal(
+      lineString([
+        [-1e12, 0],
+        [1e12, 0],
+      ]),
+      lineString([
+        [-1e12, 0],
+        [5e11 + 6.103515625e-5, 0],
+        [5e11 - 6.103515625e-5, 0],
+        [1e12, 0],
+      ]),
+      { precision: 6 }
+    ),
+    "106-2B [-1e12,0]->[1e12,0] prec=6 61x-tol backtrack rejected"
+  );
+  const diagUx = 1e11 / bigLen;
+  const diagUy = 6e10 / bigLen;
+  t.false(
+    equal(
+      bigBase,
+      lineString([
+        [-5e10, -3e10],
+        [2.2e-6 * diagUx, 2.2e-6 * diagUy],
+        [-2.2e-6 * diagUx, -2.2e-6 * diagUy],
+        [5e10, 3e10],
+      ]),
+      { precision: 6 }
+    ),
+    "106-2B diagonal [-5e10,-3e10]->[5e10,3e10] prec=6 backtrack 4.4e-6 rejected"
+  );
+  t.true(
+    equal(
+      bigBase,
+      lineString([
+        [-5e10, -3e10],
+        [0.9e-6 * diagUx, 0.9e-6 * diagUy],
+        [-0.9e-6 * diagUx, -0.9e-6 * diagUy],
+        [5e10, 3e10],
+      ]),
+      { precision: 6 }
+    ),
+    "106-2B diagonal [-5e10,-3e10]->[5e10,3e10] prec=6 backtrack 1.8e-6 accepted"
+  );
+
+  // Part B-4: Polygon analogue of WebMercator sub-ULP backtrack at precision 10
+  const wmPolyBase = polygon([
+    [
+      [-1.5e7, 0],
+      [1.5e7, 0],
+      [1.5e7, 1e7],
+      [-1.5e7, 1e7],
+      [-1.5e7, 0],
+    ],
+  ]);
+  const wmPolyBacktrackFail = polygon([
+    [
+      [-1.5e7, 0],
+      [wmOffBase + 6.11e-10, 0],
+      [wmOffBase - 6.11e-10, 0],
+      [1.5e7, 0],
+      [1.5e7, 1e7],
+      [-1.5e7, 1e7],
+      [-1.5e7, 0],
+    ],
+  ]);
+  const wmPolyBacktrackPass = polygon([
+    [
+      [-1.5e7, 0],
+      [0, 0],
+      [-1.5e-10, 0],
+      [1.5e7, 0],
+      [1.5e7, 1e7],
+      [-1.5e7, 1e7],
+      [-1.5e7, 0],
+    ],
+  ]);
+  t.false(
+    equal(wmPolyBase, wmPolyBacktrackFail, { precision: 10 }),
+    "106-2B WebMercator Polygon prec=10 backtrack 1.222e-9 rejected"
+  );
+  t.true(
+    equal(wmPolyBase, wmPolyBacktrackPass, { precision: 10 }),
+    "106-2B WebMercator Polygon prec=10 backtrack 1.5e-10 accepted"
+  );
+
+  // Part B-5: Extreme 1.3e308 (2D) & 1.1e308 (3D) finite-length segments (ddDot/ddAdd overflow guard)
+  const ext2dBase = lineString([
+    [1.3e308, 1.3e308],
+    [0.2e308, 0.25e308],
+    [0, 0],
+  ]);
+  const ext2dMid = lineString([
+    [1.3e308, 1.3e308],
+    [0.2e308, 0.25e308],
+    [0, 0.5e-6],
+    [0, 0],
+  ]);
+  const ext2dFar = lineString([
+    [1.3e308, 1.3e308],
+    [0.2e308, 0.25e308],
+    [0, 2e-6],
+    [0, 0],
+  ]);
+  t.true(
+    equal(ext2dBase, ext2dMid, { precision: 6 }),
+    "106-2B 2D 1.3e308 finite-length segment with 0.5*tol vertex accepted AB"
+  );
+  t.true(
+    equal(ext2dMid, ext2dBase, { precision: 6 }),
+    "106-2B 2D 1.3e308 finite-length segment with 0.5*tol vertex accepted BA"
+  );
+  t.false(
+    equal(ext2dBase, ext2dFar, { precision: 6 }),
+    "106-2B 2D 1.3e308 finite-length segment with 2*tol vertex rejected"
+  );
+
+  const ext3dBase = lineString([
+    [1.1e308, 1.1e308, 1.1e308],
+    [0.2e308, 0.25e308, 0.2e308],
+    [0, 0, 0],
+  ]);
+  const ext3dMid = lineString([
+    [1.1e308, 1.1e308, 1.1e308],
+    [0.2e308, 0.25e308, 0.2e308],
+    [0, 0, 0.5e-6],
+    [0, 0, 0],
+  ]);
+  const ext3dFar = lineString([
+    [1.1e308, 1.1e308, 1.1e308],
+    [0.2e308, 0.25e308, 0.2e308],
+    [0, 0, 2e-6],
+    [0, 0, 0],
+  ]);
+  t.true(
+    equal(ext3dBase, ext3dMid, { precision: 6 }),
+    "106-2B 3D 1.1e308 finite-length segment with 0.5*tol vertex accepted AB"
+  );
+  t.true(
+    equal(ext3dMid, ext3dBase, { precision: 6 }),
+    "106-2B 3D 1.1e308 finite-length segment with 0.5*tol vertex accepted BA"
+  );
+  t.false(
+    equal(ext3dBase, ext3dFar, { precision: 6 }),
+    "106-2B 3D 1.1e308 finite-length segment with 2*tol vertex rejected"
+  );
+  t.end();
+});

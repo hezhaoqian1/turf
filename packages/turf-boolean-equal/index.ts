@@ -30,12 +30,23 @@ interface CompareCache {
 
 interface FreeSpaceFront {
   j: number[];
-  lo: number[];
-  hi: number[];
+  loHi: number[];
+  loLo: number[];
+  hiHi: number[];
+  hiLo: number[];
 }
 
 const SPLITTER = 134217729;
+const POW2_512 = Math.pow(2, 512);
+const POW2_N512 = Math.pow(2, -512);
 const F64_VIEW = new DataView(new ArrayBuffer(8));
+const DD_TMP1: [number, number] = [0, 0];
+const DD_TMP2: [number, number] = [0, 0];
+const DD_S0: [number, number] = [0, 0];
+const DD_SA: [number, number] = [0, 0];
+const DD_SC: [number, number] = [0, 0];
+const DD_LO: [number, number] = [0, 0];
+const DD_HI: [number, number] = [0, 0];
 const INVALID_COORDS =
   "Coordinates must contain arrays of at least two finite numbers";
 
@@ -893,14 +904,236 @@ function distWithinTol(a: Position, b: Position, tol: number): boolean {
   return distND(a, b, 1) < tol;
 }
 
-// Computes the strict open interval (out[0], out[1]) intersected with [0, 1] where
-// ||a + t*(c - a) - p||_2 < tol. Uses -1 to represent 0 strictly inside and 2 for 1 strictly inside.
+function curveVertexEqual(a: Position, b: Position, tol: number): boolean {
+  if (tol === 0) return coordsExactEqual(a, b);
+  return distWithinTol(a, b, tol);
+}
+
+function twoDiffErr(x: number, y: number, d: number): number {
+  const bv = x - d;
+  return x - (d + bv) + (bv - y);
+}
+
+function bigIntBitLength(n: bigint): number {
+  if (n === 0n) return 0;
+  const hex = n.toString(16);
+  const lead = parseInt(hex[0], 16);
+  const leadBits = lead >= 8 ? 4 : lead >= 4 ? 3 : lead >= 2 ? 2 : 1;
+  return (hex.length - 1) * 4 + leadBits;
+}
+
+function ldexp(x: number, exp: number): number {
+  if (x === 0 || exp === 0) return x;
+  while (exp > 512) {
+    x *= POW2_512;
+    exp -= 512;
+  }
+  while (exp < -512) {
+    x *= POW2_N512;
+    exp += 512;
+  }
+  return x * Math.pow(2, exp);
+}
+
+function dyadicToFloat(m: bigint, exp: number): number {
+  if (m === 0n) return 0;
+  const neg = m < 0n;
+  let mag = neg ? -m : m;
+  const bits = bigIntBitLength(mag);
+  if (bits > 60) {
+    const drop = bits - 60;
+    mag = mag >> BigInt(drop);
+    exp += drop;
+  }
+  const val = ldexp(Number(mag), exp);
+  return neg ? -val : val;
+}
+
+function twoProd(a: number, b: number, out: [number, number]): void {
+  const p = a * b;
+  if (p === 0 || !Number.isFinite(p)) {
+    out[0] = p;
+    out[1] = 0;
+    return;
+  }
+  if (isSafeFloatCoord(a) && isSafeFloatCoord(b)) {
+    out[0] = p;
+    out[1] = twoProdErr(a, b, p);
+    return;
+  }
+  const [ma, ea] = floatToDyadic(a);
+  const [mb, eb] = floatToDyadic(b);
+  const prod = ma * mb;
+  const eProd = ea + eb;
+  const [mp, ep] = floatToDyadic(p);
+  let diff: bigint;
+  let eDiff: number;
+  if (ep >= eProd) {
+    diff = prod - (mp << BigInt(ep - eProd));
+    eDiff = eProd;
+  } else {
+    diff = (prod << BigInt(eProd - ep)) - mp;
+    eDiff = ep;
+  }
+  out[0] = p;
+  out[1] = dyadicToFloat(diff, eDiff);
+}
+
+function ddAdd(
+  aHi: number,
+  aLo: number,
+  bHi: number,
+  bLo: number,
+  out: [number, number]
+): void {
+  const s = aHi + bHi;
+  const sv = s - aHi;
+  const se = aHi - (s - sv) + (bHi - sv);
+  const t = aLo + bLo;
+  const tv = t - aLo;
+  const te = aLo - (t - tv) + (bLo - tv);
+  const c = se + t;
+  const s1 = s + c;
+  const s1v = s1 - s;
+  const e1 = s - (s1 - s1v) + (c - s1v);
+  const c2 = te + e1;
+  const hi = s1 + c2;
+  const hv = hi - s1;
+  const lo = s1 - (hi - hv) + (c2 - hv);
+  out[0] = hi;
+  out[1] = lo;
+}
+
+function ddLt(aHi: number, aLo: number, bHi: number, bLo: number): boolean {
+  return aHi < bHi || (aHi === bHi && aLo < bLo);
+}
+
+function ddLe(aHi: number, aLo: number, bHi: number, bLo: number): boolean {
+  return aHi < bHi || (aHi === bHi && aLo <= bLo);
+}
+
+function ddDot2D(
+  px: number,
+  py: number,
+  nx: number,
+  ny: number,
+  scale: number,
+  out: [number, number]
+): void {
+  const sx = scale === 1 ? px : px * scale;
+  const sy = scale === 1 ? py : py * scale;
+  twoProd(sx, nx, DD_TMP1);
+  twoProd(sy, ny, DD_TMP2);
+  ddAdd(DD_TMP1[0], DD_TMP1[1], DD_TMP2[0], DD_TMP2[1], out);
+}
+
+function ddDotND(
+  pos: Position,
+  nVec: number[],
+  scale: number,
+  out: [number, number]
+): void {
+  const dim = pos.length;
+  const s0 = scale === 1 ? pos[0] : pos[0] * scale;
+  twoProd(s0, nVec[0], out);
+  for (let k = 1; k < dim; k++) {
+    const sk = scale === 1 ? pos[k] : pos[k] * scale;
+    twoProd(sk, nVec[k], DD_TMP1);
+    ddAdd(out[0], out[1], DD_TMP1[0], DD_TMP1[1], out);
+  }
+}
+
+// Exact dyadic BigInt check for dPerp < tol (and optional interior foot 0 < dotUD < lenSq),
+// returning scaled deltaS = sqrt(tol^2 - dPerp^2) * scale, or -1 if outside.
+function exactPerpAndDeltaS(
+  p: Position,
+  a: Position,
+  c: Position,
+  tol: number,
+  scaleExp: number,
+  needInterior: boolean
+): number {
+  const dim = a.length;
+  const ma: bigint[] = new Array(dim);
+  const ea: number[] = new Array(dim);
+  const mc: bigint[] = new Array(dim);
+  const ec: number[] = new Array(dim);
+  const mp: bigint[] = new Array(dim);
+  const ep: number[] = new Array(dim);
+  let minE = Infinity;
+  for (let k = 0; k < dim; k++) {
+    const da = floatToDyadic(a[k]);
+    ma[k] = da[0];
+    ea[k] = da[1];
+    if (da[0] !== 0n && da[1] < minE) minE = da[1];
+    const dc = floatToDyadic(c[k]);
+    mc[k] = dc[0];
+    ec[k] = dc[1];
+    if (dc[0] !== 0n && dc[1] < minE) minE = dc[1];
+    const dp = floatToDyadic(p[k]);
+    mp[k] = dp[0];
+    ep[k] = dp[1];
+    if (dp[0] !== 0n && dp[1] < minE) minE = dp[1];
+  }
+  if (minE === Infinity) return -1;
+
+  let lenSq = 0n;
+  let uSq = 0n;
+  let dotUD = 0n;
+  for (let k = 0; k < dim; k++) {
+    const ak = ma[k] === 0n ? 0n : ma[k] << BigInt(ea[k] - minE);
+    const ck = mc[k] === 0n ? 0n : mc[k] << BigInt(ec[k] - minE);
+    const pk = mp[k] === 0n ? 0n : mp[k] << BigInt(ep[k] - minE);
+    const dk = ck - ak;
+    const uk = pk - ak;
+    lenSq += dk * dk;
+    uSq += uk * uk;
+    dotUD += uk * dk;
+  }
+  if (lenSq === 0n) return -1;
+  if (needInterior && (dotUD <= 0n || dotUD >= lenSq)) {
+    return -1;
+  }
+
+  const num = uSq * lenSq - dotUD * dotUD;
+  if (num === 0n) {
+    return ldexp(tol, scaleExp);
+  }
+
+  const [mt, et] = floatToDyadic(tol);
+  const tolSqLenSq = mt * mt * lenSq;
+  let diffNum: bigint;
+  let eDiff: number;
+  if (minE >= et) {
+    const sh = 2 * (minE - et);
+    diffNum = tolSqLenSq - (num << BigInt(sh));
+    eDiff = et;
+  } else {
+    const sh = 2 * (et - minE);
+    diffNum = (tolSqLenSq << BigInt(sh)) - num;
+    eDiff = minE;
+  }
+  if (diffNum <= 0n) return -1;
+
+  const bNum = bigIntBitLength(diffNum);
+  const bDen = bigIntBitLength(lenSq);
+  let kShift = 110 + bDen - bNum;
+  if ((kShift & 1) !== 0) kShift++;
+  const q =
+    kShift >= 0
+      ? (diffNum << BigInt(kShift)) / lenSq
+      : diffNum / (lenSq << BigInt(-kShift));
+  return ldexp(Math.sqrt(Number(q)), eDiff - kShift / 2 + scaleExp);
+}
+
+// Computes the strict open interval (lo, hi) along segment a -> c in 106-bit signed arc-length
+// s0 = X . n_hat where ||X - p||_2 < tol. Uses -Infinity for a strictly inside and +Infinity for c strictly inside.
 function segmentFreeInterval(
   p: Position,
   a: Position,
   c: Position,
   tol: number,
-  out: [number, number]
+  out: [number, number, number, number]
 ): boolean {
   const dim = a.length;
   if (p.length !== dim || c.length !== dim) return false;
@@ -925,185 +1158,278 @@ function segmentFreeInterval(
 
   const inA = distWithinTol(p, a, tol);
   const inC = distWithinTol(p, c, tol);
-
-  let scale = 1;
-  let len = distND(a, c, 1);
-  if (!Number.isFinite(len)) {
-    scale = 0.25;
-    len = distND(a, c, scale);
-  }
-
-  if (len === 0) {
-    if (!inA && !inC) return false;
-    out[0] = -1;
-    out[1] = 2;
+  if (inA && inC) {
+    out[0] = -Infinity;
+    out[1] = 0;
+    out[2] = Infinity;
+    out[3] = 0;
     return true;
   }
 
-  const tolS = tol * scale;
-  let tLo: number;
-  let tHi: number;
-  let strictOverlap = false;
+  let maxSegCoord = 0;
+  for (let k = 0; k < dim; k++) {
+    const absA = Math.abs(a[k]);
+    const absC = Math.abs(c[k]);
+    if (absA > maxSegCoord) maxSegCoord = absA;
+    if (absC > maxSegCoord) maxSegCoord = absC;
+  }
+  const maxDotBound = 1e307 / dim;
+  let scale = 1;
+  let scaleExp = 0;
+  let len = distND(a, c, 1);
+  while (
+    (!Number.isFinite(len) || maxSegCoord * scale > maxDotBound) &&
+    scaleExp > -100
+  ) {
+    scale *= 0.25;
+    scaleExp -= 2;
+    len = distND(a, c, scale);
+  }
+
+  if (len === 0 || !Number.isFinite(len)) {
+    return false;
+  }
+
+  const tolS = ldexp(tol, scaleExp);
+  const needInterior = !inA && !inC;
+  let deltaS = -1;
+  let exactDone = false;
 
   if (dim === 2) {
     const dx = scale === 1 ? c[0] - a[0] : c[0] * scale - a[0] * scale;
     const dy = scale === 1 ? c[1] - a[1] : c[1] * scale - a[1] * scale;
     const nx = dx / len;
     const ny = dy / len;
-    const ux = scale === 1 ? p[0] - a[0] : p[0] * scale - a[0] * scale;
-    const uy = scale === 1 ? p[1] - a[1] : p[1] * scale - a[1] * scale;
-    const sPar = ux * nx + uy * ny;
-    if (sPar <= len * 0.5) {
-      const dPerp = Math.abs(ux * ny - uy * nx);
-      if (!(dPerp < tolS)) {
-        if (!inA && !inC) return false;
-        tLo = sPar / len;
-        tHi = tLo;
-      } else {
-        const deltaS = Math.sqrt((tolS - dPerp) * (tolS + dPerp));
-        strictOverlap = deltaS > 0 && sPar + deltaS > 0 && sPar - deltaS < len;
-        tLo = (sPar - deltaS) / len;
-        tHi = (sPar + deltaS) / len;
+
+    if (
+      scale === 1 &&
+      isSafeFloatCoord(a[0]) &&
+      isSafeFloatCoord(a[1]) &&
+      isSafeFloatCoord(c[0]) &&
+      isSafeFloatCoord(c[1]) &&
+      isSafeFloatCoord(p[0]) &&
+      isSafeFloatCoord(p[1])
+    ) {
+      const ux = p[0] - a[0];
+      const uy = p[1] - a[1];
+      const sPar = ux * nx + uy * ny;
+      const useC = sPar > len * 0.5;
+      const rx = useC ? p[0] - c[0] : ux;
+      const ry = useC ? p[1] - c[1] : uy;
+      const sRef = useC ? rx * nx + ry * ny : sPar;
+      const dPerp = Math.abs(rx * ny - ry * nx);
+      const refX = useC ? c[0] : a[0];
+      const refY = useC ? c[1] : a[1];
+      const errR =
+        Math.abs(twoDiffErr(p[0], refX, rx)) +
+        Math.abs(twoDiffErr(p[1], refY, ry));
+      const errD =
+        Math.abs(twoDiffErr(c[0], a[0], dx)) +
+        Math.abs(twoDiffErr(c[1], a[1], dy));
+      const sumR = Math.abs(rx) + Math.abs(ry);
+      const dPerpErr = errR + (sumR * errD) / len + 8 * Number.EPSILON * sumR;
+
+      if (needInterior) {
+        if (dPerp - dPerpErr >= tolS) return false;
+        if (useC ? sRef - dPerpErr >= 0 : sRef + dPerpErr <= 0) return false;
       }
-    } else {
-      const vx = scale === 1 ? p[0] - c[0] : p[0] * scale - c[0] * scale;
-      const vy = scale === 1 ? p[1] - c[1] : p[1] * scale - c[1] * scale;
-      const sFromC = vx * nx + vy * ny;
-      const dPerp = Math.abs(vx * ny - vy * nx);
-      if (!(dPerp < tolS)) {
-        if (!inA && !inC) return false;
-        tLo = 1 + sFromC / len;
-        tHi = tLo;
-      } else {
-        const deltaS = Math.sqrt((tolS - dPerp) * (tolS + dPerp));
-        strictOverlap =
-          deltaS > 0 && sFromC + deltaS > -len && sFromC - deltaS < 0;
-        tLo = 1 + (sFromC - deltaS) / len;
-        tHi = 1 + (sFromC + deltaS) / len;
+
+      if (dPerp + dPerpErr < tolS) {
+        const ds = Math.sqrt((tolS - dPerp) * (tolS + dPerp));
+        const footSafe =
+          !needInterior ||
+          (len > 2 * dPerpErr && (useC ? sRef < -dPerpErr : sRef > dPerpErr));
+        if (ds > 0 && tolS * dPerpErr <= 1e-5 * ds * ds && footSafe) {
+          deltaS = ds;
+          exactDone = true;
+        }
       }
     }
+
+    if (!exactDone) {
+      deltaS = exactPerpAndDeltaS(p, a, c, tol, scaleExp, needInterior);
+      if (deltaS < 0) {
+        if (needInterior) return false;
+        deltaS = 0;
+      }
+    }
+
+    ddDot2D(p[0], p[1], nx, ny, scale, DD_S0);
+    ddDot2D(a[0], a[1], nx, ny, scale, DD_SA);
+    ddDot2D(c[0], c[1], nx, ny, scale, DD_SC);
   } else {
-    let sPar = 0;
+    const nVec: number[] = new Array(dim);
+    let safeAll = scale === 1;
     for (let k = 0; k < dim; k++) {
       const dk = scale === 1 ? c[k] - a[k] : c[k] * scale - a[k] * scale;
-      const uk = scale === 1 ? p[k] - a[k] : p[k] * scale - a[k] * scale;
-      sPar += uk * (dk / len);
-    }
-    const useC = sPar > len * 0.5;
-    let sRef = sPar;
-    if (useC) {
-      sRef = 0;
-      for (let k = 0; k < dim; k++) {
-        const dk = scale === 1 ? c[k] - a[k] : c[k] * scale - a[k] * scale;
-        const vk = scale === 1 ? p[k] - c[k] : p[k] * scale - c[k] * scale;
-        sRef += vk * (dk / len);
+      nVec[k] = dk / len;
+      if (
+        safeAll &&
+        (!isSafeFloatCoord(a[k]) ||
+          !isSafeFloatCoord(c[k]) ||
+          !isSafeFloatCoord(p[k]))
+      ) {
+        safeAll = false;
       }
     }
-    let maxAbs = 0;
-    for (let k = 0; k < dim; k++) {
-      const dk = scale === 1 ? c[k] - a[k] : c[k] * scale - a[k] * scale;
-      const rkBase = useC
-        ? scale === 1
-          ? p[k] - c[k]
-          : p[k] * scale - c[k] * scale
-        : scale === 1
-          ? p[k] - a[k]
-          : p[k] * scale - a[k] * scale;
-      const rk = Math.abs(rkBase - sRef * (dk / len));
-      if (rk > maxAbs) maxAbs = rk;
-    }
-    let dPerp = 0;
-    if (maxAbs > 0) {
-      let sumSq = 0;
+
+    if (safeAll) {
+      let sPar = 0;
       for (let k = 0; k < dim; k++) {
-        const dk = scale === 1 ? c[k] - a[k] : c[k] * scale - a[k] * scale;
-        const rkBase = useC
-          ? scale === 1
-            ? p[k] - c[k]
-            : p[k] * scale - c[k] * scale
-          : scale === 1
-            ? p[k] - a[k]
-            : p[k] * scale - a[k] * scale;
-        const q = (rkBase - sRef * (dk / len)) / maxAbs;
-        sumSq += q * q;
+        sPar += (p[k] - a[k]) * nVec[k];
       }
-      dPerp = maxAbs * Math.sqrt(sumSq);
-    }
-    if (!(dPerp < tolS)) {
-      if (!inA && !inC) return false;
-      tLo = useC ? 1 + sRef / len : sRef / len;
-      tHi = tLo;
-    } else {
-      const deltaS = Math.sqrt((tolS - dPerp) * (tolS + dPerp));
+      const useC = sPar > len * 0.5;
+      let sRef = sPar;
       if (useC) {
-        strictOverlap = deltaS > 0 && sRef + deltaS > -len && sRef - deltaS < 0;
-        tLo = 1 + (sRef - deltaS) / len;
-        tHi = 1 + (sRef + deltaS) / len;
-      } else {
-        strictOverlap = deltaS > 0 && sRef + deltaS > 0 && sRef - deltaS < len;
-        tLo = (sRef - deltaS) / len;
-        tHi = (sRef + deltaS) / len;
+        sRef = 0;
+        for (let k = 0; k < dim; k++) {
+          sRef += (p[k] - c[k]) * nVec[k];
+        }
+      }
+      let maxAbs = 0;
+      let sumR = 0;
+      let errR = 0;
+      let errD = 0;
+      for (let k = 0; k < dim; k++) {
+        const refK = useC ? c[k] : a[k];
+        const rkBase = p[k] - refK;
+        sumR += Math.abs(rkBase);
+        errR += Math.abs(twoDiffErr(p[k], refK, rkBase));
+        const dk = c[k] - a[k];
+        errD += Math.abs(twoDiffErr(c[k], a[k], dk));
+        const rk = Math.abs(rkBase - sRef * nVec[k]);
+        if (rk > maxAbs) maxAbs = rk;
+      }
+      let dPerp = 0;
+      if (maxAbs > 0) {
+        let sumSq = 0;
+        for (let k = 0; k < dim; k++) {
+          const rkBase = useC ? p[k] - c[k] : p[k] - a[k];
+          const q = (rkBase - sRef * nVec[k]) / maxAbs;
+          sumSq += q * q;
+        }
+        dPerp = maxAbs * Math.sqrt(sumSq);
+      }
+      const dPerpErr =
+        errR + (sumR * errD) / len + 8 * dim * Number.EPSILON * sumR;
+
+      if (needInterior) {
+        if (dPerp - dPerpErr >= tolS) return false;
+        if (useC ? sRef - dPerpErr >= 0 : sRef + dPerpErr <= 0) return false;
+      }
+
+      if (dPerp + dPerpErr < tolS) {
+        const ds = Math.sqrt((tolS - dPerp) * (tolS + dPerp));
+        const footSafe =
+          !needInterior ||
+          (len > 2 * dPerpErr && (useC ? sRef < -dPerpErr : sRef > dPerpErr));
+        if (ds > 0 && tolS * dPerpErr <= 1e-5 * ds * ds && footSafe) {
+          deltaS = ds;
+          exactDone = true;
+        }
       }
     }
+
+    if (!exactDone) {
+      deltaS = exactPerpAndDeltaS(p, a, c, tol, scaleExp, needInterior);
+      if (deltaS < 0) {
+        if (needInterior) return false;
+        deltaS = 0;
+      }
+    }
+
+    ddDotND(p, nVec, scale, DD_S0);
+    ddDotND(a, nVec, scale, DD_SA);
+    ddDotND(c, nVec, scale, DD_SC);
   }
 
-  if (!strictOverlap && !inA && !inC) return false;
+  const s0Hi = DD_S0[0];
+  const s0Lo = DD_S0[1];
+  const sAHi = DD_SA[0];
+  const sALo = DD_SA[1];
+  const sCHi = DD_SC[0];
+  const sCLo = DD_SC[1];
+
+  let loHi: number;
+  let loLo: number;
+  let hiHi: number;
+  let hiLo: number;
 
   if (inA) {
-    tLo = -1;
-    if (!(tHi > 0)) tHi = Number.MIN_VALUE;
-  } else if (tLo < 0) {
-    tLo = 0;
-  }
-  if (inC) {
-    tHi = 2;
-    if (!(tLo < 1)) tLo = 1 - Number.EPSILON;
-  } else if (tHi > 1) {
-    tHi = 1;
-  }
-
-  if (strictOverlap && !(tLo < tHi && tHi > 0 && tLo < 1)) {
-    if (tLo >= 1) {
-      tLo = 1 - Number.EPSILON;
-      tHi = inC ? 2 : 1;
-    } else if (tHi <= 0) {
-      tLo = inA ? -1 : 0;
-      tHi = Number.MIN_VALUE;
-    } else {
-      tHi = tLo + Math.max(Number.MIN_VALUE, tLo * Number.EPSILON);
-      if (!inC && tHi > 1) tHi = 1;
+    loHi = -Infinity;
+    loLo = 0;
+  } else {
+    ddAdd(s0Hi, s0Lo, -deltaS, 0, DD_LO);
+    loHi = DD_LO[0];
+    loLo = DD_LO[1];
+    if (ddLt(loHi, loLo, sAHi, sALo)) {
+      loHi = sAHi;
+      loLo = sALo;
     }
   }
 
-  if (!(tLo < tHi && tHi > 0 && tLo < 1)) return false;
+  if (inC) {
+    hiHi = Infinity;
+    hiLo = 0;
+  } else {
+    ddAdd(s0Hi, s0Lo, deltaS, 0, DD_HI);
+    hiHi = DD_HI[0];
+    hiLo = DD_HI[1];
+    if (ddLt(sCHi, sCLo, hiHi, hiLo)) {
+      hiHi = sCHi;
+      hiLo = sCLo;
+    }
+  }
+
+  if (inA && ddLe(hiHi, hiLo, sAHi, sALo)) {
+    const eps = Math.max(Number.MIN_VALUE, 2 * Math.abs(sALo) * Number.EPSILON);
+    ddAdd(sAHi, sALo, eps, 0, DD_HI);
+    hiHi = DD_HI[0];
+    hiLo = DD_HI[1];
+    if (ddLt(sCHi, sCLo, hiHi, hiLo)) {
+      hiHi = sCHi;
+      hiLo = sCLo;
+    }
+  } else if (inC && ddLe(sCHi, sCLo, loHi, loLo)) {
+    const eps = Math.max(Number.MIN_VALUE, 2 * Math.abs(sCLo) * Number.EPSILON);
+    ddAdd(sCHi, sCLo, -eps, 0, DD_LO);
+    loHi = DD_LO[0];
+    loLo = DD_LO[1];
+    if (ddLt(loHi, loLo, sAHi, sALo)) {
+      loHi = sAHi;
+      loLo = sALo;
+    }
+  } else if (
+    needInterior &&
+    deltaS > 0 &&
+    !ddLt(loHi, loLo, hiHi, hiLo) &&
+    ddLt(sAHi, sALo, loHi, loLo) &&
+    ddLt(loHi, loLo, sCHi, sCLo)
+  ) {
+    const eps = Math.max(Number.MIN_VALUE, 2 * Math.abs(loLo) * Number.EPSILON);
+    ddAdd(loHi, loLo, eps, 0, DD_HI);
+    hiHi = DD_HI[0];
+    hiLo = DD_HI[1];
+    if (ddLt(sCHi, sCLo, hiHi, hiLo)) {
+      hiHi = sCHi;
+      hiLo = sCLo;
+    }
+  }
+
+  if (!ddLt(loHi, loLo, hiHi, hiLo)) return false;
 
   if (swapped) {
-    let sLo = inC ? -1 : 1 - tHi;
-    let sHi = inA ? 2 : 1 - tLo;
-    if (!inC && sLo < 0) sLo = 0;
-    if (!inA && sHi > 1) sHi = 1;
-    if (inC && !(sHi > 0)) sHi = Number.MIN_VALUE;
-    if (inA && !(sLo < 1)) sLo = 1 - Number.EPSILON;
-    if (!(sLo < sHi && sHi > 0 && sLo < 1)) {
-      if (sLo >= 1) {
-        sLo = 1 - Number.EPSILON;
-        sHi = inA ? 2 : 1;
-      } else if (sHi <= 0) {
-        sLo = inC ? -1 : 0;
-        sHi = Number.MIN_VALUE;
-      } else {
-        sHi = sLo + Math.max(Number.MIN_VALUE, sLo * Number.EPSILON);
-        if (!inA && sHi > 1) sHi = 1;
-      }
-    }
-    if (!(sLo < sHi && sHi > 0 && sLo < 1)) return false;
-    out[0] = sLo;
-    out[1] = sHi;
+    out[0] = inC ? -Infinity : -hiHi;
+    out[1] = inC ? 0 : -hiLo;
+    out[2] = inA ? Infinity : -loHi;
+    out[3] = inA ? 0 : -loLo;
     return true;
   }
 
-  out[0] = tLo;
-  out[1] = tHi;
+  out[0] = loHi;
+  out[1] = loLo;
+  out[2] = hiHi;
+  out[3] = hiLo;
   return true;
 }
 
@@ -1114,37 +1440,48 @@ function propagateFreeSpace(
   maxJ: number,
   tol: number,
   initJ: number[],
-  initLo: number[],
-  initHi: number[]
+  initLoHi: number[],
+  initLoLo: number[],
+  initHiHi: number[],
+  initHiLo: number[]
 ): FreeSpaceFront | null {
   const m = p.length - 1;
   let curJ = initJ;
-  let curLo = initLo;
-  let curHi = initHi;
+  let curLoHi = initLoHi;
+  let curLoLo = initLoLo;
+  let curHiHi = initHiHi;
+  let curHiLo = initHiLo;
   let nxtJ: number[] = [];
-  let nxtLo: number[] = [];
-  let nxtHi: number[] = [];
-  const iv: [number, number] = [0, 0];
+  let nxtLoHi: number[] = [];
+  let nxtLoLo: number[] = [];
+  let nxtHiHi: number[] = [];
+  let nxtHiLo: number[] = [];
+  const iv: [number, number, number, number] = [0, 0, 0, 0];
 
   for (let i = 0; i < m; i++) {
     const pi = p[i];
     const pi1 = p[i + 1];
     nxtJ.length = 0;
-    nxtLo.length = 0;
-    nxtHi.length = 0;
+    nxtLoHi.length = 0;
+    nxtLoLo.length = 0;
+    nxtHiHi.length = 0;
+    nxtHiLo.length = 0;
 
     const activeLen = curJ.length;
     let idx = 0;
     let hasBot = false;
-    let botLo = 0;
+    let botLoHi = 0;
+    let botLoLo = 0;
     let j = curJ[0];
 
     while (true) {
       let hasLeft = false;
-      let lLo = 0;
+      let lLoHi = 0;
+      let lLoLo = 0;
       if (idx < activeLen && curJ[idx] === j) {
         hasLeft = true;
-        lLo = curLo[idx];
+        lLoHi = curLoHi[idx];
+        lLoLo = curLoLo[idx];
         idx++;
       }
 
@@ -1158,35 +1495,50 @@ function propagateFreeSpace(
       const qj1 = q[(j + 1) % qMod];
 
       if (segmentFreeInterval(pi1, qj, qj1, tol, iv)) {
-        const r0 = iv[0];
-        const r1 = iv[1];
+        const r0Hi = iv[0];
+        const r0Lo = iv[1];
+        const r1Hi = iv[2];
+        const r1Lo = iv[3];
         if (hasBot) {
           nxtJ.push(j);
-          nxtLo.push(r0);
-          nxtHi.push(r1);
+          nxtLoHi.push(r0Hi);
+          nxtLoLo.push(r0Lo);
+          nxtHiHi.push(r1Hi);
+          nxtHiLo.push(r1Lo);
         } else {
-          const rLo = r0 > lLo ? r0 : lLo;
-          if (rLo < r1 && rLo < 1) {
+          const useR0 = ddLt(lLoHi, lLoLo, r0Hi, r0Lo);
+          const rLoHi = useR0 ? r0Hi : lLoHi;
+          const rLoLo = useR0 ? r0Lo : lLoLo;
+          if (ddLt(rLoHi, rLoLo, r1Hi, r1Lo)) {
             nxtJ.push(j);
-            nxtLo.push(rLo);
-            nxtHi.push(r1);
+            nxtLoHi.push(rLoHi);
+            nxtLoLo.push(rLoLo);
+            nxtHiHi.push(r1Hi);
+            nxtHiLo.push(r1Lo);
           }
         }
       }
 
-      const prevBotLo = botLo;
+      const prevBotLoHi = botLoHi;
+      const prevBotLoLo = botLoLo;
       hasBot = false;
       if (j < maxJ && segmentFreeInterval(qj1, pi, pi1, tol, iv)) {
-        const t0 = iv[0];
-        const t1 = iv[1];
+        const t0Hi = iv[0];
+        const t0Lo = iv[1];
+        const t1Hi = iv[2];
+        const t1Lo = iv[3];
         if (hasLeft) {
           hasBot = true;
-          botLo = t0;
+          botLoHi = t0Hi;
+          botLoLo = t0Lo;
         } else {
-          const tLo = t0 > prevBotLo ? t0 : prevBotLo;
-          if (tLo < t1 && tLo < 1) {
+          const useT0 = ddLt(prevBotLoHi, prevBotLoLo, t0Hi, t0Lo);
+          const tLoHi = useT0 ? t0Hi : prevBotLoHi;
+          const tLoLo = useT0 ? t0Lo : prevBotLoLo;
+          if (ddLt(tLoHi, tLoLo, t1Hi, t1Lo)) {
             hasBot = true;
-            botLo = tLo;
+            botLoHi = tLoHi;
+            botLoLo = tLoLo;
           }
         }
       }
@@ -1204,15 +1556,27 @@ function propagateFreeSpace(
     const tmpJ = curJ;
     curJ = nxtJ;
     nxtJ = tmpJ;
-    const tmpLo = curLo;
-    curLo = nxtLo;
-    nxtLo = tmpLo;
-    const tmpHi = curHi;
-    curHi = nxtHi;
-    nxtHi = tmpHi;
+    const tmpLoHi = curLoHi;
+    curLoHi = nxtLoHi;
+    nxtLoHi = tmpLoHi;
+    const tmpLoLo = curLoLo;
+    curLoLo = nxtLoLo;
+    nxtLoLo = tmpLoLo;
+    const tmpHiHi = curHiHi;
+    curHiHi = nxtHiHi;
+    nxtHiHi = tmpHiHi;
+    const tmpHiLo = curHiLo;
+    curHiLo = nxtHiLo;
+    nxtHiLo = tmpHiLo;
   }
 
-  return { j: curJ, lo: curLo, hi: curHi };
+  return {
+    j: curJ,
+    loHi: curLoHi,
+    loLo: curLoLo,
+    hiHi: curHiHi,
+    hiLo: curHiLo,
+  };
 }
 
 function canonicalizeOpenLine(line: Position[]): Position[] {
@@ -1289,17 +1653,24 @@ function frechetOpenOneDir(p: Position[], q: Position[], tol: number): boolean {
   }
 
   const initJ: number[] = [];
-  const initLo: number[] = [];
-  const initHi: number[] = [];
-  const iv: [number, number] = [0, 0];
+  const initLoHi: number[] = [];
+  const initLoLo: number[] = [];
+  const initHiHi: number[] = [];
+  const initHiLo: number[] = [];
+  const iv: [number, number, number, number] = [0, 0, 0, 0];
   for (let j = 0; j < n; j++) {
-    if (!segmentFreeInterval(p[0], q[j], q[j + 1], tol, iv) || !(iv[0] < 0)) {
+    if (
+      !segmentFreeInterval(p[0], q[j], q[j + 1], tol, iv) ||
+      iv[0] !== -Infinity
+    ) {
       break;
     }
     initJ.push(j);
-    initLo.push(iv[0]);
-    initHi.push(iv[1]);
-    if (!(iv[1] > 1)) break;
+    initLoHi.push(iv[0]);
+    initLoLo.push(iv[1]);
+    initHiHi.push(iv[2]);
+    initHiLo.push(iv[3]);
+    if (iv[2] !== Infinity) break;
   }
   if (initJ.length === 0) return false;
 
@@ -1310,12 +1681,14 @@ function frechetOpenOneDir(p: Position[], q: Position[], tol: number): boolean {
     n - 1,
     tol,
     initJ,
-    initLo,
-    initHi
+    initLoHi,
+    initLoLo,
+    initHiHi,
+    initHiLo
   );
   if (res === null) return false;
   const last = res.j.length - 1;
-  return res.j[last] === n - 1 && res.hi[last] > 1;
+  return res.j[last] === n - 1 && res.hiHi[last] === Infinity;
 }
 
 function frechetOpenLessThan(
@@ -1347,17 +1720,21 @@ function frechetClosedOneDir(
 ): boolean {
   const n = q.length - 1;
   const p0 = p[0];
-  const edgeLo = new Float64Array(n);
-  const edgeHi = new Float64Array(n);
+  const edgeLoHi = new Float64Array(n);
+  const edgeLoLo = new Float64Array(n);
+  const edgeHiHi = new Float64Array(n);
+  const edgeHiLo = new Float64Array(n);
   const edgeFree = new Uint8Array(n);
-  const iv: [number, number] = [0, 0];
+  const iv: [number, number, number, number] = [0, 0, 0, 0];
   let anyFree = false;
 
   for (let j = 0; j < n; j++) {
     if (segmentFreeInterval(p0, q[j], q[(j + 1) % n], tol, iv)) {
       edgeFree[j] = 1;
-      edgeLo[j] = iv[0];
-      edgeHi[j] = iv[1];
+      edgeLoHi[j] = iv[0];
+      edgeLoLo[j] = iv[1];
+      edgeHiHi[j] = iv[2];
+      edgeHiLo[j] = iv[3];
       anyFree = true;
     }
   }
@@ -1373,33 +1750,49 @@ function frechetClosedOneDir(
     while (
       rEnd + 1 < n &&
       edgeFree[rEnd + 1] &&
-      edgeHi[rEnd] > 1 &&
-      edgeLo[rEnd + 1] < 0
+      edgeHiHi[rEnd] === Infinity &&
+      edgeLoHi[rEnd + 1] === -Infinity
     ) {
       rEnd++;
     }
 
     let curStartJ = rStart;
-    let curStartLo = edgeLo[rStart];
+    let curStartLoHi = edgeLoHi[rStart];
+    let curStartLoLo = edgeLoLo[rStart];
     const maxJ = rEnd + n;
     const targetMinJ = rStart + n;
     const targetMaxJ = rEnd + n;
 
     while (true) {
       const initJ: number[] = [curStartJ];
-      const initLo: number[] = [curStartLo];
-      const initHi: number[] = [edgeHi[curStartJ]];
-      let prevHi = edgeHi[curStartJ];
-      for (let j = curStartJ + 1; j <= maxJ && prevHi > 1; j++) {
+      const initLoHi: number[] = [curStartLoHi];
+      const initLoLo: number[] = [curStartLoLo];
+      const initHiHi: number[] = [edgeHiHi[curStartJ]];
+      const initHiLo: number[] = [edgeHiLo[curStartJ]];
+      let prevHi = edgeHiHi[curStartJ];
+      for (let j = curStartJ + 1; j <= maxJ && prevHi === Infinity; j++) {
         const jm = j % n;
-        if (!edgeFree[jm] || !(edgeLo[jm] < 0)) break;
+        if (!edgeFree[jm] || edgeLoHi[jm] !== -Infinity) break;
         initJ.push(j);
-        initLo.push(edgeLo[jm]);
-        initHi.push(edgeHi[jm]);
-        prevHi = edgeHi[jm];
+        initLoHi.push(edgeLoHi[jm]);
+        initLoLo.push(edgeLoLo[jm]);
+        initHiHi.push(edgeHiHi[jm]);
+        initHiLo.push(edgeHiLo[jm]);
+        prevHi = edgeHiHi[jm];
       }
 
-      const res = propagateFreeSpace(p, q, n, maxJ, tol, initJ, initLo, initHi);
+      const res = propagateFreeSpace(
+        p,
+        q,
+        n,
+        maxJ,
+        tol,
+        initJ,
+        initLoHi,
+        initLoLo,
+        initHiHi,
+        initHiLo
+      );
       if (res === null) break;
 
       let foundIdx = -1;
@@ -1413,15 +1806,18 @@ function frechetClosedOneDir(
       if (foundIdx === -1) break;
 
       const nextStartJ = res.j[foundIdx] - n;
-      const nextStartLo = res.lo[foundIdx];
+      const nextStartLoHi = res.loHi[foundIdx];
+      const nextStartLoLo = res.loLo[foundIdx];
       if (
         nextStartJ < curStartJ ||
-        (nextStartJ === curStartJ && nextStartLo <= curStartLo)
+        (nextStartJ === curStartJ &&
+          ddLe(nextStartLoHi, nextStartLoLo, curStartLoHi, curStartLoLo))
       ) {
         return true;
       }
       curStartJ = nextStartJ;
-      curStartLo = nextStartLo;
+      curStartLoHi = nextStartLoHi;
+      curStartLoLo = nextStartLoLo;
     }
 
     rStart = rEnd + 1;
@@ -1470,7 +1866,7 @@ function comparePathForward(
   tol: number
 ): boolean {
   for (let i = 0; i < p1.length; i++) {
-    if (!coordsEqual(p1[i], p2[i], tol)) return false;
+    if (!curveVertexEqual(p1[i], p2[i], tol)) return false;
   }
   return true;
 }
@@ -1482,7 +1878,7 @@ function comparePathReverse(
 ): boolean {
   const last = p1.length - 1;
   for (let i = 0; i < p1.length; i++) {
-    if (!coordsEqual(p1[i], p2[last - i], tol)) return false;
+    if (!curveVertexEqual(p1[i], p2[last - i], tol)) return false;
   }
   return true;
 }
@@ -1495,14 +1891,14 @@ function compareRingsDirect(
   if (r1.length !== r2.length) return false;
   const m = r1.length - 1;
   if (m <= 0) {
-    return r1.length === 0 || coordsEqual(r1[0], r2[0], tol);
+    return r1.length === 0 || curveVertexEqual(r1[0], r2[0], tol);
   }
   for (let start = 0; start < m; start++) {
-    if (!coordsEqual(r1[0], r2[start], tol)) continue;
+    if (!curveVertexEqual(r1[0], r2[start], tol)) continue;
 
     let matchFwd = true;
     for (let i = 1; i < m; i++) {
-      if (!coordsEqual(r1[i], r2[(start + i) % m], tol)) {
+      if (!curveVertexEqual(r1[i], r2[(start + i) % m], tol)) {
         matchFwd = false;
         break;
       }
@@ -1511,7 +1907,7 @@ function compareRingsDirect(
 
     let matchRev = true;
     for (let i = 1; i < m; i++) {
-      if (!coordsEqual(r1[i], r2[(start - i + m) % m], tol)) {
+      if (!curveVertexEqual(r1[i], r2[(start - i + m) % m], tol)) {
         matchRev = false;
         break;
       }
@@ -1540,7 +1936,7 @@ function compareLineStringsDirect(
   const len = p1.length;
   if (len !== p2.length) return false;
   if (len === 0) return true;
-  if (len === 1) return coordsEqual(p1[0], p2[0], tol);
+  if (len === 1) return curveVertexEqual(p1[0], p2[0], tol);
 
   if (comparePathForward(p1, p2, tol) || comparePathReverse(p1, p2, tol)) {
     return true;
