@@ -3,8 +3,11 @@ import { distance } from "@turf/distance";
 import { flattenEach } from "@turf/meta";
 import {
   point,
+  azimuthToBearing,
   degreesToRadians,
   radiansToDegrees,
+  radiansToLength,
+  isObject,
   Coord,
   Units,
 } from "@turf/helpers";
@@ -75,14 +78,20 @@ function nearestPointOnLine<G extends LineString | MultiLineString>(
     /** @deprecated use `pointDistance` instead */
     dist: number;
     // deprecated properties END
-    [key: string]: any;
+    [key: string]: unknown;
   }
 > {
   if (!lines || !inputPoint) {
     throw new Error("lines and inputPoint are required arguments");
   }
+  if (!isObject(options)) {
+    throw new Error("options must be an object");
+  }
+  radiansToLength(0, options.units);
 
   const inputPos = getCoord(inputPoint);
+  assertPosition(inputPos);
+  validateLines(lines);
 
   let closestPt = point([Infinity, Infinity], {
     lineStringIndex: -1,
@@ -101,79 +110,92 @@ function nearestPointOnLine<G extends LineString | MultiLineString>(
 
   let totalDistance = 0.0;
   let lineDistance = 0.0;
+  let currentFeatureIndex = -1;
   let currentLineStringIndex = -1;
   flattenEach(
     lines,
-    function (line: any, _featureIndex: number, lineStringIndex: number) {
-      //reset lineDistance at each changed lineStringIndex
-      if (currentLineStringIndex !== lineStringIndex) {
+    function (line, featureIndex: number, lineStringIndex: number) {
+      if (
+        currentFeatureIndex !== featureIndex ||
+        currentLineStringIndex !== lineStringIndex
+      ) {
+        currentFeatureIndex = featureIndex;
         currentLineStringIndex = lineStringIndex;
         lineDistance = 0.0;
       }
 
-      const coords: any = getCoords(line);
+      const coords: Position[] = getCoords(line as Feature<LineString>);
 
       for (let i = 0; i < coords.length - 1; i++) {
-        //start - start of current line section
-        const start: Feature<Point, { dist: number }> = point(coords[i]);
-        const startPos = getCoord(start);
-
-        //stop - end of current line section
-        const stop: Feature<Point, { dist: number }> = point(coords[i + 1]);
-        const stopPos = getCoord(stop);
-
-        // segmentLength
-        const segmentLength = distance(start, stop, options);
+        const startPos = coords[i];
+        const stopPos = coords[i + 1];
+        const segmentLength = distance(startPos, stopPos, options);
         let intersectPos: Position;
         let wasEnd: boolean;
+        let isInterior = false;
+        let usedLocal = true;
 
-        // Short circuit if snap point is start or end position of the line
-        // Test the end position first for consistency in case they are
-        // coincident
+        // Short circuit if snap point matches an endpoint (end first for consistency)
         if (stopPos[0] === inputPos[0] && stopPos[1] === inputPos[1]) {
-          [intersectPos, wasEnd] = [stopPos, true];
+          [intersectPos, wasEnd] = [[...stopPos], true];
         } else if (startPos[0] === inputPos[0] && startPos[1] === inputPos[1]) {
-          [intersectPos, wasEnd] = [startPos, false];
+          [intersectPos, wasEnd] = [[...startPos], false];
         } else {
-          // Otherwise, find the nearest point the hard way.
-          [intersectPos, wasEnd] = nearestPointOnSegment(
+          [intersectPos, wasEnd, isInterior, usedLocal] = nearestPointOnSegment(
             startPos,
             stopPos,
             inputPos
           );
         }
 
-        const pointDistance = distance(inputPoint, intersectPos, options);
+        let pointDistance = distance(inputPos, intersectPos, options);
 
-        if (pointDistance < closestPt.properties.pointDistance) {
-          const segmentDistance = distance(start, intersectPos, options);
-          closestPt = point(intersectPos, {
-            lineStringIndex: lineStringIndex,
-            // Legacy behaviour where index progresses to next segment # if we
-            // went with the end point this iteration.
-            segmentIndex: wasEnd ? i + 1 : i,
-            totalDistance: totalDistance + segmentDistance,
-            lineDistance: lineDistance + segmentDistance,
-            segmentDistance: segmentDistance,
-            pointDistance: pointDistance,
-            // deprecated properties START
-            multiFeatureIndex: -1,
-            index: -1,
-            location: -1,
-            dist: Infinity,
-            // deprecated properties END
-          });
-          closestPt.properties = {
-            ...closestPt.properties,
-            multiFeatureIndex: closestPt.properties.lineStringIndex,
-            index: closestPt.properties.segmentIndex,
-            location: closestPt.properties.totalDistance,
-            dist: closestPt.properties.pointDistance,
-            // deprecated properties END
-          };
+        // Retry local ENU if the 3D fast path exceeded an endpoint before clamping
+        if (isInterior) {
+          const distA = distance(inputPos, startPos, options);
+          const distB = distance(inputPos, stopPos, options);
+          if (pointDistance > distA || pointDistance > distB) {
+            if (!usedLocal) {
+              [intersectPos, wasEnd, isInterior] = nearestPointOnSegmentLocal(
+                startPos,
+                stopPos,
+                inputPos
+              );
+              pointDistance = distance(inputPos, intersectPos, options);
+            }
+            if (
+              isInterior &&
+              (pointDistance > distA || pointDistance > distB)
+            ) {
+              const pickA = distA < distB;
+              intersectPos = pickA ? [...startPos] : [...stopPos];
+              wasEnd = !pickA;
+              pointDistance = pickA ? distA : distB;
+            }
+          }
         }
 
-        // update totalDistance and lineDistance
+        if (pointDistance < closestPt.properties.pointDistance) {
+          const segmentDistance = distance(startPos, intersectPos, options);
+          // Legacy behaviour: index advances when snapping to segment end
+          const segmentIndex = wasEnd ? i + 1 : i;
+          const totalDist = totalDistance + segmentDistance;
+          closestPt = point(intersectPos, {
+            lineStringIndex,
+            segmentIndex,
+            totalDistance: totalDist,
+            lineDistance: lineDistance + segmentDistance,
+            segmentDistance,
+            pointDistance,
+            // deprecated properties START
+            multiFeatureIndex: lineStringIndex,
+            index: segmentIndex,
+            location: totalDist,
+            dist: pointDistance,
+            // deprecated properties END
+          });
+        }
+
         totalDistance += segmentLength;
         lineDistance += segmentLength;
       }
@@ -183,28 +205,161 @@ function nearestPointOnLine<G extends LineString | MultiLineString>(
   return closestPt;
 }
 
-// A simple Vector3 type for cartesian operations.
+function assertPosition(pos: unknown): void {
+  if (!Array.isArray(pos) || pos.length < 2) {
+    throw new Error("coordinates must contain valid positions");
+  }
+  for (let i = 0; i < pos.length; i++) {
+    if (typeof pos[i] !== "number" || !Number.isFinite(pos[i])) {
+      throw new Error("coordinates must contain finite numbers");
+    }
+  }
+}
+
+function assertLineGeom(geom: unknown): void {
+  const obj = isObject(geom)
+    ? (geom as { type?: unknown; coordinates?: unknown })
+    : null;
+  const parts =
+    obj?.type === "LineString"
+      ? [obj.coordinates]
+      : obj?.type === "MultiLineString" &&
+          Array.isArray(obj.coordinates) &&
+          obj.coordinates.length > 0
+        ? obj.coordinates
+        : null;
+  if (!parts) {
+    throw new Error("lines must be a LineString or MultiLineString");
+  }
+  for (let p = 0; p < parts.length; p++) {
+    const part = parts[p];
+    if (!Array.isArray(part) || part.length < 2) {
+      throw new Error("LineString coordinates must have at least 2 positions");
+    }
+    for (let i = 0; i < part.length; i++) {
+      assertPosition(part[i]);
+    }
+  }
+}
+
+function validateLines(lines: unknown): void {
+  const obj = isObject(lines)
+    ? (lines as { type?: unknown; geometry?: unknown; features?: unknown })
+    : null;
+  if (obj?.type === "Feature") {
+    assertLineGeom(obj.geometry);
+  } else if (obj?.type === "FeatureCollection") {
+    if (!Array.isArray(obj.features) || obj.features.length === 0) {
+      throw new Error("FeatureCollection must have at least one feature");
+    }
+    for (let i = 0; i < obj.features.length; i++) {
+      const f = obj.features[i];
+      if (!isObject(f) || (f as { type?: unknown }).type !== "Feature") {
+        throw new Error("lines must be a LineString or MultiLineString");
+      }
+      assertLineGeom((f as { geometry?: unknown }).geometry);
+    }
+  } else {
+    assertLineGeom(lines);
+  }
+}
+
+// Wrap longitude in degrees into [-180, 180], normalizing -0 to 0.
+function wrapLonDeg(lon: number): number {
+  const r = azimuthToBearing(lon);
+  return r === 0 ? 0 : r;
+}
+
+// Cancellation-free signed shortest longitude delta in [-180, 180].
+function wrapLonDeltaDeg(lon1: number, lon2: number): number {
+  const raw = lon2 - lon1;
+  let r: number;
+  if (raw >= -180 && raw <= 180) {
+    r = raw;
+  } else if (lon1 >= -180 && lon1 < 0 && lon2 > 0 && lon2 <= 180) {
+    r = lon2 - 180 - (lon1 + 180);
+  } else if (lon2 >= -180 && lon2 < 0 && lon1 > 0 && lon1 <= 180) {
+    r = lon2 + 180 - (lon1 - 180);
+  } else {
+    r = azimuthToBearing(
+      Number.isFinite(raw) ? raw : (lon2 % 360) - (lon1 % 360)
+    );
+  }
+  return r === 0 ? 0 : r;
+}
+
+// Exact sin/cos in degrees at quadrant boundaries (0, +-90, +-180) with
+// colatitude/supplement folding so near-polar and near-antipodal deltas stay accurate.
+function sinCosDeg(deg: number): [number, number] {
+  const r = azimuthToBearing(deg);
+  const absR = Math.abs(r);
+  if (absR === 0) return [0, 1];
+  if (absR === 90) return [r > 0 ? 1 : -1, 0];
+  if (absR === 180) return [0, -1];
+  if (absR <= 45) {
+    const rad = degreesToRadians(r);
+    return [Math.sin(rad), Math.cos(rad)];
+  }
+  if (absR <= 135) {
+    const rad = degreesToRadians(90 - absR);
+    return [r > 0 ? Math.cos(rad) : -Math.cos(rad), Math.sin(rad)];
+  }
+  const rad = degreesToRadians(180 - absR);
+  return [r > 0 ? Math.sin(rad) : -Math.sin(rad), -Math.cos(rad)];
+}
+
 type Vector = [number, number, number];
 
-function dot(v1: Vector, v2: Vector): number {
-  const [v1x, v1y, v1z] = v1;
-  const [v2x, v2y, v2z] = v2;
-  return v1x * v2x + v1y * v2y + v1z * v2z;
+// Orthonormal East-North-Up coordinates of target at origin using half-angle
+// identities to avoid cancellation for coincident or antipodal points.
+function toLocalENU(
+  origin: Position,
+  sinLat1: number,
+  cosLat1: number,
+  target: Position
+): Vector {
+  const lat1 = origin[1];
+  const lat2 = target[1];
+  const [sinLat2, cosLat2] = sinCosDeg(lat2);
+  const dLon = wrapLonDeltaDeg(origin[0], target[0]);
+  const [sinDLon, cosDLon] = sinCosDeg(dLon);
+  const e = cosLat2 * sinDLon;
+  const u = sinLat1 * sinLat2 + cosLat1 * cosLat2 * cosDLon;
+  if (cosLat1 === 0) return [e, -sinLat1 * cosLat2 * cosDLon, u];
+  if (cosLat2 === 0) return [0, sinLat2 * cosLat1, u];
+  const absDLon = Math.abs(dLon);
+  if (absDLon <= 90) {
+    const raw = lat2 - lat1;
+    const [sinDLat] = sinCosDeg(
+      Number.isFinite(raw) ? raw : (lat2 % 360) - (lat1 % 360)
+    );
+    const [sh] = sinCosDeg(dLon * 0.5);
+    return [e, sinDLat + 2 * cosLat2 * sinLat1 * sh * sh, u];
+  }
+  const sumLat =
+    lat1 > 45 && lat1 <= 135 && lat2 > 45 && lat2 <= 135
+      ? 90 - lat1 + (90 - lat2)
+      : lat1 < -45 && lat1 >= -135 && lat2 < -45 && lat2 >= -135
+        ? -(90 + lat1 + (90 + lat2))
+        : Number.isFinite(lat1 + lat2)
+          ? lat1 + lat2
+          : (lat1 % 360) + (lat2 % 360);
+  const [sh] = sinCosDeg((180 - absDLon) * 0.5);
+  return [e, sinCosDeg(sumLat)[0] - 2 * cosLat2 * sinLat1 * sh * sh, u];
 }
 
-// https://en.wikipedia.org/wiki/Cross_product
-function cross(v1: Vector, v2: Vector): Vector {
-  const [v1x, v1y, v1z] = v1;
-  const [v2x, v2y, v2z] = v2;
-  return [v1y * v2z - v1z * v2y, v1z * v2x - v1x * v2z, v1x * v2y - v1y * v2x];
-}
+const dot = (a: Vector, b: Vector): number =>
+  a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
-function magnitude(v: Vector): number {
-  return Math.sqrt(Math.pow(v[0], 2) + Math.pow(v[1], 2) + Math.pow(v[2], 2));
-}
+const cross = (a: Vector, b: Vector): Vector => [
+  a[1] * b[2] - a[2] * b[1],
+  a[2] * b[0] - a[0] * b[2],
+  a[0] * b[1] - a[1] * b[0],
+];
 
+// Euclidean normalization for pre-guarded well-conditioned vectors (0-ULP legacy rounding).
 function normalize(v: Vector): Vector {
-  const mag = magnitude(v);
+  const mag = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
   return [v[0] / mag, v[1] / mag, v[2] / mag];
 }
 
@@ -218,105 +373,134 @@ function lngLatToVector(a: Position): Vector {
   ];
 }
 
-function vectorToLngLat(v: Vector): Position {
-  const [x, y, z] = v;
-  // Clamp the z-value to ensure that is inside the [-1, 1] domain as required
-  // by asin. Note therefore that this function should only be applied to unit
-  // vectors so z > 1 should not exist
-  const zClamp = Math.min(Math.max(z, -1), 1);
-  const lat = radiansToDegrees(Math.asin(zClamp));
-  const lng = radiansToDegrees(Math.atan2(y, x));
-
-  return [lng, lat];
+function vectorToLngLat([x, y, z]: Vector): Position {
+  return [
+    radiansToDegrees(Math.atan2(y, x)),
+    radiansToDegrees(Math.asin(Math.min(Math.max(z, -1), 1))),
+  ];
 }
 
-function nearestPointOnSegment(
-  posA: Position, // start point of segment to measure to
-  posB: Position, // end point of segment to measure to
-  posC: Position // point to measure from
-): [Position, boolean] {
-  // Based heavily on this article on finding cross track distance to an arc:
-  // https://gis.stackexchange.com/questions/209540/projecting-cross-track-distance-on-great-circle
+// Cancellation-free local ENU spherical arc projection for short, polar,
+// near-antipodal, or double-cancelled segments.
+function nearestPointOnSegmentLocal(
+  posA: Position,
+  posB: Position,
+  posC: Position
+): [Position, boolean, boolean] {
+  const [sinLatA, cosLatA] = sinCosDeg(posA[1]);
+  const [bE, bN, bU] = toLocalENU(posA, sinLatA, cosLatA, posB);
+  const segNorm = Math.hypot(bE, bN);
+  if (segNorm === 0) {
+    // Coincident -> endpoint B; antipodal -> input point C (per JSDoc).
+    return bU > 0 ? [[...posB], true, false] : [[...posC], false, false];
+  }
 
-  // Convert spherical (lng, lat) to cartesian vector coords (x, y, z)
-  // In the below https://tikz.net/spherical_1/ we convert lng (𝜙) and lat (𝜃)
-  // into vectors with x, y, and z components with a length (r) of 1.
-  const A = lngLatToVector(posA); // the vector from 0,0,0 to posA
-  const B = lngLatToVector(posB); // ... to posB
-  const C = lngLatToVector(posC); // ... to posC
+  const tE = bE / segNorm;
+  const tN = bN / segNorm;
+  const theta = Math.atan2(segNorm, bU);
+  const [cE, cN, cU] = toLocalENU(posA, sinLatA, cosLatA, posC);
 
-  // The axis (normal vector) of the great circle plane containing the line segment
-  const segmentAxis = cross(A, B);
+  const pT = cE * tE + cN * tN || 0;
+  const pU = cU || 0;
+  const pNorm = Math.hypot(pT, pU);
+  if (pNorm === 0) return [[...posB], true, false];
 
-  // Two degenerate cases exist for the segment axis cross product. The first is
-  // when vectors are aligned (within the bounds of floating point tolerance).
-  // The second is where vectors are antipodal (again within the bounds of
-  // tolerance. Both cases produce a [0, 0, 0] cross product which invalidates
-  // the rest of the algorithm, but each case must be handled separately:
-  // - The aligned case indicates coincidence of A and B. therefore this can be
-  //   an early return assuming the closest point is the end (for consistency).
-  // - The antipodal case is truly degenerate - an infinte number of great
-  //   circles are possible and one will always pass through C. However, given
-  //   that this case is both highly unlikely to occur in practice and that is
-  //   will usually be logically sound to return that the point is on the
-  //   segment, we choose to return the provided point.
-  if (segmentAxis[0] === 0 && segmentAxis[1] === 0 && segmentAxis[2] === 0) {
-    if (dot(A, B) > 0) {
-      return [[...posB], true];
-    } else {
-      return [[...posC], false];
+  const alpha = Math.atan2(pT, pU);
+  if (alpha === 0) return [[...posA], false, false];
+  if (alpha === theta) return [[...posB], true, false];
+  if (alpha > 0 && alpha < theta) {
+    if (cE * -tN + cN * tE === 0) {
+      return [[wrapLonDeg(posC[0]), posC[1] || 0], false, false];
     }
+    const sinAlpha = pT / pNorm;
+    const cosAlpha = pU / pNorm;
+    const u = cosLatA * cosAlpha - sinLatA * sinAlpha * tN;
+    const v = sinAlpha * tE;
+    const r = Math.hypot(v, u);
+    const z = sinLatA * cosAlpha + cosLatA * sinAlpha * tN;
+    let lat: number;
+    if (
+      sinAlpha < 0.01 &&
+      cosAlpha > 0.1 &&
+      u > 0.1 &&
+      Math.abs(posA[1]) < 89
+    ) {
+      const rMinusU = (v * v) / (r + u);
+      const dLatRad = Math.atan2(
+        sinAlpha * tN - rMinusU * sinLatA,
+        cosAlpha + rMinusU * cosLatA
+      );
+      lat = posA[1] + radiansToDegrees(dLatRad);
+    } else if (z > r) {
+      lat = 90 - radiansToDegrees(Math.atan2(r, z));
+    } else if (-z > r) {
+      lat = -90 + radiansToDegrees(Math.atan2(r, -z));
+    } else {
+      lat = radiansToDegrees(Math.atan2(z, r));
+    }
+    const baseLon = Math.abs(posA[0]) > 360 ? wrapLonDeg(posA[0]) : posA[0];
+    const lon = wrapLonDeg(baseLon + radiansToDegrees(Math.atan2(v, u)));
+    return [[lon, lat || 0], false, true];
   }
 
-  // The axis of the great circle passing through the segment's axis and the
-  // target point
+  if (alpha < 0 && (pU >= 0 || Math.atan2(-pT, -pU) > theta * 0.5)) {
+    return [[...posA], false, false];
+  }
+  return [[...posB], true, false];
+}
+
+// Returns [snappedPosition, wasEnd, isInterior, usedLocal].
+function nearestPointOnSegment(
+  posA: Position,
+  posB: Position,
+  posC: Position
+): [Position, boolean, boolean, boolean] {
+  if (
+    Math.abs(posA[1]) > 89.9 ||
+    Math.abs(posB[1]) > 89.9 ||
+    Math.abs(posC[1]) > 89.9 ||
+    Math.abs(posA[0]) > 1e150 ||
+    Math.abs(posB[0]) > 1e150 ||
+    Math.abs(posC[0]) > 1e150
+  ) {
+    return [...nearestPointOnSegmentLocal(posA, posB, posC), true];
+  }
+
+  // Fast 3D path preserves 0-ULP snapshots for well-conditioned segments while
+  // delegating short, near-antipodal, and double-cancelled cases to local ENU.
+  const A = lngLatToVector(posA);
+  const B = lngLatToVector(posB);
+  const C = lngLatToVector(posC);
+  const segmentAxis = cross(A, B);
+  const segMag = Math.hypot(segmentAxis[0], segmentAxis[1], segmentAxis[2]);
+  const abDot = dot(A, B);
+
+  if (segMag < 2e-6 || (abDot < 0 && segMag < 2e-3)) {
+    return [...nearestPointOnSegmentLocal(posA, posB, posC), true];
+  }
+
   const targetAxis = cross(segmentAxis, C);
-
-  // This cross product also has a degenerate case where the segment axis is
-  // coincident with or antipodal to the target point. In this case the point
-  // is equidistant to the entire segment. For consistency, we early return the
-  // endpoint as the matching point.
-  if (targetAxis[0] === 0 && targetAxis[1] === 0 && targetAxis[2] === 0) {
-    return [[...posB], true];
+  const targetMag = Math.hypot(targetAxis[0], targetAxis[1], targetAxis[2]);
+  if (targetMag < 2e-6 || (targetMag < 1e-5 && targetMag < 0.99 * segMag)) {
+    return [...nearestPointOnSegmentLocal(posA, posB, posC), true];
   }
 
-  // The line of intersection between the two great circle planes
-  const intersectionAxis = cross(targetAxis, segmentAxis);
-
-  // Vectors to the two points these great circles intersect are the normalized
-  // intersection and its antipodes
-  const I1 = normalize(intersectionAxis);
+  const I1 = normalize(cross(targetAxis, segmentAxis));
   const I2: Vector = [-I1[0], -I1[1], -I1[2]];
-
-  // Figure out which is the closest intersection to this segment of the great circle
-  // Note that for points on a unit sphere, the dot product represents the
-  // cosine of the angle between the two vectors which monotonically increases
-  // the closer the two points are together and therefore determines proximity
   const I = dot(C, I1) > dot(C, I2) ? I1 : I2;
-
-  // I is the closest intersection to the segment, though might not actually be
-  // ON the segment. To test whether the closest intersection lies on the arc or
-  // not, we do a cross product comparison to check rotation around the unit
-  // circle defined by the great circle plane.
-  const segmentAxisNorm = normalize(segmentAxis);
-  const cmpAI = dot(cross(A, I), segmentAxisNorm);
-  const cmpIB = dot(cross(I, B), segmentAxisNorm);
-
-  // When both comparisons are positive, the rotation from A to I to B is in the
-  // same direction, implying that I lies between A and B
-  if (cmpAI >= 0 && cmpIB >= 0) {
-    return [vectorToLngLat(I), false];
+  const axisNorm = normalize(segmentAxis);
+  if (dot(cross(A, I), axisNorm) >= 0 && dot(cross(I, B), axisNorm) >= 0) {
+    return [vectorToLngLat(I), false, true, false];
   }
 
-  // Finally process the case where the intersection is not on the segment,
-  // using the dot product with the original point to find the closest endpoint
-  if (dot(A, C) > dot(B, C)) {
-    // Clone position when returning as it is reasonable to not expect structural
-    // sharing on the returned Position in all return cases
-    return [[...posA], false];
-  } else {
-    return [[...posB], true];
+  const acDot = dot(A, C);
+  const bcDot = dot(B, C);
+  if (acDot === bcDot) {
+    return [...nearestPointOnSegmentLocal(posA, posB, posC), true];
   }
+  return acDot > bcDot
+    ? [[...posA], false, false, false]
+    : [[...posB], true, false, false];
 }
 
 export { nearestPointOnLine };

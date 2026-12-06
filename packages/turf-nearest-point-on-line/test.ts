@@ -15,6 +15,8 @@ import {
   featureCollection,
   round,
   degreesToRadians,
+  radiansToDegrees,
+  earthRadius,
 } from "@turf/helpers";
 import { nearestPointOnLine } from "./index.js";
 
@@ -658,6 +660,689 @@ test("turf-nearest-point-on-line -- issue 2939 nearestPointOnSegment handles tin
     nearest.geometry.coordinates,
     [35.00010251998902, 32.00010141921075],
     "nearest point should be the end point of the line string"
+  );
+
+  t.end();
+});
+
+test("turf-nearest-point-on-line -- NPOL-1 short and 1-ULP segments do not cancel onto equator", (t) => {
+  // Upward 1-ULP cancellation (previously snapped to [10.5, 0], 1,367.7 km off)
+  const tiny = lineString([
+    [10.5, 12.3],
+    [10.500000000000002, 12.3],
+  ]);
+  const nearPt = [10.5, 12.30001];
+  const rTiny = nearestPointOnLine(tiny, nearPt, { units: "meters" });
+  const tinySegLen = distance([10.5, 12.3], [10.500000000000002, 12.3], {
+    units: "meters",
+  });
+  const tinyMinEnd = Math.min(
+    distance(nearPt, [10.5, 12.3], { units: "meters" }),
+    distance(nearPt, [10.500000000000002, 12.3], { units: "meters" })
+  );
+  t.equal(rTiny.geometry.coordinates[1], 12.3, "1-ULP snapped lat stays 12.3");
+  t.true(
+    rTiny.properties.pointDistance <= tinyMinEnd,
+    "1-ULP pointDistance <= min endpoint distance"
+  );
+  t.true(
+    Math.abs(rTiny.properties.pointDistance - tinyMinEnd) < 1e-6,
+    "1-ULP pointDistance matches true ~1.112 m"
+  );
+  t.true(
+    rTiny.properties.segmentDistance <= tinySegLen + 1e-12,
+    "1-ULP segmentDistance within segment length"
+  );
+
+  // High-latitude 1-ULP segment
+  const tinyHi = lineString([
+    [10.5, 75.0],
+    [10.500000000000002, 75.0],
+  ]);
+  const hiPt = [10.5, 75.00001];
+  const rHi = nearestPointOnLine(tinyHi, hiPt, { units: "meters" });
+  const hiMinEnd = Math.min(
+    distance(hiPt, [10.5, 75.0], { units: "meters" }),
+    distance(hiPt, [10.500000000000002, 75.0], { units: "meters" })
+  );
+  t.equal(rHi.geometry.coordinates[1], 75.0, "high-lat 1-ULP lat stays 75.0");
+  t.true(
+    rHi.properties.pointDistance <= hiMinEnd &&
+      Math.abs(rHi.properties.pointDistance - hiMinEnd) < 1e-6,
+    "high-lat 1-ULP distance accurate"
+  );
+
+  // Downward collapse on multi-segment road (previously reported 0 km at equator)
+  const road = lineString([
+    [10.4, 12.3],
+    [10.5, 12.3],
+    [10.500000000000002, 12.3],
+    [10.6, 12.3],
+  ]);
+  const eqPt = point([10.5, 0]);
+  const rRoad = nearestPointOnLine(road, eqPt, { units: "kilometers" });
+  const trueRoadDist = distance(eqPt, [10.5, 12.3], { units: "kilometers" });
+  t.equal(rRoad.geometry.coordinates[1], 12.3, "road snapped lat stays 12.3");
+  t.true(
+    Math.abs(rRoad.properties.pointDistance - trueRoadDist) < 1e-6,
+    "road distance matches ~1,367.70 km instead of collapsing to 0"
+  );
+
+  // Realistic GeoJSON precision-7 (1e-7), 1 mm (1e-8), and 0.1 mm (1e-9) segments
+  const shortCases: Array<{
+    label: string;
+    a: [number, number];
+    b: [number, number];
+    pt: [number, number];
+  }> = [
+    {
+      label: "1e-7 deg (~7.8 mm)",
+      a: [131.123, 45.456],
+      b: [131.123 + 1e-7, 45.456],
+      pt: [131.123, 45.457],
+    },
+    {
+      label: "1e-8 deg (~1.0 mm)",
+      a: [40.123, 25.456],
+      b: [40.123 + 1e-8, 25.456],
+      pt: [40.123, 25.457],
+    },
+    {
+      label: "1e-9 deg (~0.1 mm)",
+      a: [53.123, 20.456],
+      b: [53.123 + 1e-9, 20.456],
+      pt: [53.123, 20.457],
+    },
+  ];
+  for (const { label, a, b, pt } of shortCases) {
+    const res = nearestPointOnLine(lineString([a, b]), pt, { units: "meters" });
+    const sp = res.geometry.coordinates;
+    const segLen = distance(a, b, { units: "meters" });
+    const dA = distance(sp, a, { units: "meters" });
+    const dB = distance(sp, b, { units: "meters" });
+    const minEnd = Math.min(
+      distance(pt, a, { units: "meters" }),
+      distance(pt, b, { units: "meters" })
+    );
+    t.true(
+      Math.max(dA, dB) <= segLen + 1e-9,
+      `${label}: snapped point stays on segment`
+    );
+    t.true(
+      res.properties.pointDistance <= minEnd &&
+        res.properties.pointDistance >= minEnd - segLen - 1e-9,
+      `${label}: pointDistance satisfies triangle inequality`
+    );
+  }
+
+  // Endpoint choice behind tiny segment (dot(A, C) cancellation)
+  const behindTiny = nearestPointOnLine(
+    lineString([
+      [0, 0],
+      [1e-12, 0],
+    ]),
+    [-1e-12, 0]
+  );
+  t.deepEqual(
+    behindTiny.geometry.coordinates,
+    [0, 0],
+    "point behind tiny segment snaps to start endpoint"
+  );
+  t.equal(behindTiny.properties.segmentIndex, 0, "behind tiny segmentIndex 0");
+
+  // Short segment crossing antimeridian
+  const amRes = nearestPointOnLine(
+    lineString([
+      [179.9999999, 12.3],
+      [-179.9999999, 12.3],
+    ]),
+    [180, 12.301],
+    { units: "meters" }
+  );
+  const amExpected = distance([180, 12.301], [180, 12.3], { units: "meters" });
+  t.true(
+    Math.abs(amRes.properties.pointDistance - amExpected) < 1e-4,
+    "short antimeridian segment preserves distance"
+  );
+
+  // Near-antipodal segment retains finite accurate projection
+  const nearAnti = nearestPointOnLine(
+    lineString([
+      [10, 20],
+      [-170 + 1e-14, -20],
+    ]),
+    [50, 40]
+  );
+  const nearAntiMinEnd = Math.min(
+    distance([50, 40], [10, 20]),
+    distance([50, 40], [-170 + 1e-14, -20])
+  );
+  t.true(
+    Number.isFinite(nearAnti.properties.pointDistance) &&
+      nearAnti.properties.pointDistance <= nearAntiMinEnd,
+    "near-antipodal segment stays bounded by endpoints"
+  );
+
+  t.end();
+});
+
+test("turf-nearest-point-on-line -- NPOL-2 exact antipodal segments return inputPoint at distance 0", (t) => {
+  const cases: Array<{
+    label: string;
+    coords: [[number, number], [number, number]];
+    pt: [number, number];
+  }> = [
+    {
+      label: "equator 0 to 180",
+      coords: [
+        [0, 0],
+        [180, 0],
+      ],
+      pt: [90, 45],
+    },
+    {
+      label: "equator 0 to -180",
+      coords: [
+        [0, 0],
+        [-180, 0],
+      ],
+      pt: [90, 45],
+    },
+    {
+      label: "oblique 10,20 to -170,-20",
+      coords: [
+        [10, 20],
+        [-170, -20],
+      ],
+      pt: [50, 40],
+    },
+    {
+      label: "pole to pole",
+      coords: [
+        [0, 90],
+        [0, -90],
+      ],
+      pt: [123, 0],
+    },
+    {
+      label: "wrapped antipode 10,20 to 190,-20",
+      coords: [
+        [10, 20],
+        [190, -20],
+      ],
+      pt: [50, 40],
+    },
+  ];
+
+  for (const { label, coords, pt } of cases) {
+    const res = nearestPointOnLine(lineString(coords), pt);
+    t.deepEqual(res.geometry.coordinates, pt, `${label}: returns inputPoint`);
+    t.notEqual(
+      res.geometry.coordinates,
+      pt,
+      `${label}: clones inputPoint position`
+    );
+    t.equal(res.properties.pointDistance, 0, `${label}: pointDistance is 0`);
+    t.equal(res.properties.dist, 0, `${label}: deprecated dist is 0`);
+  }
+
+  t.end();
+});
+
+test("turf-nearest-point-on-line -- NPOL-3 polar exactness and subnormal underflow safety", (t) => {
+  // Same-pole degenerate segments must snap to endpoint, not phantom interior
+  const northDup = nearestPointOnLine(
+    lineString([
+      [0, 90],
+      [180, 90],
+    ]),
+    [90, 0]
+  );
+  t.deepEqual(
+    northDup.geometry.coordinates,
+    [180, 90],
+    "same North Pole segment returns endpoint"
+  );
+  t.equal(northDup.properties.segmentIndex, 1, "North Pole segmentIndex 1");
+
+  const southDup = nearestPointOnLine(
+    lineString([
+      [0, -90],
+      [180, -90],
+    ]),
+    [45, 0]
+  );
+  t.deepEqual(
+    southDup.geometry.coordinates,
+    [180, -90],
+    "same South Pole segment returns endpoint"
+  );
+  t.equal(southDup.properties.segmentIndex, 1, "South Pole segmentIndex 1");
+
+  // North Pole query is equidistant to equatorial segment regardless of pole longitude
+  const eqLine = lineString([
+    [0, 0],
+    [10, 0],
+  ]);
+  const poleSnap1 = nearestPointOnLine(eqLine, [5, 90]);
+  const poleSnap2 = nearestPointOnLine(eqLine, [123, 90]);
+  t.deepEqual(
+    poleSnap1.geometry.coordinates,
+    [10, 0],
+    "North Pole query hits equidistant endpoint guard"
+  );
+  t.deepEqual(
+    poleSnap2.geometry.coordinates,
+    [10, 0],
+    "North Pole query independent of pole longitude"
+  );
+  t.equal(poleSnap1.properties.segmentIndex, 1, "equidistant segmentIndex 1");
+
+  // Underflow immunity for tiny segments down to 1e-300 deg
+  for (const eps of [1e-80, 1e-100, 1e-150, 1e-200, 1e-300]) {
+    const res = nearestPointOnLine(
+      lineString([
+        [0, 0],
+        [eps, 0],
+      ]),
+      point([0.5 * eps, 1])
+    );
+    t.true(
+      Number.isFinite(res.properties.pointDistance),
+      `eps=${eps}: finite pointDistance`
+    );
+    t.equal(
+      res.properties.segmentIndex,
+      0,
+      `eps=${eps}: stays interior segmentIndex 0`
+    );
+    t.true(
+      Math.abs(res.geometry.coordinates[0] - 0.5 * eps) <= 1e-12 * eps,
+      `eps=${eps}: snaps to midpoint`
+    );
+  }
+
+  // Subnormal Number.MIN_VALUE and huge finite longitudes stay finite
+  const subRes = nearestPointOnLine(
+    lineString([
+      [0, 0],
+      [Number.MIN_VALUE, 0],
+    ]),
+    point([0, 1])
+  );
+  t.true(
+    Number.isFinite(subRes.properties.pointDistance),
+    "Number.MIN_VALUE stays finite"
+  );
+
+  const hugeRes = nearestPointOnLine(
+    lineString([
+      [-1e308, 0],
+      [1e308, 0],
+    ]),
+    point([0, 1])
+  );
+  t.true(
+    Number.isFinite(hugeRes.properties.pointDistance),
+    "huge finite longitudes stay finite"
+  );
+
+  t.end();
+});
+
+test("turf-nearest-point-on-line -- NPOL-4 input validation and FeatureCollection lineDistance reset", (t) => {
+  type LinesArg = Parameters<typeof nearestPointOnLine>[0];
+  type PtArg = Parameters<typeof nearestPointOnLine>[1];
+  type OptArg = Parameters<typeof nearestPointOnLine>[2];
+
+  const validLine = lineString([
+    [0, 0],
+    [1, 0],
+  ]);
+
+  // Empty, 1-vertex, and non-line geometries must throw (never return [Infinity, Infinity])
+  t.throws(
+    () =>
+      nearestPointOnLine(
+        { type: "LineString", coordinates: [] } as unknown as LinesArg,
+        [0, 0]
+      ),
+    "empty LineString throws"
+  );
+  t.throws(
+    () =>
+      nearestPointOnLine(
+        { type: "LineString", coordinates: [[0, 0]] } as unknown as LinesArg,
+        [0, 0]
+      ),
+    "1-vertex LineString throws"
+  );
+  t.throws(
+    () =>
+      nearestPointOnLine(
+        { type: "MultiLineString", coordinates: [] } as unknown as LinesArg,
+        [0, 0]
+      ),
+    "empty MultiLineString throws"
+  );
+  t.throws(
+    () =>
+      nearestPointOnLine(
+        {
+          type: "MultiLineString",
+          coordinates: [
+            [
+              [0, 0],
+              [1, 0],
+            ],
+            [[5, 5]],
+          ],
+        } as unknown as LinesArg,
+        [0, 0]
+      ),
+    "MultiLineString with 1-vertex member throws"
+  );
+  t.throws(
+    () =>
+      nearestPointOnLine(
+        {
+          type: "Feature",
+          properties: {},
+          geometry: null,
+        } as unknown as LinesArg,
+        [0, 0]
+      ),
+    "Feature with null geometry throws"
+  );
+  t.throws(
+    () =>
+      nearestPointOnLine(
+        {
+          type: "Polygon",
+          coordinates: [
+            [
+              [0, 0],
+              [1, 0],
+              [1, 1],
+              [0, 0],
+            ],
+          ],
+        } as unknown as LinesArg,
+        [0.5, 0.5]
+      ),
+    "Polygon geometry throws"
+  );
+  t.throws(
+    () => nearestPointOnLine(point([0, 0]) as unknown as LinesArg, [0, 0]),
+    "Point feature throws"
+  );
+  t.throws(
+    () =>
+      nearestPointOnLine(featureCollection([]) as unknown as LinesArg, [0, 0]),
+    "empty FeatureCollection throws"
+  );
+  t.throws(
+    () =>
+      nearestPointOnLine(
+        featureCollection([validLine, point([0, 0])]) as unknown as LinesArg,
+        [0, 0]
+      ),
+    "FeatureCollection with non-line feature throws"
+  );
+
+  // Non-finite and non-numeric coordinates in inputPoint and lines must throw
+  for (const badCoord of [
+    [NaN, 0],
+    [0, NaN],
+    [Infinity, 0],
+    [0, -Infinity],
+    ["1", 0],
+    [0, null],
+  ]) {
+    t.throws(
+      () => nearestPointOnLine(validLine, badCoord as unknown as PtArg),
+      `invalid inputPoint ${JSON.stringify(badCoord)} throws`
+    );
+    t.throws(
+      () =>
+        nearestPointOnLine(
+          {
+            type: "LineString",
+            coordinates: [[0, 0], badCoord, [2, 0], [3, 0]],
+          } as unknown as LinesArg,
+          [2.5, 0]
+        ),
+      `invalid line coord ${JSON.stringify(badCoord)} throws`
+    );
+  }
+
+  // Invalid options and units must throw even on a 1-vertex line
+  for (const badOpt of [
+    null,
+    [],
+    "meters",
+    123,
+    { units: "bogus" },
+    { units: "" },
+    { units: null },
+    { units: "__proto__" },
+  ]) {
+    t.throws(
+      () =>
+        nearestPointOnLine(validLine, [0.5, 0], badOpt as unknown as OptArg),
+      `invalid options ${JSON.stringify(badOpt)} throws`
+    );
+    t.throws(
+      () =>
+        nearestPointOnLine(
+          { type: "LineString", coordinates: [[0, 0]] } as unknown as LinesArg,
+          [0, 0],
+          badOpt as unknown as OptArg
+        ),
+      `invalid options ${JSON.stringify(badOpt)} throws on 1-vertex line`
+    );
+  }
+
+  // FeatureCollection of LineStrings resets lineDistance per feature
+  const fc = featureCollection([
+    lineString([
+      [0, 0],
+      [1, 0],
+    ]),
+    lineString([
+      [5, 0],
+      [6, 0],
+    ]),
+  ]);
+  const fcRes = nearestPointOnLine(fc as unknown as LinesArg, [5.5, 0]);
+  const seg1Len = distance([0, 0], [1, 0]);
+  const halfSeg2 = distance([5, 0], [5.5, 0]);
+  t.true(
+    Math.abs(fcRes.properties.lineDistance - halfSeg2) < 1e-9,
+    "FeatureCollection resets lineDistance for second feature"
+  );
+  t.true(
+    Math.abs(fcRes.properties.totalDistance - (seg1Len + halfSeg2)) < 1e-9,
+    "FeatureCollection accumulates totalDistance across features"
+  );
+
+  t.end();
+});
+
+test("turf-nearest-point-on-line -- NPOL-R1/R2 hybrid 3D threshold and retry-before-clamp", (t) => {
+  const destFromPoint = (
+    lon0: number,
+    lat0: number,
+    azDeg: number,
+    distRad: number
+  ): [number, number] => {
+    const lat1 = degreesToRadians(lat0);
+    const az = degreesToRadians(azDeg);
+    const s1 = Math.sin(lat1);
+    const c1 = Math.cos(lat1);
+    const sd = Math.sin(distRad);
+    const cd = Math.cos(distRad);
+    const sa = Math.sin(az);
+    const ca = Math.cos(az);
+    const z = s1 * cd + c1 * sd * ca;
+    const u = c1 * cd - s1 * sd * ca;
+    const v = sd * sa;
+    const r = Math.hypot(v, u);
+    let lat2: number;
+    if (
+      Math.abs(distRad) < 0.01 &&
+      cd > 0.1 &&
+      u > 0.1 &&
+      Math.abs(lat0) < 89
+    ) {
+      const rMinusU = (v * v) / (r + u);
+      lat2 =
+        lat0 +
+        radiansToDegrees(Math.atan2(sd * ca - rMinusU * s1, cd + rMinusU * c1));
+    } else {
+      lat2 = radiansToDegrees(Math.atan2(z, r));
+    }
+    const lon2 =
+      ((((lon0 + radiansToDegrees(Math.atan2(v, u)) + 180) % 360) + 360) %
+        360) -
+      180;
+    return [lon2, lat2];
+  };
+
+  // Ordinary 7.86 m OSM segment (segMag = 1.23e-6): must snap to interior midpoint,
+  // not falsely clamp to endpoint B (3.93 m jump).
+  const osmA: [number, number] = [10.5, 45.0];
+  const osmB: [number, number] = [10.5001, 45.0];
+  const osmPt: [number, number] = [10.50005, 55.0];
+  const osmLen = distance(osmA, osmB, { units: "meters" });
+  const osmMinEnd = Math.min(
+    distance(osmPt, osmA, { units: "meters" }),
+    distance(osmPt, osmB, { units: "meters" })
+  );
+  const osmRes = nearestPointOnLine(lineString([osmA, osmB]), point(osmPt), {
+    units: "meters",
+  });
+  t.equal(osmRes.properties.segmentIndex, 0, "OSM 7.86 m stays segmentIndex 0");
+  t.equal(osmRes.properties.index, 0, "OSM 7.86 m stays deprecated index 0");
+  t.true(
+    Math.abs(osmRes.properties.totalDistance - osmLen * 0.5) < 1e-4,
+    "OSM 7.86 m location matches midpoint (~3.93 m)"
+  );
+  t.true(
+    osmRes.properties.pointDistance < osmMinEnd,
+    "OSM 7.86 m interior snap is strictly closer than both endpoints"
+  );
+
+  // Continuity across legacy segMag = 1e-6 (6.36 vs 6.40 m), segMag = 2e-6
+  // (12.7 vs 12.8 m), and double-cancel segMag = 1e-5 (63.6 vs 64.0 m)
+  // boundaries at d = 500 km.
+  for (const segLenM of [6.36, 6.4, 12.7, 12.8, 63.6, 64.0]) {
+    const a = destFromPoint(10.5, 45, 217, segLenM / 2 / earthRadius);
+    const b = destFromPoint(10.5, 45, 37, segLenM / 2 / earthRadius);
+    const c = destFromPoint(10.5, 45, -53, 500_000 / earthRadius);
+    const res = nearestPointOnLine(lineString([a, b]), point(c), {
+      units: "meters",
+    });
+    t.equal(
+      res.properties.segmentIndex,
+      0,
+      `continuity L=${segLenM} m keeps interior segmentIndex 0`
+    );
+    t.true(
+      Math.abs(res.properties.totalDistance - segLenM * 0.5) < 1e-3,
+      `continuity L=${segLenM} m stays within 1 mm of midpoint`
+    );
+  }
+
+  // Regional 100 km query on 6.4 m segment must not false-clamp to endpoint.
+  const regA = destFromPoint(10.5, 35, 270, 3.2 / earthRadius);
+  const regB = destFromPoint(10.5, 35, 90, 3.2 / earthRadius);
+  const regC = destFromPoint(10.5, 35, 0, 100_000 / earthRadius);
+  const regRes = nearestPointOnLine(lineString([regA, regB]), point(regC), {
+    units: "meters",
+  });
+  t.equal(regRes.properties.segmentIndex, 0, "regional 100 km segmentIndex 0");
+  t.true(
+    Math.abs(regRes.properties.totalDistance - 3.2) < 1e-3,
+    "regional 100 km stays within 1 mm of midpoint"
+  );
+
+  // Double-cancellation cross(cross(A, B), C) near segment pole (eps = 2e-6 rad,
+  // d ~= 10,007.5 km) where targetMag / segMag = 2e-6 > 1e-6 but targetMag << 1e-5.
+  for (const { lat, lenM } of [
+    { lat: 35, lenM: 100 },
+    { lat: 45, lenM: 100 },
+    { lat: 45, lenM: 1000 },
+  ]) {
+    const a = destFromPoint(10.5, lat, 270, lenM / 2 / earthRadius);
+    const b = destFromPoint(10.5, lat, 90, lenM / 2 / earthRadius);
+    const c = destFromPoint(10.5, lat, 180, Math.PI / 2 - 2e-6);
+    const res = nearestPointOnLine(lineString([a, b]), point(c), {
+      units: "meters",
+    });
+    const posErr = distance(res.geometry.coordinates, [10.5, lat], {
+      units: "meters",
+    });
+    t.equal(
+      res.properties.segmentIndex,
+      0,
+      `double-cancel lat=${lat} L=${lenM} m stays interior`
+    );
+    t.true(
+      posErr < 1e-3,
+      `double-cancel lat=${lat} L=${lenM} m posErr < 1 mm (got ${posErr})`
+    );
+  }
+
+  // Oblique high-latitude near-pole segment (targetMag ~= 2.0e-11, previously
+  // 31.67 m off the true arc in non-clamped 3D fast path).
+  const hiPoleA: [number, number] = [10.499150784646531, 84.99972376024215];
+  const hiPoleB: [number, number] = [10.500849308954912, 85.0002762386649];
+  const hiPoleC: [number, number] = [85.55451116414531, -1.2924487843937222];
+  const hiPoleExact: [number, number] = [10.500709947893778, 85.00023091349058];
+  const hiPoleRes = nearestPointOnLine(
+    lineString([hiPoleA, hiPoleB]),
+    point(hiPoleC),
+    { units: "meters" }
+  );
+  t.equal(
+    hiPoleRes.properties.segmentIndex,
+    0,
+    "high-lat double-cancel stays interior"
+  );
+  t.true(
+    distance(hiPoleRes.geometry.coordinates, hiPoleExact, { units: "meters" }) <
+      1e-3,
+    "high-lat double-cancel matches 70-digit exact projection within 1 mm"
+  );
+
+  // Direct 3D fast-path retry-before-clamp case (segMag = 1.26e-5 >= 1e-5,
+  // targetMag = 1.24e-5 >= 1e-5): raw 3D projection exceeds distA by +0.14 um,
+  // while retrying local ENU rescues the exact interior projection (~0.114 m).
+  const retryA: [number, number] = [10.499905459319052, 9.99965252928049];
+  const retryB: [number, number] = [10.500094540883083, 10.000347470692834];
+  const retryC: [number, number] = [19.261126976973628, 7.565780484145131];
+  const retryMinEnd = Math.min(
+    distance(retryC, retryA, { units: "meters" }),
+    distance(retryC, retryB, { units: "meters" })
+  );
+  const retryRes = nearestPointOnLine(
+    lineString([retryA, retryB]),
+    point(retryC),
+    { units: "meters" }
+  );
+  t.equal(
+    retryRes.properties.segmentIndex,
+    0,
+    "3D retry-before-clamp preserves interior segmentIndex 0"
+  );
+  t.true(
+    Math.abs(retryRes.properties.totalDistance - 0.11396617744041122) < 1e-6,
+    "3D retry-before-clamp recovers exact interior location (~0.114 m)"
+  );
+  t.true(
+    retryRes.properties.pointDistance <= retryMinEnd,
+    "3D retry-before-clamp preserves pointDistance <= min endpoint distance"
   );
 
   t.end();
