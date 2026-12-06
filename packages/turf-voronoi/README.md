@@ -14,7 +14,7 @@ The Voronoi algorithim used comes from the d3-voronoi package.
 *   `points` **[FeatureCollection][1]<[Point][2]>** points around which to calculate the Voronoi polygons
 *   `options` **[Object][3]** Optional parameters (optional, default `{}`)
 
-    *   `options.bbox` **[BBox][4]** clipping rectangle, in \[minX, minY, maxX, MaxY] order (optional, default `[-180,-85,180,-85]`)
+    *   `options.bbox` **[BBox][4]** clipping rectangle, in \[minX, minY, maxX, MaxY] order (optional, default `[-180,-85,180,85]`)
 
 ### Examples
 
