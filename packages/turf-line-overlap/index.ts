@@ -88,6 +88,7 @@ function lineOverlap<G1 extends InputGeom, G2 extends InputGeom>(
   tree.load(items);
 
   const raw: Seg[] = [];
+  const live = new Set<Seg>();
   let overlap: Seg | undefined;
   let extra: Seg[] = [];
   const flush = () => {
@@ -98,7 +99,7 @@ function lineOverlap<G1 extends InputGeom, G2 extends InputGeom>(
   };
   const append = (piece: Seg, disjointFlush: boolean) => {
     if (!overlap) overlap = piece;
-    else if (!concatSegment(overlap, piece)) {
+    else if (!concatSegment(overlap, piece, tolerance === 0)) {
       if (disjointFlush) {
         flush();
         overlap = piece;
@@ -133,12 +134,10 @@ function lineOverlap<G1 extends InputGeom, G2 extends InputGeom>(
             rel = "sInM";
           else if (tolerance === 0) rel = classifySegs(cs, cm);
           else if (withinTol(segment, cm)) {
+            live.add(match);
             append(match, false); // Held Bucket A2 (LOVL-5) for tolerance > 0
             continue;
-          } else if (cm.length === 2) {
-            const p = classifySegs(cs, cm);
-            if (Array.isArray(p)) rel = p;
-          }
+          } else if (cm.length === 2) rel = classifySegs(cs, cm);
 
           if (rel === "sInM") {
             doesOverlaps = true;
@@ -153,7 +152,7 @@ function lineOverlap<G1 extends InputGeom, G2 extends InputGeom>(
     }
   }
   flush();
-  return featureCollection(mergeChains(raw));
+  return featureCollection(mergeChains(raw, live));
 }
 
 function extractLines(
@@ -284,14 +283,18 @@ function classifySegs(cs: Position[], cm: Position[]): Rel {
   return [a, b];
 }
 
-function concatSegment(line: Seg, seg: Seg): boolean {
+function concatSegment(line: Seg, seg: Seg, noFold: boolean): boolean {
   const [c0, c1] = seg.geometry.coordinates;
   const g = line.geometry.coordinates;
-  if (g.length >= 3 && equal(g[0], g[g.length - 1])) return false;
-  if (equal(c0, g[0])) g.unshift(c1);
-  else if (equal(c0, g[g.length - 1])) g.push(c1);
-  else if (equal(c1, g[0])) g.unshift(c0);
-  else if (equal(c1, g[g.length - 1])) g.push(c0);
+  const end = g.length - 1;
+  if (g.length >= 3 && equal(g[0], g[end])) return false;
+  const ok = (atEnd: boolean, pt: Position) =>
+    !noFold ||
+    !(atEnd ? sameRay(g[end], g[end - 1], pt) : sameRay(g[0], g[1], pt));
+  if (equal(c0, g[0]) && ok(false, c1)) g.unshift(c1);
+  else if (equal(c0, g[end]) && ok(true, c1)) g.push(c1);
+  else if (equal(c1, g[0]) && ok(false, c0)) g.unshift(c0);
+  else if (equal(c1, g[end]) && ok(true, c0)) g.push(c0);
   else return false;
   return true;
 }
@@ -327,7 +330,7 @@ function tryJoin(a: Position[], b: Position[]): Position[] | null {
   return null;
 }
 
-function mergeChains(raw: Seg[]): Seg[] {
+function mergeChains(raw: Seg[], live: Set<Seg>): Seg[] {
   const feats = raw.map((f) => structuredClone(f));
   const isClosed = (c: Position[]) =>
     c.length >= 3 && equal(c[0], c[c.length - 1]);
@@ -365,7 +368,12 @@ function mergeChains(raw: Seg[]): Seg[] {
   for (let i = 0; i < feats.length; i++) {
     let merged = false;
     while (alive[i] && step(i)) merged = true;
-    if (merged && feats[i].bbox) feats[i].bbox = bbox(feats[i]);
+    if (
+      feats[i].bbox &&
+      (merged ||
+        (!live.has(raw[i]) && feats[i].geometry.coordinates.length > 2))
+    )
+      feats[i].bbox = bbox(feats[i], { recompute: true });
   }
   return feats.filter((_, i) => alive[i]);
 }

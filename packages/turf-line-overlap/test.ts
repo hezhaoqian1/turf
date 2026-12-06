@@ -4,6 +4,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { loadJsonFileSync } from "load-json-file";
 import { writeJsonFileSync } from "write-json-file";
+import { geojsonRbush } from "@turf/geojson-rbush";
 import { featureEach } from "@turf/meta";
 import {
   featureCollection,
@@ -1190,6 +1191,295 @@ test("turf-line-overlap - R2 proxy dedup and tol=0 tree immutability", (t) => {
       ],
     ],
     "revisited tol=0 half overlap retains [1,0]->[2,0] piece"
+  );
+
+  t.end();
+});
+
+test("turf-line-overlap - post-merge audit regressions (138-1..3)", (t) => {
+  // 138-1: mInS concatSegment and mergeChains refresh bbox with { recompute: true }
+  const mins4 = lineOverlap(
+    lineString([
+      [0, 0],
+      [1, 0],
+      [2, 0],
+      [3, 0],
+    ]),
+    lineString([
+      [0, 0],
+      [3, 0],
+    ])
+  );
+  t.equal(mins4.features.length, 1, "138-1 mInS 4-vertex count = 1");
+  t.deepEqual(
+    mins4.features[0].bbox,
+    [0, 0, 3, 0],
+    "138-1 mInS concatSegment refreshes bbox"
+  );
+  const tree4 = geojsonRbush();
+  tree4.load(mins4);
+  t.equal(
+    tree4.search([2, -0.1, 3, 0.1]).features.length,
+    1,
+    "138-1 mInS feature indexed accurately in geojson-rbush"
+  );
+
+  const mins10 = lineOverlap(
+    lineString(Array.from({ length: 11 }, (_, i) => [i, 0])),
+    lineString([
+      [0, 0],
+      [10, 0],
+    ])
+  );
+  t.deepEqual(
+    mins10.features[0].bbox,
+    [0, 0, 10, 0],
+    "138-1 mInS 10-segment chain refreshes bbox"
+  );
+  const tree10 = geojsonRbush();
+  tree10.load(mins10);
+  t.equal(
+    tree10.search([8, -0.1, 9, 0.1]).features.length,
+    1,
+    "138-1 mInS 10-segment tail found by geojson-rbush"
+  );
+
+  const minsMerged = lineOverlap(
+    lineString([
+      [0, 0],
+      [1, 0],
+      [2, 0],
+      [3, 0],
+    ]),
+    multiLineString([
+      [
+        [0, 0],
+        [1.5, 0],
+      ],
+      [
+        [1.5, 0],
+        [3, 0],
+      ],
+    ])
+  );
+  t.equal(minsMerged.features.length, 1, "138-1 mergeChains count = 1");
+  t.deepEqual(
+    minsMerged.features[0].bbox,
+    [0, 0, 3, 0],
+    "138-1 mergeChains recomputes bbox"
+  );
+
+  const minsTolPos = lineOverlap(
+    lineString([
+      [0, 45],
+      [0.1, 45],
+      [0.2, 45],
+    ]),
+    lineString([
+      [0, 45],
+      [0.2, 45],
+    ]),
+    { tolerance: 0.001 }
+  );
+  t.equal(minsTolPos.features.length, 1, "138-1+2 tol>0 planar mInS count = 1");
+  t.deepEqual(
+    minsTolPos.features[0].bbox,
+    [0, 45, 0.2, 45],
+    "138-1+2 tol>0 planar mInS concatSegment refreshes bbox"
+  );
+
+  // 138-2: monotonicity at tolerance > 0 when great-circle sagitta exceeds tolerance
+  const ew15a = lineString([
+    [0, 45],
+    [0.2, 45],
+  ]);
+  const ew15b = lineString([
+    [0.05, 45],
+    [0.15, 45],
+  ]);
+  const ew15SInM = lineOverlap(ew15a, ew15b, { tolerance: 0.001 });
+  const ew15MInS = lineOverlap(ew15b, ew15a, { tolerance: 0.001 });
+  t.equal(
+    ew15SInM.features.length,
+    1,
+    "138-2 45N 15.7km E-W sInM at tol=0.001"
+  );
+  t.deepEqual(
+    ew15SInM.features[0].geometry.coordinates,
+    [
+      [0.05, 45],
+      [0.15, 45],
+    ],
+    "138-2 45N 15.7km E-W sInM exact coords"
+  );
+  t.equal(
+    ew15MInS.features.length,
+    1,
+    "138-2 45N 15.7km E-W mInS at tol=0.001"
+  );
+  t.deepEqual(
+    ew15MInS.features[0].geometry.coordinates,
+    [
+      [0.05, 45],
+      [0.15, 45],
+    ],
+    "138-2 45N 15.7km E-W mInS exact coords"
+  );
+
+  const ew2a = lineString([
+    [0, 45],
+    [2, 45],
+  ]);
+  const ew2b = lineString([
+    [0.5, 45],
+    [1.5, 45],
+  ]);
+  t.equal(
+    lineOverlap(ew2a, ew2b, { tolerance: 0.1 }).features.length,
+    1,
+    "138-2 45N 2-deg E-W sInM at tol=0.1"
+  );
+  t.equal(
+    lineOverlap(ew2b, ew2a, { tolerance: 0.1 }).features.length,
+    1,
+    "138-2 45N 2-deg E-W mInS at tol=0.1"
+  );
+
+  const obA = lineString([
+    [0, 45],
+    [2, 47],
+  ]);
+  const obB = lineString([
+    [0.5, 45.5],
+    [1.5, 46.5],
+  ]);
+  t.equal(
+    lineOverlap(obA, obB, { tolerance: 0.1 }).features.length,
+    1,
+    "138-2 45N oblique sInM at tol=0.1"
+  );
+  t.equal(
+    lineOverlap(obB, obA, { tolerance: 0.1 }).features.length,
+    1,
+    "138-2 45N oblique mInS at tol=0.1"
+  );
+
+  // Confirm 138-2 mInS fallback clones match and never mutates RBush tree on revisit
+  const revisitTolPos = lineOverlap(
+    lineString([
+      [0.05, 45],
+      [0.15, 45],
+    ]),
+    multiLineString([
+      [
+        [0, 45],
+        [0.2, 45],
+      ],
+      [
+        [0.02, 45],
+        [0.18, 45],
+      ],
+    ]),
+    { tolerance: 0.001 }
+  );
+  t.equal(
+    revisitTolPos.features.length,
+    2,
+    "138-2 revisited tol>0 mInS emits 2 uncorrupted features"
+  );
+  t.true(
+    revisitTolPos.features.every((f) => f.geometry.coordinates.length === 2),
+    "138-2 revisited tol>0 mInS does not mutate RBush tree"
+  );
+
+  // 138-3: no 180-degree backtracking hairpin folds in concatSegment at tolerance === 0
+  const adjPolys = lineOverlap(
+    multiPolygon([
+      [
+        [
+          [0, 0],
+          [1, 0],
+          [1, 1],
+          [0, 1],
+          [0, 0],
+        ],
+      ],
+      [
+        [
+          [1, 0],
+          [2, 0],
+          [2, 1],
+          [1, 1],
+          [1, 0],
+        ],
+      ],
+    ]),
+    lineString([
+      [1, -1],
+      [1, 2],
+    ])
+  );
+  t.equal(
+    adjPolys.features.length,
+    2,
+    "138-3 adjacent polygons emit 2 segments"
+  );
+  t.true(
+    adjPolys.features.every((f) => f.geometry.coordinates.length === 2),
+    "138-3 adjacent polygons have no 3-vertex backtracking loop"
+  );
+
+  const sharedStart = lineOverlap(
+    multiLineString([
+      [
+        [0, 0],
+        [0.4, 0],
+      ],
+      [
+        [0, 0],
+        [1, 0],
+      ],
+    ]),
+    lineString([
+      [0, 0],
+      [1, 0],
+    ])
+  );
+  t.equal(
+    sharedStart.features.length,
+    2,
+    "138-3 shared-start sub-segments stay separate"
+  );
+  t.true(
+    sharedStart.features.every((f) => f.geometry.coordinates.length === 2),
+    "138-3 shared-start sub-segments have no 180-deg hairpin"
+  );
+
+  const mlsRevisit = lineOverlap(
+    lineString([
+      [0, 0],
+      [2, 0],
+      [4, 0],
+    ]),
+    multiLineString([
+      [
+        [0, 0],
+        [2, 0],
+      ],
+      [
+        [0, 0],
+        [1, 0],
+      ],
+    ])
+  );
+  t.equal(
+    mlsRevisit.features.length,
+    2,
+    "138-3 MLS revisit from shared start stays separate"
+  );
+  t.true(
+    mlsRevisit.features.every((f) => f.geometry.coordinates.length === 2),
+    "138-3 MLS revisit has no 180-deg fold"
   );
 
   t.end();
