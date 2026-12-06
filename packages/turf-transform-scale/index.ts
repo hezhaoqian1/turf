@@ -39,11 +39,11 @@ interface PositionEntry {
 }
 
 interface PartInfo {
-  groupId: number;
-  allNeg: boolean;
-  allNonNeg: boolean;
+  allBelowCut: boolean;
+  allAtOrAboveCut: boolean;
   allInStdRange: boolean;
   amBbox: boolean;
+  cutLon: number;
   minLon: number;
   maxLon: number;
   minLon360: number;
@@ -51,16 +51,9 @@ interface PartInfo {
   entryIndices: number[];
 }
 
-interface GroupInfo {
-  partIds: number[];
-  allInStdRange: boolean;
-  allInWrappedRange: boolean;
-  allAmBbox: boolean;
-  hasCoords: boolean;
-  minLon: number;
-  maxLon: number;
-  minLon360: number;
-  maxLon360: number;
+interface PartRange {
+  start: number;
+  end: number;
 }
 
 interface ScaledBatch {
@@ -74,10 +67,7 @@ interface ScaledBatch {
 interface ScanResult {
   entries: PositionEntry[];
   parts: PartInfo[];
-  groups: GroupInfo[];
-  allInStdRange: boolean;
-  allInWrappedRange: boolean;
-  allAmBbox: boolean;
+  groups: PartRange[];
   minLon: number;
   maxLon: number;
   minLat: number;
@@ -145,6 +135,7 @@ function transformScale<T extends GeoJSON | GeometryCollection>(
   // pass a single explicit point to scale the whole collection from.
   if (result.type === "FeatureCollection" && parsedOrigin.kind !== "coord") {
     const fc = result as FeatureCollection;
+    const rootAmCutLon = getAntimeridianCutLon(fc.bbox);
     const plans: Array<{
       feature: Feature;
       scan: ScanResult;
@@ -154,7 +145,7 @@ function transformScale<T extends GeoJSON | GeometryCollection>(
 
     for (let i = 0; i < fc.features.length; i++) {
       const feat = fc.features[i];
-      const scan = scanGeoJSON(feat);
+      const scan = scanGeoJSON(feat, rootAmCutLon);
       const antimeridianSplit =
         scan.entries.length > 0 && isAntimeridianSplit(scan);
       const originPos =
@@ -414,11 +405,11 @@ function recenterAMPart(
     const tieEps = 1e-12;
     if (midLon > 180 + tieEps) {
       outShift = Math.round(midLon / 360) * 360;
-    } else if (part.allNeg && midLon >= 180 - tieEps) {
+    } else if (part.allBelowCut && midLon >= 180 - tieEps) {
       outShift = 360;
     } else if (midLon < -180 - tieEps) {
       outShift = Math.round(midLon / 360) * 360;
-    } else if (part.allNonNeg && midLon <= -180 + tieEps) {
+    } else if (part.allAtOrAboveCut && midLon <= -180 + tieEps) {
       outShift = -360;
     }
   }
@@ -455,33 +446,26 @@ function computeScaledBatch(
       partUnwrap[i] = 1;
     }
   } else {
-    const groupCount = scan.groups.length;
-    const groupIsAM = new Uint8Array(groupCount);
-    let amGroupCount = 0;
-    for (let g = 0; g < groupCount; g++) {
-      const grp = scan.groups[g];
-      if (
-        grp.hasCoords &&
-        isPartsAntimeridianSplit(
-          scan.parts,
-          grp.partIds,
-          grp.allInStdRange,
-          grp.allInWrappedRange,
-          grp.allAmBbox,
-          grp.minLon,
-          grp.maxLon,
-          grp.minLon360,
-          grp.maxLon360
-        )
-      ) {
-        groupIsAM[g] = 1;
-        amGroupCount += 1;
+    let hasAmPart = false;
+    for (let g = scan.groups.length - 1; g >= 0; g--) {
+      const range = scan.groups[g];
+      if (partUnwrap[range.start] === 1) continue;
+      const mid360 = getPartRangeAMMid(scan.parts, range.start, range.end);
+      if (mid360 !== null) {
+        const grpOrigin = alignOriginLon(mid360, originLon);
+        for (let pid = range.start; pid < range.end; pid++) {
+          partOriginLons[pid] = grpOrigin;
+          partUnwrap[pid] = 1;
+        }
+        hasAmPart = true;
       }
     }
 
-    if (amGroupCount === 0) {
-      const clusterMid = (scan.minLon + scan.maxLon) / 2;
-      const alignedOriginLon = alignOriginLon(clusterMid, originLon);
+    if (!hasAmPart) {
+      const alignedOriginLon = alignOriginLon(
+        (scan.minLon + scan.maxLon) / 2,
+        originLon
+      );
       for (let i = 0; i < partCount; i++) {
         partOriginLons[i] = alignedOriginLon;
       }
@@ -490,7 +474,7 @@ function computeScaledBatch(
       let normalMaxLon = -Infinity;
       for (let i = 0; i < partCount; i++) {
         const part = scan.parts[i];
-        if (groupIsAM[part.groupId] === 0 && part.minLon <= part.maxLon) {
+        if (partUnwrap[i] === 0 && part.minLon <= part.maxLon) {
           if (part.minLon < normalMinLon) normalMinLon = part.minLon;
           if (part.maxLon > normalMaxLon) normalMaxLon = part.maxLon;
         }
@@ -499,23 +483,9 @@ function computeScaledBatch(
         normalMinLon <= normalMaxLon
           ? alignOriginLon((normalMinLon + normalMaxLon) / 2, originLon)
           : originLon;
-
-      for (let g = 0; g < groupCount; g++) {
-        const grp = scan.groups[g];
-        if (groupIsAM[g] === 1) {
-          const grpOrigin = alignOriginLon(
-            (grp.minLon360 + grp.maxLon360) / 2,
-            originLon
-          );
-          for (let k = 0; k < grp.partIds.length; k++) {
-            const pid = grp.partIds[k];
-            partOriginLons[pid] = grpOrigin;
-            partUnwrap[pid] = 1;
-          }
-        } else {
-          for (let k = 0; k < grp.partIds.length; k++) {
-            partOriginLons[grp.partIds[k]] = normalAlignedOrigin;
-          }
+      for (let i = 0; i < partCount; i++) {
+        if (partUnwrap[i] === 0) {
+          partOriginLons[i] = normalAlignedOrigin;
         }
       }
     }
@@ -531,7 +501,8 @@ function computeScaledBatch(
     const entry = scan.entries[i];
     const effOriginLon = partOriginLons[entry.partId];
     const workLon =
-      partUnwrap[entry.partId] === 1 && entry.origLon < 0
+      partUnwrap[entry.partId] === 1 &&
+      entry.origLon < scan.parts[entry.partId].cutLon
         ? entry.origLon + 360
         : entry.origLon;
     const [newLon, newLat] = scaleCoord(
@@ -556,7 +527,7 @@ function computeScaledBatch(
   for (let i = 0; i < partCount; i++) {
     if (partUnwrap[i] === 1) {
       const part = scan.parts[i];
-      recenterAMPart(part, outLons, !part.allNeg && !part.allNonNeg);
+      recenterAMPart(part, outLons, !part.allBelowCut && !part.allAtOrAboveCut);
     }
   }
 
@@ -769,90 +740,102 @@ function cloneBboxes(node: GeoJSON): void {
   }
 }
 
-function isAntimeridianBbox(rawBbox: unknown): boolean {
+function getAntimeridianCutLon(rawBbox: unknown): number | null {
   if (
     !Array.isArray(rawBbox) ||
     (rawBbox.length !== 4 && rawBbox.length !== 6)
   ) {
-    return false;
+    return null;
   }
   const west: unknown = rawBbox[0];
   const east: unknown = rawBbox.length === 6 ? rawBbox[3] : rawBbox[2];
-  return (
+  if (
     typeof west === "number" &&
     Number.isFinite(west) &&
     typeof east === "number" &&
     Number.isFinite(east) &&
     west > east &&
     west <= 180 &&
-    east >= -180 &&
-    west >= 0 &&
-    east < 0
-  );
+    east >= -180
+  ) {
+    const mid = (west + east) / 2;
+    return mid > east ? mid : west;
+  }
+  return null;
 }
 
-function isPartsAntimeridianSplit(
+function getPartRangeAMMid(
   parts: PartInfo[],
-  partIds: number[] | null,
-  allInStdRange: boolean,
-  allInWrappedRange: boolean,
-  allAmBbox: boolean,
-  minLon: number,
-  maxLon: number,
-  minLon360: number,
-  maxLon360: number
-): boolean {
+  startIdx: number,
+  endIdx: number
+): number | null {
+  let allInStdRange = true;
+  let allInWrappedRange = true;
+  let allAmBbox = true;
+  let hasCoords = false;
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  let minLon360 = Infinity;
+  let maxLon360 = -Infinity;
+  for (let i = startIdx; i < endIdx; i++) {
+    const p = parts[i];
+    if (p.minLon > p.maxLon) continue;
+    hasCoords = true;
+    if (!p.allInStdRange) allInStdRange = false;
+    if (p.minLon <= -360 || p.maxLon >= 360) allInWrappedRange = false;
+    if (!p.amBbox) allAmBbox = false;
+    if (p.minLon < minLon) minLon = p.minLon;
+    if (p.maxLon > maxLon) maxLon = p.maxLon;
+    if (p.minLon360 < minLon360) minLon360 = p.minLon360;
+    if (p.maxLon360 > maxLon360) maxLon360 = p.maxLon360;
+  }
+  if (!hasCoords) {
+    return null;
+  }
   if (allInStdRange && allAmBbox) {
-    return true;
+    return (minLon360 + maxLon360) / 2;
   }
-  if (!allInWrappedRange) {
-    return false;
-  }
-  const span = maxLon - minLon;
-  const span360 = maxLon360 - minLon360;
-  if (span <= 180 || span360 >= 180) {
-    return false;
+  if (
+    !allInWrappedRange ||
+    maxLon - minLon <= 180 ||
+    maxLon360 - minLon360 >= 180
+  ) {
+    return null;
   }
   let hasPosPart = false;
   let hasNegPart = false;
-  const len = partIds === null ? parts.length : partIds.length;
-  for (let i = 0; i < len; i++) {
-    const p = partIds === null ? parts[i] : parts[partIds[i]];
-    if (p.allNeg && p.allNonNeg) {
+  for (let i = startIdx; i < endIdx; i++) {
+    const p = parts[i];
+    if (p.allBelowCut && p.allAtOrAboveCut) {
       continue;
     }
-    if (!p.allNeg && !p.allNonNeg) {
-      return false;
+    if (!p.allBelowCut && !p.allAtOrAboveCut) {
+      if (p.allInStdRange && p.amBbox) {
+        hasPosPart = true;
+        hasNegPart = true;
+        continue;
+      }
+      return null;
     }
     if (!allInStdRange) {
-      if (p.allNonNeg && p.minLon > 180) {
-        return false;
+      if (p.allAtOrAboveCut && p.minLon > 180) {
+        return null;
       }
-      if (p.allNeg && p.maxLon < -180) {
-        return false;
+      if (p.allBelowCut && p.maxLon < -180) {
+        return null;
       }
     }
-    if (p.allNeg) {
+    if (p.allBelowCut) {
       hasNegPart = true;
     } else {
       hasPosPart = true;
     }
   }
-  return hasPosPart && hasNegPart;
+  return hasPosPart && hasNegPart ? (minLon360 + maxLon360) / 2 : null;
 }
 
 function isAntimeridianSplit(scan: ScanResult): boolean {
-  return isPartsAntimeridianSplit(
-    scan.parts,
-    null,
-    scan.allInStdRange,
-    scan.allInWrappedRange,
-    scan.allAmBbox,
-    scan.minLon,
-    scan.maxLon,
-    scan.minLon360,
-    scan.maxLon360
-  );
+  return getPartRangeAMMid(scan.parts, 0, scan.parts.length) !== null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -985,14 +968,14 @@ function validatePosition(pos: unknown): asserts pos is Position {
   }
 }
 
-function scanGeoJSON(root: GeoJSON): ScanResult {
+function scanGeoJSON(
+  root: GeoJSON,
+  inheritedAmCutLon: number | null = null
+): ScanResult {
   const scan: ScanResult = {
     entries: [],
     parts: [],
     groups: [],
-    allInStdRange: true,
-    allInWrappedRange: true,
-    allAmBbox: true,
     minLon: Infinity,
     maxLon: -Infinity,
     minLat: Infinity,
@@ -1005,37 +988,29 @@ function scanGeoJSON(root: GeoJSON): ScanResult {
   };
   const seen = new Set<Position>();
 
-  const startGroup = (): number => {
-    const id = scan.groups.length;
-    scan.groups.push({
-      partIds: [],
-      allInStdRange: true,
-      allInWrappedRange: true,
-      allAmBbox: true,
-      hasCoords: false,
-      minLon: Infinity,
-      maxLon: -Infinity,
-      minLon360: Infinity,
-      maxLon360: -Infinity,
-    });
-    return id;
+  const pushGroupRange = (start: number): void => {
+    const end = scan.parts.length;
+    if (end <= start) return;
+    const last = scan.groups[scan.groups.length - 1];
+    if (!last || last.start !== start || last.end !== end) {
+      scan.groups.push({ start, end });
+    }
   };
 
-  const startPart = (groupId: number, amBbox: boolean): number => {
+  const startPart = (amCutLon: number | null): number => {
     const id = scan.parts.length;
     scan.parts.push({
-      groupId,
-      allNeg: true,
-      allNonNeg: true,
+      allBelowCut: true,
+      allAtOrAboveCut: true,
       allInStdRange: true,
-      amBbox,
+      amBbox: amCutLon !== null,
+      cutLon: amCutLon ?? 0,
       minLon: Infinity,
       maxLon: -Infinity,
       minLon360: Infinity,
       maxLon360: -Infinity,
       entryIndices: [],
     });
-    scan.groups[groupId].partIds.push(id);
     return id;
   };
 
@@ -1047,38 +1022,22 @@ function scanGeoJSON(root: GeoJSON): ScanResult {
     validatePosition(rawPos);
     const lon = rawPos[0];
     const lat = rawPos[1];
-    const lon360 = lon < 0 ? lon + 360 : lon;
 
     const part = scan.parts[partId];
-    const grp = scan.groups[part.groupId];
-    if (lon < 0) {
-      part.allNonNeg = false;
+    const cutLon = part.cutLon;
+    const lon360 = lon < cutLon ? lon + 360 : lon;
+    if (lon < cutLon) {
+      part.allAtOrAboveCut = false;
     } else {
-      part.allNeg = false;
+      part.allBelowCut = false;
     }
     if (lon < part.minLon) part.minLon = lon;
     if (lon > part.maxLon) part.maxLon = lon;
     if (lon360 < part.minLon360) part.minLon360 = lon360;
     if (lon360 > part.maxLon360) part.maxLon360 = lon360;
-
     if (lon < -180 || lon > 180) {
       part.allInStdRange = false;
-      grp.allInStdRange = false;
-      scan.allInStdRange = false;
     }
-    if (lon <= -360 || lon >= 360) {
-      grp.allInWrappedRange = false;
-      scan.allInWrappedRange = false;
-    }
-    if (!part.amBbox) {
-      grp.allAmBbox = false;
-      scan.allAmBbox = false;
-    }
-    grp.hasCoords = true;
-    if (lon < grp.minLon) grp.minLon = lon;
-    if (lon > grp.maxLon) grp.maxLon = lon;
-    if (lon360 < grp.minLon360) grp.minLon360 = lon360;
-    if (lon360 > grp.maxLon360) grp.maxLon360 = lon360;
 
     if (lon < scan.minLon) scan.minLon = lon;
     if (lon > scan.maxLon) scan.maxLon = lon;
@@ -1088,7 +1047,7 @@ function scanGeoJSON(root: GeoJSON): ScanResult {
     if (lon360 > scan.maxLon360) scan.maxLon360 = lon360;
 
     if (includeInCentroid) {
-      scan.centroidLonOffsetSum += lon < 0 ? lon + 180 : lon - 180;
+      scan.centroidLonOffsetSum += lon < cutLon ? lon + 180 : lon - 180;
       scan.centroidLatSum += lat;
       scan.centroidCount += 1;
     }
@@ -1127,16 +1086,12 @@ function scanGeoJSON(root: GeoJSON): ScanResult {
     }
   };
 
-  const scanPolygonRings = (
-    rings: unknown,
-    groupId: number,
-    amBbox: boolean
-  ): void => {
+  const scanPolygonRings = (rings: unknown, amCutLon: number | null): void => {
     if (!Array.isArray(rings)) {
       throw new Error("Invalid GeoJSON coordinates: expected an array");
     }
     if (rings.length === 0) return;
-    const partId = startPart(groupId, amBbox);
+    const partId = startPart(amCutLon);
     for (let r = 0; r < rings.length; r++) {
       if (!(r in rings)) {
         throw new Error("coordinates must contain finite numbers");
@@ -1145,16 +1100,12 @@ function scanGeoJSON(root: GeoJSON): ScanResult {
     }
   };
 
-  const scanLine = (
-    coords: unknown,
-    groupId: number,
-    amBbox: boolean
-  ): void => {
+  const scanLine = (coords: unknown, amCutLon: number | null): void => {
     if (!Array.isArray(coords)) {
       throw new Error("Invalid GeoJSON coordinates: expected an array");
     }
     if (coords.length === 0) return;
-    const partId = startPart(groupId, amBbox);
+    const partId = startPart(amCutLon);
     for (let i = 0; i < coords.length; i++) {
       if (!(i in coords)) {
         throw new Error("coordinates must contain finite numbers");
@@ -1165,125 +1116,132 @@ function scanGeoJSON(root: GeoJSON): ScanResult {
 
   const scanGeometry = (
     rootGeom: Geometry,
-    inheritedAmBbox: boolean,
-    inheritedGroupId: number
+    geomInheritedCutLon: number | null,
+    inheritedGrouped: boolean
   ): void => {
-    const stack: Array<{
-      geom: Geometry;
-      amBbox: boolean;
-      groupId: number;
-    }> = [
+    type ScanFrame =
+      | {
+          kind: "enter";
+          geom: Geometry;
+          amCutLon: number | null;
+          grouped: boolean;
+        }
+      | { kind: "exitGroup"; startPart: number };
+    const stack: ScanFrame[] = [
       {
+        kind: "enter",
         geom: rootGeom,
-        amBbox: inheritedAmBbox,
-        groupId: inheritedGroupId,
+        amCutLon: geomInheritedCutLon,
+        grouped: inheritedGrouped,
       },
     ];
     while (stack.length > 0) {
       const frame = stack.pop();
       if (!frame) continue;
+      if (frame.kind === "exitGroup") {
+        pushGroupRange(frame.startPart);
+        continue;
+      }
       const geom = frame.geom;
-      const geomAm = frame.amBbox || isAntimeridianBbox(geom.bbox);
+      const ownGeomCut = getAntimeridianCutLon(geom.bbox);
+      const geomAmCutLon = ownGeomCut !== null ? ownGeomCut : frame.amCutLon;
+      const groupStart = scan.parts.length;
       switch (geom.type) {
         case "Point": {
           if (geom.coordinates.length > 0) {
-            const groupId = frame.groupId >= 0 ? frame.groupId : startGroup();
-            const partId = startPart(groupId, geomAm);
-            recordPosition(geom.coordinates, partId, true);
+            recordPosition(geom.coordinates, startPart(geomAmCutLon), true);
           }
           break;
         }
         case "MultiPoint": {
-          if (geom.coordinates.length > 0) {
-            const groupId = frame.groupId >= 0 ? frame.groupId : startGroup();
-            for (let i = 0; i < geom.coordinates.length; i++) {
-              if (!(i in geom.coordinates)) {
-                throw new Error("coordinates must contain finite numbers");
-              }
-              const partId = startPart(groupId, geomAm);
-              recordPosition(geom.coordinates[i], partId, true);
+          for (let i = 0; i < geom.coordinates.length; i++) {
+            if (!(i in geom.coordinates)) {
+              throw new Error("coordinates must contain finite numbers");
             }
+            recordPosition(geom.coordinates[i], startPart(geomAmCutLon), true);
           }
           break;
         }
         case "LineString": {
           if (geom.coordinates.length > 0) {
-            const groupId = frame.groupId >= 0 ? frame.groupId : startGroup();
-            scanLine(geom.coordinates, groupId, geomAm);
+            scanLine(geom.coordinates, geomAmCutLon);
           }
           break;
         }
         case "MultiLineString": {
-          if (geom.coordinates.length > 0) {
-            const groupId = frame.groupId >= 0 ? frame.groupId : startGroup();
-            for (let i = 0; i < geom.coordinates.length; i++) {
-              if (!(i in geom.coordinates)) {
-                throw new Error("coordinates must contain finite numbers");
-              }
-              scanLine(geom.coordinates[i], groupId, geomAm);
+          for (let i = 0; i < geom.coordinates.length; i++) {
+            if (!(i in geom.coordinates)) {
+              throw new Error("coordinates must contain finite numbers");
             }
+            scanLine(geom.coordinates[i], geomAmCutLon);
           }
           break;
         }
         case "Polygon": {
           if (geom.coordinates.length > 0) {
-            const groupId = frame.groupId >= 0 ? frame.groupId : startGroup();
-            scanPolygonRings(geom.coordinates, groupId, geomAm);
+            scanPolygonRings(geom.coordinates, geomAmCutLon);
           }
           break;
         }
         case "MultiPolygon": {
-          if (geom.coordinates.length > 0) {
-            const groupId = frame.groupId >= 0 ? frame.groupId : startGroup();
-            for (let i = 0; i < geom.coordinates.length; i++) {
-              if (!(i in geom.coordinates)) {
-                throw new Error("coordinates must contain finite numbers");
-              }
-              scanPolygonRings(geom.coordinates[i], groupId, geomAm);
+          for (let i = 0; i < geom.coordinates.length; i++) {
+            if (!(i in geom.coordinates)) {
+              throw new Error("coordinates must contain finite numbers");
             }
+            scanPolygonRings(geom.coordinates[i], geomAmCutLon);
           }
           break;
         }
         case "GeometryCollection": {
-          const childGroupId =
-            frame.groupId >= 0 ? frame.groupId : geomAm ? startGroup() : -1;
+          const childGrouped = frame.grouped || geomAmCutLon !== null;
+          if (!frame.grouped) {
+            stack.push({ kind: "exitGroup", startPart: groupStart });
+          }
           for (let i = geom.geometries.length - 1; i >= 0; i--) {
             stack.push({
+              kind: "enter",
               geom: geom.geometries[i],
-              amBbox: geomAm,
-              groupId: childGroupId,
+              amCutLon: geomAmCutLon,
+              grouped: childGrouped,
             });
           }
-          break;
+          continue;
         }
         default: {
           throw new Error("unknown GeoJSON type");
         }
       }
+      if (!frame.grouped) {
+        pushGroupRange(groupStart);
+      }
     }
   };
 
-  const rootAm = isAntimeridianBbox(root.bbox);
+  const ownRootCut = getAntimeridianCutLon(root.bbox);
+  const rootAmCutLon = ownRootCut !== null ? ownRootCut : inheritedAmCutLon;
   if (root.type === "FeatureCollection") {
     for (let i = 0; i < root.features.length; i++) {
       const feat = root.features[i];
       if (feat && feat.geometry != null) {
-        const featAm = rootAm || isAntimeridianBbox(feat.bbox);
-        const featGroupId = featAm ? startGroup() : -1;
-        scanGeometry(feat.geometry, featAm, featGroupId);
+        const ownFeatCut = getAntimeridianCutLon(feat.bbox);
+        const featAmCutLon = ownFeatCut !== null ? ownFeatCut : rootAmCutLon;
+        const featStart = scan.parts.length;
+        scanGeometry(feat.geometry, featAmCutLon, featAmCutLon !== null);
+        if (featAmCutLon !== null) {
+          pushGroupRange(featStart);
+        }
       }
     }
   } else if (root.type === "Feature") {
     if (root.geometry != null) {
-      const featGroupId = rootAm ? startGroup() : -1;
-      scanGeometry(root.geometry, rootAm, featGroupId);
+      const featStart = scan.parts.length;
+      scanGeometry(root.geometry, rootAmCutLon, rootAmCutLon !== null);
+      if (rootAmCutLon !== null) {
+        pushGroupRange(featStart);
+      }
     }
   } else {
-    scanGeometry(root, false, -1);
-  }
-
-  if (scan.entries.length === 0) {
-    scan.allAmBbox = false;
+    scanGeometry(root, inheritedAmCutLon, false);
   }
 
   if (scan.minLon === 0) scan.minLon = 0;
