@@ -2,7 +2,11 @@ import { bbox } from "@turf/bbox";
 import { coordEach } from "@turf/meta";
 import { collectionOf } from "@turf/invariant";
 import { multiLineString, featureCollection, isObject } from "@turf/helpers";
-import { gridToMatrix } from "./lib/grid-to-matrix.js";
+import {
+  getAntimeridianSplit,
+  gridToMatrix,
+  toNumber,
+} from "./lib/grid-to-matrix.js";
 import {
   FeatureCollection,
   Point,
@@ -65,6 +69,19 @@ function isolines(
     throw new Error("commonProperties must be an Object");
   if (!Array.isArray(breaksProperties))
     throw new Error("breaksProperties must be an Array");
+  const thresholds: number[] = new Array(breaks.length);
+  for (let i = 0; i < breaks.length; i++) {
+    const threshold = toNumber(breaks[i], "Each break");
+    if (!Number.isFinite(threshold)) {
+      throw new Error("Each break must be a finite number");
+    }
+    thresholds[i] = threshold;
+  }
+  for (let i = 0; i < breaksProperties.length; i++) {
+    if (breaksProperties[i] != null && !isObject(breaksProperties[i])) {
+      throw new Error("Each breaksProperties item must be an Object");
+    }
+  }
 
   // Isoline methods
   const matrix = gridToMatrix(pointGrid, { zProperty: zProperty, flip: true });
@@ -75,10 +92,10 @@ function isolines(
 
   // check that the resulting matrix has consistent x and y dimensions and
   // has at least a 2x2 size so that we can actually build grid squares
-  const dx = matrix[0].length;
-  if (matrix.length < 2 || dx < 2) {
+  if (matrix.length < 2 || matrix[0].length < 2) {
     throw new Error("Matrix of points must be at least 2x2");
   }
+  const dx = matrix[0].length;
   for (let i = 1; i < matrix.length; i++) {
     if (matrix[i].length !== dx) {
       throw new Error("Matrix of points is not uniform in the x dimension");
@@ -87,7 +104,7 @@ function isolines(
 
   const createdIsoLines = createIsoLines(
     matrix,
-    breaks,
+    thresholds,
     zProperty,
     commonProperties,
     breaksProperties
@@ -121,7 +138,7 @@ function createIsoLines(
 ): Feature<MultiLineString>[] {
   const results = [];
   for (let i = 0; i < breaks.length; i++) {
-    const threshold = +breaks[i]; // make sure it's a number
+    const threshold = breaks[i];
 
     const properties = { ...commonProperties, ...breaksProperties[i] };
     properties[zProperty] = threshold;
@@ -184,7 +201,7 @@ function isoContours(
           break;
         case 5: {
           // use the average of the 4 corners to differentiate the saddle case and correctly honor the counter-clockwise winding
-          const avg = (tl + tr + br + bl) / 4;
+          const avg = tl * 0.25 + tr * 0.25 + br * 0.25 + bl * 0.25;
           const above = avg >= threshold;
 
           if (above) {
@@ -237,7 +254,7 @@ function isoContours(
           ]);
           break;
         case 10: {
-          const avg = (tl + tr + br + bl) / 4;
+          const avg = tl * 0.25 + tr * 0.25 + br * 0.25 + bl * 0.25;
           const above = avg >= threshold;
 
           if (above) {
@@ -339,8 +356,20 @@ function isoContours(
     if (z0 === z1) {
       return 0.5;
     }
+    if (!Number.isFinite(z0)) {
+      return Number.isFinite(z1) ? 1 : 0.5;
+    }
+    if (!Number.isFinite(z1)) {
+      return 0;
+    }
 
-    let t = (threshold - z0) / (z1 - z0);
+    let num = threshold - z0;
+    let den = z1 - z0;
+    if (!Number.isFinite(num) || !Number.isFinite(den)) {
+      num = threshold * 0.5 - z0 * 0.5;
+      den = z1 * 0.5 - z0 * 0.5;
+    }
+    const t = num / den;
     return t > 1 ? 1 : t < 0 ? 0 : t;
   }
 }
@@ -360,7 +389,21 @@ function rescaleIsolines(
   points: FeatureCollection<Point>
 ) {
   // get dimensions (on the map) of the original grid
-  const gridBbox = bbox(points); // [ minX, minY, maxX, maxY ]
+  const split = getAntimeridianSplit(points);
+  let gridBbox: number[];
+  if (split === null) {
+    gridBbox = bbox(points); // [ minX, minY, maxX, maxY ]
+  } else {
+    gridBbox = [Infinity, Infinity, -Infinity, -Infinity];
+    coordEach(points, (coord) => {
+      const x = coord[0] < split ? coord[0] + 360 : coord[0];
+      const y = coord[1];
+      if (x < gridBbox[0]) gridBbox[0] = x;
+      if (y < gridBbox[1]) gridBbox[1] = y;
+      if (x > gridBbox[2]) gridBbox[2] = x;
+      if (y > gridBbox[3]) gridBbox[3] = y;
+    });
+  }
   const originalWidth = gridBbox[2] - gridBbox[0];
   const originalHeigth = gridBbox[3] - gridBbox[1];
 
