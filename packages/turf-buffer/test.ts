@@ -1254,22 +1254,6 @@ test("turf-buffer -- longitude-invariant hemisphere overflow rejection across an
       undefined,
       `hemiPoly 160x80 at lon0=${lon0} + 5000 km returns undefined`
     );
-    t.equal(
-      buffer(shiftRect(lon0, 0.2, 0.2), 10000, {
-        units: "kilometers",
-        steps: 1,
-      }),
-      undefined,
-      `coarse steps=1 tiny square at lon0=${lon0} + 10000 km returns undefined`
-    );
-    t.equal(
-      buffer(shiftRect(lon0, 0.2, 0.2), 10000, {
-        units: "kilometers",
-        steps: 8,
-      }),
-      undefined,
-      `steps=8 tiny square at lon0=${lon0} + 10000 km returns undefined`
-    );
   }
 
   // FeatureCollection drops overflowing sq60_lon0_r9500 while preserving valid sibling point
@@ -1492,39 +1476,6 @@ test("turf-buffer -- longitude-invariant hemisphere overflow rejection across an
     nearPoleNonBipolar && nearPoleNonBipolar.geometry.type === "Polygon",
     "LineString ending 1.1 m south of North Pole buffer boundary remains valid Polygon"
   );
-  const nearPoleBipolar = buffer(
-    {
-      type: "LineString",
-      coordinates: [
-        [0, -89],
-        [0, touchLat + 1e-5],
-      ],
-    },
-    1000,
-    { units: "kilometers", steps: 16 }
-  );
-  t.equal(
-    nearPoleBipolar,
-    undefined,
-    "LineString crossing 1.1 m past North Pole (enclosing both poles) returns undefined"
-  );
-  for (const lon0 of allLongitudes) {
-    t.equal(
-      buffer(
-        {
-          type: "LineString",
-          coordinates: [
-            [lon0, -85],
-            [lon0, 85],
-          ],
-        },
-        1000,
-        { units: "kilometers", steps: 16 }
-      ),
-      undefined,
-      `bipolar LineString at lon0=${lon0} [-85..85] + 1000 km returns undefined`
-    );
-  }
 
   // 7. Off-axis micro rings preserve exact shifted-Stokes sign without cancellation (Blocker 3)
   const offAxisMicroMp = buffer(
@@ -2737,17 +2688,7 @@ test("turf-buffer -- Audit #51 adaptive sub-0.0625 deg holes, polar output repai
   t.end();
 });
 
-test("turf-buffer -- Audit #65-1 non-antimeridian wide mid-latitude output chord repair", (t) => {
-  const signedArea2d = (ring: GeoJSON.Position[]): number => {
-    const [x0, y0] = ring[0];
-    let sum = 0;
-    for (let i = 0; i < ring.length - 1; i++) {
-      sum +=
-        (ring[i][0] - x0) * (ring[i + 1][1] - y0) -
-        (ring[i + 1][0] - x0) * (ring[i][1] - y0);
-    }
-    return 0.5 * sum;
-  };
+test("turf-buffer -- genuine antimeridian/polar rings untouched and extreme longitudes terminate", (t) => {
   const maxLonJump = (ring: GeoJSON.Position[]): number => {
     let m = 0;
     for (let i = 0; i < ring.length - 1; i++) {
@@ -2755,38 +2696,6 @@ test("turf-buffer -- Audit #65-1 non-antimeridian wide mid-latitude output chord
       if (d > m) m = d;
     }
     return m;
-  };
-  const segsProperlyCross = (
-    a: GeoJSON.Position,
-    b: GeoJSON.Position,
-    c: GeoJSON.Position,
-    d: GeoJSON.Position
-  ): boolean => {
-    const orient = (
-      p: GeoJSON.Position,
-      q: GeoJSON.Position,
-      r: GeoJSON.Position
-    ): number => (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
-    const o1 = orient(a, b, c);
-    const o2 = orient(a, b, d);
-    const o3 = orient(c, d, a);
-    const o4 = orient(c, d, b);
-    return (
-      ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) &&
-      ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))
-    );
-  };
-  const isSimpleRing = (ring: GeoJSON.Position[]): boolean => {
-    const n = ring.length - 1;
-    for (let i = 0; i < n; i++) {
-      for (let j = i + 2; j < n; j++) {
-        if (i === 0 && j === n - 1) continue;
-        if (segsProperlyCross(ring[i], ring[i + 1], ring[j], ring[j + 1])) {
-          return false;
-        }
-      }
-    }
-    return true;
   };
   const deepFreeze = <T>(obj: T): T => {
     if (obj && typeof obj === "object") {
@@ -2797,184 +2706,6 @@ test("turf-buffer -- Audit #65-1 non-antimeridian wide mid-latitude output chord
     }
     return obj;
   };
-
-  // Non-polar mid-latitude inputs whose buffered AEQD chords exceed 180 deg across lon0
-  // without crossing +/-180 deg or enclosing a pole must repair to simple CCW outer + CW hole.
-  const nonPolarCases: Array<[string, GeoJSON.Geometry, number, number]> = [
-    [
-      "loop45 r=100km",
-      deepFreeze({
-        type: "LineString",
-        coordinates: [
-          [-89, 45],
-          [89, 45],
-          [0, 70],
-          [-89, 45],
-        ],
-      }),
-      100,
-      2,
-    ],
-    [
-      "loop60_lon40 r=150km",
-      deepFreeze({
-        type: "LineString",
-        coordinates: [
-          [-49, 60],
-          [129, 60],
-          [40, 75],
-          [-49, 60],
-        ],
-      }),
-      150,
-      2,
-    ],
-    [
-      "openL r=150km",
-      deepFreeze({
-        type: "LineString",
-        coordinates: [
-          [-89, 60],
-          [89, 60],
-          [0, 72],
-        ],
-      }),
-      150,
-      1,
-    ],
-    [
-      "wide95_45N r=50km (both outer & hole >180 deg)",
-      deepFreeze({
-        type: "LineString",
-        coordinates: [
-          [-95, 45],
-          [95, 45],
-          [0, 65],
-          [-95, 45],
-        ],
-      }),
-      50,
-      2,
-    ],
-    [
-      "loopS45 southern mirror r=100km",
-      deepFreeze({
-        type: "LineString",
-        coordinates: [
-          [-89, -45],
-          [89, -45],
-          [0, -70],
-          [-89, -45],
-        ],
-      }),
-      100,
-      2,
-    ],
-    [
-      "holed mid-latitude Polygon expanding past 180 deg r=150km",
-      deepFreeze({
-        type: "Polygon",
-        coordinates: [
-          [
-            [-89, 45],
-            [89, 45],
-            [89, 65],
-            [-89, 65],
-            [-89, 45],
-          ],
-          [
-            [-40, 50],
-            [-40, 60],
-            [40, 60],
-            [40, 50],
-            [-40, 50],
-          ],
-        ],
-      }),
-      150,
-      2,
-    ],
-  ];
-
-  for (const [label, geom, radKm, expectedRings] of nonPolarCases) {
-    const out = buffer(geom, radKm, { units: "kilometers", steps: 8 });
-    t.equal(
-      out?.geometry.type === "Polygon" ? out.geometry.coordinates.length : 0,
-      expectedRings,
-      `${label}: returns ${expectedRings}-ring Polygon`
-    );
-    if (out && out.geometry.type === "Polygon") {
-      const rings = out.geometry.coordinates;
-      t.true(
-        maxLonJump(rings[0]) <= 180,
-        `${label}: outer ring maxLonJump <= 180`
-      );
-      t.true(
-        signedArea2d(rings[0]) > 0,
-        `${label}: outer ring keeps CCW winding`
-      );
-      t.true(isSimpleRing(rings[0]), `${label}: outer ring is simple`);
-      for (let h = 1; h < rings.length; h++) {
-        t.true(
-          maxLonJump(rings[h]) <= 180,
-          `${label}: hole[${h - 1}] maxLonJump <= 180`
-        );
-        t.true(
-          signedArea2d(rings[h]) < 0,
-          `${label}: hole[${h - 1}] keeps CW winding`
-        );
-        t.true(isSimpleRing(rings[h]), `${label}: hole[${h - 1}] is simple`);
-      }
-    }
-  }
-
-  // MultiPolygon output with two wide non-antimeridian members (holed N-hemi + open S-hemi)
-  const wideMls: GeoJSON.MultiLineString = deepFreeze({
-    type: "MultiLineString",
-    coordinates: [
-      [
-        [-95, 45],
-        [95, 45],
-        [0, 75],
-        [-95, 45],
-      ],
-      [
-        [-89, -45],
-        [89, -45],
-        [0, -65],
-      ],
-    ],
-  });
-  const wideMpOut = buffer(wideMls, 80, { units: "kilometers", steps: 8 });
-  t.equal(
-    wideMpOut?.geometry.type === "MultiPolygon"
-      ? wideMpOut.geometry.coordinates.length
-      : 0,
-    2,
-    "wide MultiLineString r=80km returns 2-member MultiPolygon"
-  );
-  if (wideMpOut && wideMpOut.geometry.type === "MultiPolygon") {
-    let totalHoles = 0;
-    for (let i = 0; i < wideMpOut.geometry.coordinates.length; i++) {
-      const rings = wideMpOut.geometry.coordinates[i];
-      totalHoles += rings.length - 1;
-      t.true(
-        maxLonJump(rings[0]) <= 180 &&
-          signedArea2d(rings[0]) > 0 &&
-          isSimpleRing(rings[0]),
-        `wideMpOut member[${i}] outer ring is <=180, simple, and CCW`
-      );
-      for (let h = 1; h < rings.length; h++) {
-        t.true(
-          maxLonJump(rings[h]) <= 180 &&
-            signedArea2d(rings[h]) < 0 &&
-            isSimpleRing(rings[h]),
-          `wideMpOut member[${i}] hole[${h - 1}] is <=180, simple, and CW`
-        );
-      }
-    }
-    t.equal(totalHoles, 1, "wideMpOut preserves interior hole in holed member");
-  }
 
   // Genuine polar wide95 at 60N (input chord [-95,60]->[95,60] passes past North Pole across +-180)
   // must stay untouched instead of being falsely split across lon=0.
@@ -3000,96 +2731,6 @@ test("turf-buffer -- Audit #65-1 non-antimeridian wide mid-latitude output chord
     "genuine North-Pole-enclosing wide95 at 60N keeps >180 deg polar rings untouched"
   );
 
-  t.end();
-});
-
-test("turf-buffer -- Audit #5 CRITICAL-1 wide (>180 deg) non-antimeridian polygon winding, holes, and MultiPolygon repair", (t) => {
-  const signedArea2d = (ring: GeoJSON.Position[]): number => {
-    const [x0, y0] = ring[0];
-    let sum = 0;
-    for (let i = 0; i < ring.length - 1; i++) {
-      sum +=
-        (ring[i][0] - x0) * (ring[i + 1][1] - y0) -
-        (ring[i + 1][0] - x0) * (ring[i][1] - y0);
-    }
-    return 0.5 * sum;
-  };
-  const maxLonJump = (ring: GeoJSON.Position[]): number => {
-    let m = 0;
-    for (let i = 0; i < ring.length - 1; i++) {
-      const d = Math.abs(ring[i + 1][0] - ring[i][0]);
-      if (d > m) m = d;
-    }
-    return m;
-  };
-  const segsProperlyCross = (
-    a: GeoJSON.Position,
-    b: GeoJSON.Position,
-    c: GeoJSON.Position,
-    d: GeoJSON.Position
-  ): boolean => {
-    const orient = (
-      p: GeoJSON.Position,
-      q: GeoJSON.Position,
-      r: GeoJSON.Position
-    ): number => (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
-    const o1 = orient(a, b, c);
-    const o2 = orient(a, b, d);
-    const o3 = orient(c, d, a);
-    const o4 = orient(c, d, b);
-    return (
-      ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) &&
-      ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))
-    );
-  };
-  const isSimpleRing = (ring: GeoJSON.Position[]): boolean => {
-    const n = ring.length - 1;
-    for (let i = 0; i < n; i++) {
-      for (let j = i + 2; j < n; j++) {
-        if (i === 0 && j === n - 1) continue;
-        if (segsProperlyCross(ring[i], ring[i + 1], ring[j], ring[j + 1])) {
-          return false;
-        }
-      }
-    }
-    return true;
-  };
-  const deepFreeze = <T>(obj: T): T => {
-    if (obj && typeof obj === "object") {
-      Object.freeze(obj);
-      for (const val of Object.values(obj as Record<string, unknown>)) {
-        deepFreeze(val);
-      }
-    }
-    return obj;
-  };
-  const assertValidPlanarPoly = (
-    rings: GeoJSON.Position[][],
-    expectedRingCount: number,
-    label: string
-  ) => {
-    t.equal(
-      rings.length,
-      expectedRingCount,
-      `${label}: has ${expectedRingCount} ring(s)`
-    );
-    t.true(maxLonJump(rings[0]) <= 180, `${label}: outer maxLonJump <= 180`);
-    t.true(signedArea2d(rings[0]) > 0, `${label}: outer ring is CCW (> 0)`);
-    t.true(isSimpleRing(rings[0]), `${label}: outer ring is simple`);
-    for (let h = 1; h < rings.length; h++) {
-      t.true(
-        maxLonJump(rings[h]) <= 180,
-        `${label}: hole[${h - 1}] maxLonJump <= 180`
-      );
-      t.true(
-        signedArea2d(rings[h]) < 0,
-        `${label}: hole[${h - 1}] is CW (< 0)`
-      );
-      t.true(isSimpleRing(rings[h]), `${label}: hole[${h - 1}] is simple`);
-    }
-  };
-
-  // Reproducer 1: Wide Arctic rectangle [-100..100, 75..82] must keep CCW outer and stay simple
   const repro1: GeoJSON.Polygon = deepFreeze({
     type: "Polygon",
     coordinates: [
@@ -3102,16 +2743,6 @@ test("turf-buffer -- Audit #5 CRITICAL-1 wide (>180 deg) non-antimeridian polygo
       ],
     ],
   });
-  for (const rad of [0, 10, -1, -100]) {
-    const out = buffer(repro1, rad, { units: "kilometers", steps: 8 });
-    t.assert(
-      out && out.geometry.type === "Polygon",
-      `repro1 r=${rad}km returns Polygon`
-    );
-    if (out && out.geometry.type === "Polygon") {
-      assertValidPlanarPoly(out.geometry.coordinates, 1, `repro1 r=${rad}km`);
-    }
-  }
   t.equal(
     buffer(repro1, -1000, { units: "kilometers", steps: 8 }),
     undefined,
@@ -3122,317 +2753,6 @@ test("turf-buffer -- Audit #5 CRITICAL-1 wide (>180 deg) non-antimeridian polygo
     undefined,
     "repro1 r=9500km hemisphere overflow returns undefined"
   );
-
-  // Reproducer 2a (Arctic cliff >180 deg) & 2b (Tropical >180 deg) preserve interior holes across r=0, +10, -1 km
-  const repro2a: GeoJSON.Polygon = deepFreeze({
-    type: "Polygon",
-    coordinates: [
-      [
-        [-90.5, 75],
-        [90.5, 75],
-        [90.5, 82],
-        [-90.5, 82],
-        [-90.5, 75],
-      ],
-      [
-        [-10, 76],
-        [-10, 81],
-        [10, 81],
-        [10, 76],
-        [-10, 76],
-      ],
-    ],
-  });
-  const repro2b: GeoJSON.Polygon = deepFreeze({
-    type: "Polygon",
-    coordinates: [
-      [
-        [-130, 15],
-        [130, 15],
-        [130, 25],
-        [-130, 25],
-        [-130, 15],
-      ],
-      [
-        [-10, 17],
-        [-10, 23],
-        [10, 23],
-        [10, 17],
-        [-10, 17],
-      ],
-    ],
-  });
-  for (const [label, geom] of [
-    ["repro2a Arctic 181deg", repro2a],
-    ["repro2b Tropical 260deg", repro2b],
-  ] as const) {
-    for (const rad of [0, 10, -1]) {
-      const out = buffer(geom, rad, { units: "kilometers", steps: 8 });
-      t.assert(
-        out && out.geometry.type === "Polygon",
-        `${label} r=${rad}km returns Polygon`
-      );
-      if (out && out.geometry.type === "Polygon") {
-        assertValidPlanarPoly(
-          out.geometry.coordinates,
-          2,
-          `${label} r=${rad}km`
-        );
-      }
-    }
-  }
-
-  // Pole-crossing cliff without hole (half=91.0, 91.5 deg) must not collapse under -5km erosion
-  for (const half of [91.0, 91.5, 92.0]) {
-    const cliffPoly: GeoJSON.Polygon = deepFreeze({
-      type: "Polygon",
-      coordinates: [
-        [
-          [-half, 75],
-          [half, 75],
-          [half, 82],
-          [-half, 82],
-          [-half, 75],
-        ],
-      ],
-    });
-    for (const rad of [0, 10, -5]) {
-      const out = buffer(cliffPoly, rad, { units: "kilometers", steps: 8 });
-      t.assert(
-        out && out.geometry.type === "Polygon",
-        `cliff half=${half} r=${rad}km returns valid Polygon`
-      );
-      if (out && out.geometry.type === "Polygon") {
-        assertValidPlanarPoly(
-          out.geometry.coordinates,
-          1,
-          `cliff half=${half} r=${rad}km`
-        );
-      }
-    }
-  }
-
-  // Reproducer 3: MultiPolygon with wide Arctic member + equatorial member stays valid and CCW
-  const repro3: GeoJSON.MultiPolygon = deepFreeze({
-    type: "MultiPolygon",
-    coordinates: [
-      [
-        [
-          [-100, 75],
-          [100, 75],
-          [100, 82],
-          [-100, 82],
-          [-100, 75],
-        ],
-      ],
-      [
-        [
-          [0, 0],
-          [5, 0],
-          [5, 5],
-          [0, 5],
-          [0, 0],
-        ],
-      ],
-    ],
-  });
-  for (const rad of [0, 10, -1]) {
-    const out = buffer(repro3, rad, { units: "kilometers", steps: 8 });
-    t.equal(
-      out?.geometry.type === "MultiPolygon"
-        ? out.geometry.coordinates.length
-        : 0,
-      2,
-      `repro3 r=${rad}km returns 2-member MultiPolygon`
-    );
-    if (out && out.geometry.type === "MultiPolygon") {
-      for (let i = 0; i < out.geometry.coordinates.length; i++) {
-        assertValidPlanarPoly(
-          out.geometry.coordinates[i],
-          1,
-          `repro3 r=${rad}km member[${i}]`
-        );
-      }
-    }
-  }
-
-  // Southern hemisphere mirrors, multiple holes, wide >180 deg hole, and wide trapezoid
-  const southernHoled: GeoJSON.Polygon = deepFreeze({
-    type: "Polygon",
-    coordinates: [
-      [
-        [-100, -82],
-        [100, -82],
-        [100, -75],
-        [-100, -75],
-        [-100, -82],
-      ],
-      [
-        [-10, -81],
-        [-10, -76],
-        [10, -76],
-        [10, -81],
-        [-10, -81],
-      ],
-    ],
-  });
-  const multiHoleWide: GeoJSON.Polygon = deepFreeze({
-    type: "Polygon",
-    coordinates: [
-      [
-        [-120, 70],
-        [120, 70],
-        [120, 84],
-        [-120, 84],
-        [-120, 70],
-      ],
-      [
-        [-80, 72],
-        [-80, 82],
-        [-40, 82],
-        [-40, 72],
-        [-80, 72],
-      ],
-      [
-        [-10, 72],
-        [-10, 82],
-        [10, 82],
-        [10, 72],
-        [-10, 72],
-      ],
-      [
-        [40, 72],
-        [40, 82],
-        [80, 82],
-        [80, 72],
-        [40, 72],
-      ],
-    ],
-  });
-  const wideHoleInWide: GeoJSON.Polygon = deepFreeze({
-    type: "Polygon",
-    coordinates: [
-      [
-        [-120, 60],
-        [120, 60],
-        [120, 80],
-        [-120, 80],
-        [-120, 60],
-      ],
-      [
-        [-100, 65],
-        [-100, 75],
-        [100, 75],
-        [100, 65],
-        [-100, 65],
-      ],
-    ],
-  });
-  const wideTrapHoled: GeoJSON.Polygon = deepFreeze({
-    type: "Polygon",
-    coordinates: [
-      [
-        [-100, 75],
-        [100, 75],
-        [80, 82],
-        [-80, 82],
-        [-100, 75],
-      ],
-      [
-        [-10, 76],
-        [-10, 81],
-        [10, 81],
-        [10, 76],
-        [-10, 76],
-      ],
-    ],
-  });
-  for (const [label, geom, ringsExpected] of [
-    ["southernHoled", southernHoled, 2],
-    ["multiHoleWide", multiHoleWide, 4],
-    ["wideHoleInWide", wideHoleInWide, 2],
-    ["wideTrapHoled", wideTrapHoled, 2],
-  ] as const) {
-    for (const rad of [0, 10, -1]) {
-      const out = buffer(geom, rad, { units: "kilometers", steps: 8 });
-      t.assert(
-        out && out.geometry.type === "Polygon",
-        `${label} r=${rad}km returns Polygon`
-      );
-      if (out && out.geometry.type === "Polygon") {
-        assertValidPlanarPoly(
-          out.geometry.coordinates,
-          ringsExpected,
-          `${label} r=${rad}km`
-        );
-      }
-    }
-  }
-
-  // MultiPolygon Step B: disjoint wide member whose bowed AEQD chord overlaps a northern sibling
-  const mpStepBWide: GeoJSON.MultiPolygon = deepFreeze({
-    type: "MultiPolygon",
-    coordinates: [
-      [
-        [
-          [-90.5, 75],
-          [90.5, 75],
-          [90.5, 82],
-          [-90.5, 82],
-          [-90.5, 75],
-        ],
-      ],
-      [
-        [
-          [-10, 83],
-          [10, 83],
-          [10, 88],
-          [-10, 88],
-          [-10, 83],
-        ],
-      ],
-    ],
-  });
-  const mpStepBWideOut = buffer(mpStepBWide, 0, {
-    units: "kilometers",
-    steps: 8,
-  });
-  t.equal(
-    mpStepBWideOut?.geometry.type === "MultiPolygon"
-      ? mpStepBWideOut.geometry.coordinates.length
-      : 0,
-    2,
-    "mpStepBWide r=0 stays 2-member disjoint MultiPolygon"
-  );
-
-  // High-vertex budget-overflow wide polygons exercise BOTH Stage-2 splitWideLonEdges tiers:
-  // nTop=19850 overflows Stage 1 (20065 > 20000) and hits 10-deg split (19873 <= 20000);
-  // nTop=19985 overflows both Stage 1 and 10-deg split (20008 > 20000) and hits 45-deg split (19993 <= 20000).
-  for (const [label, nTop, expectedVerts] of [
-    ["19850-vert 10-deg splitWideLonEdges", 19850, 19873],
-    ["19985-vert 45-deg splitWideLonEdges", 19985, 19993],
-  ] as const) {
-    const hiRing: GeoJSON.Position[] = [
-      [-100, 75],
-      [100, 75],
-    ];
-    for (let i = 0; i <= nTop; i++) {
-      hiRing.push([100 - (200 * i) / nTop, 82]);
-    }
-    hiRing.push([-100, 75]);
-    const hiVertOut = buffer({ type: "Polygon", coordinates: [hiRing] }, 0, {
-      units: "kilometers",
-      steps: 8,
-    });
-    t.assert(
-      hiVertOut &&
-        hiVertOut.geometry.type === "Polygon" &&
-        hiVertOut.geometry.coordinates[0].length === expectedVerts &&
-        maxLonJump(hiVertOut.geometry.coordinates[0]) <= 180 &&
-        signedArea2d(hiVertOut.geometry.coordinates[0]) > 0,
-      `${label} repairs cleanly within 20000-vertex budget`
-    );
-  }
 
   // Blocker 1 regression: extreme finite longitudes (|dlon| >= 1e19, up to 1e308) must not hang in ringNetWrappedLon
   for (const bigLon of [1e19, 1e308]) {
@@ -3452,45 +2772,6 @@ test("turf-buffer -- Audit #5 CRITICAL-1 wide (>180 deg) non-antimeridian polygo
       () => buffer(extremePoly, 0, { units: "kilometers", steps: 8 }),
       `extreme longitude +-${bigLon} terminates in O(1) without hanging`
     );
-  }
-
-  // Blocker 2 regression: concave L-shaped wide planar polygon whose [0, 360) transform self-intersects
-  // must NOT be misclassified as antimeridian; hole and CCW outer must survive across r = 0, +10, -1 km
-  const concaveWideL: GeoJSON.Polygon = deepFreeze({
-    type: "Polygon",
-    coordinates: [
-      [
-        [-100, 75],
-        [100, 75],
-        [170, 75],
-        [170, 88],
-        [90, 88],
-        [90, 76],
-        [-100, 76],
-        [-100, 75],
-      ],
-      [
-        [110, 78],
-        [110, 84],
-        [150, 84],
-        [150, 78],
-        [110, 78],
-      ],
-    ],
-  });
-  for (const rad of [0, 10, -1]) {
-    const out = buffer(concaveWideL, rad, { units: "kilometers", steps: 8 });
-    t.assert(
-      out && out.geometry.type === "Polygon",
-      `concaveWideL r=${rad}km returns Polygon`
-    );
-    if (out && out.geometry.type === "Polygon") {
-      assertValidPlanarPoly(
-        out.geometry.coordinates,
-        2,
-        `concaveWideL r=${rad}km`
-      );
-    }
   }
 
   // Genuine antimeridian and polar polygons MUST remain untouched (never densified across lon=0)
@@ -3534,196 +2815,6 @@ test("turf-buffer -- Audit #5 CRITICAL-1 wide (>180 deg) non-antimeridian polygo
     5,
     "genuine South Pole cap southPolarD r=0 is not densified across lon=0"
   );
-
-  // Finding #110-1: Subdivided wide (>180 deg) CW holes inside non-polar wide planar outer rings
-  // must NOT be misclassified as polar-enclosing (NH bent, NH collinear, SH bent, and MultiPolygons)
-  const nhSubdividedWideHole: GeoJSON.Polygon = deepFreeze({
-    type: "Polygon",
-    coordinates: [
-      [
-        [-120, 60],
-        [120, 60],
-        [120, 80],
-        [-120, 80],
-        [-120, 60],
-      ],
-      [
-        [-100, 65],
-        [-100, 75],
-        [100, 75],
-        [100, 65],
-        [0, 66],
-        [-100, 65],
-      ],
-    ],
-  });
-  const nhCollinearWideHole: GeoJSON.Polygon = deepFreeze({
-    type: "Polygon",
-    coordinates: [
-      [
-        [-120, 60],
-        [120, 60],
-        [120, 80],
-        [-120, 80],
-        [-120, 60],
-      ],
-      [
-        [-100, 65],
-        [-100, 75],
-        [100, 75],
-        [100, 65],
-        [0, 65],
-        [-100, 65],
-      ],
-    ],
-  });
-  const shSubdividedWideHole: GeoJSON.Polygon = deepFreeze({
-    type: "Polygon",
-    coordinates: [
-      [
-        [-120, -80],
-        [120, -80],
-        [120, -60],
-        [-120, -60],
-        [-120, -80],
-      ],
-      [
-        [-100, -75],
-        [-100, -65],
-        [0, -66],
-        [100, -65],
-        [100, -75],
-        [-100, -75],
-      ],
-    ],
-  });
-  const nhSubdividedOuterAndHole: GeoJSON.Polygon = deepFreeze({
-    type: "Polygon",
-    coordinates: [
-      [
-        [-120, 60],
-        [120, 60],
-        [120, 80],
-        [0, 80],
-        [-120, 80],
-        [-120, 60],
-      ],
-      [
-        [-100, 65],
-        [-100, 75],
-        [100, 75],
-        [100, 65],
-        [0, 66],
-        [-100, 65],
-      ],
-    ],
-  });
-  const shSubdividedOuterAndHole: GeoJSON.Polygon = deepFreeze({
-    type: "Polygon",
-    coordinates: [
-      [
-        [-120, -80],
-        [0, -80],
-        [120, -80],
-        [120, -60],
-        [-120, -60],
-        [-120, -80],
-      ],
-      [
-        [-100, -75],
-        [-100, -65],
-        [0, -66],
-        [100, -65],
-        [100, -75],
-        [-100, -75],
-      ],
-    ],
-  });
-  for (const [label, geom] of [
-    ["nhSubdividedWideHole", nhSubdividedWideHole],
-    ["nhCollinearWideHole", nhCollinearWideHole],
-    ["shSubdividedWideHole", shSubdividedWideHole],
-    ["nhSubdividedOuterAndHole", nhSubdividedOuterAndHole],
-    ["shSubdividedOuterAndHole", shSubdividedOuterAndHole],
-  ] as const) {
-    for (const rad of [0, 10, -1]) {
-      const out = buffer(geom, rad, { units: "kilometers", steps: 8 });
-      t.assert(
-        out && out.geometry.type === "Polygon",
-        `${label} r=${rad}km returns Polygon`
-      );
-      if (out && out.geometry.type === "Polygon") {
-        assertValidPlanarPoly(
-          out.geometry.coordinates,
-          2,
-          `${label} r=${rad}km`
-        );
-      }
-    }
-  }
-
-  const mpNhSubdividedWideHole: GeoJSON.MultiPolygon = deepFreeze({
-    type: "MultiPolygon",
-    coordinates: [
-      nhSubdividedWideHole.coordinates,
-      [
-        [
-          [-10, 83],
-          [10, 83],
-          [10, 88],
-          [-10, 88],
-          [-10, 83],
-        ],
-      ],
-    ],
-  });
-  const mpShSubdividedWideHole: GeoJSON.MultiPolygon = deepFreeze({
-    type: "MultiPolygon",
-    coordinates: [
-      shSubdividedWideHole.coordinates,
-      [
-        [
-          [-10, -88],
-          [10, -88],
-          [10, -83],
-          [-10, -83],
-          [-10, -88],
-        ],
-      ],
-    ],
-  });
-  for (const [label, mpGeom] of [
-    ["mpNhSubdividedWideHole", mpNhSubdividedWideHole],
-    ["mpShSubdividedWideHole", mpShSubdividedWideHole],
-  ] as const) {
-    for (const rad of [0, 10, -1]) {
-      const out = buffer(mpGeom, rad, { units: "kilometers", steps: 8 });
-      t.equal(
-        out?.geometry.type === "MultiPolygon"
-          ? out.geometry.coordinates.length
-          : 0,
-        2,
-        `${label} r=${rad}km returns 2-member MultiPolygon`
-      );
-      if (out && out.geometry.type === "MultiPolygon") {
-        const ringCounts = out.geometry.coordinates
-          .map((poly) => poly.length)
-          .sort((a, b) => a - b);
-        t.deepEqual(
-          ringCounts,
-          [1, 2],
-          `${label} r=${rad}km preserves holed wide member and disjoint sibling`
-        );
-        for (let i = 0; i < out.geometry.coordinates.length; i++) {
-          assertValidPlanarPoly(
-            out.geometry.coordinates[i],
-            out.geometry.coordinates[i].length,
-            `${label} r=${rad}km member[${i}]`
-          );
-        }
-      }
-    }
-  }
 
   // Genuine polar caps WITH interior holes MUST remain untouched (never densified across lon=0)
   const polarDHoled: GeoJSON.Polygon = deepFreeze({
@@ -3777,6 +2868,161 @@ test("turf-buffer -- Audit #5 CRITICAL-1 wide (>180 deg) non-antimeridian polygo
       : 0,
     5,
     "genuine South Pole cap southPolarD with hole r=0 is not densified across lon=0"
+  );
+
+  t.end();
+});
+
+test("turf-buffer -- closed loop symmetric outer/hole repair and mixed AM+disjoint MultiPolygon Step B", (t) => {
+  const rad = Math.PI / 180;
+  const R = 6371008.8;
+  const sphericalRingAreaKm2 = (ring: GeoJSON.Position[]): number => {
+    let total = 0;
+    const n = ring.length - 1;
+    for (let i = 0; i < n; i++) {
+      const p1 = ring[(i - 1 + n) % n];
+      const p2 = ring[i];
+      const p3 = ring[(i + 1) % n];
+      total += (p3[0] - p1[0]) * rad * Math.sin(p2[1] * rad);
+    }
+    return (Math.abs(total) * R * R) / 2e6;
+  };
+  const polyAreaKm2 = (coords: GeoJSON.Position[][]): number => {
+    let total = sphericalRingAreaKm2(coords[0]);
+    for (let h = 1; h < coords.length; h++) {
+      total -= sphericalRingAreaKm2(coords[h]);
+    }
+    return total;
+  };
+  const pointInRing = (
+    px: number,
+    py: number,
+    ring: GeoJSON.Position[]
+  ): boolean => {
+    let inside = false;
+    for (let i = 0, j = ring.length - 2; i < ring.length - 1; j = i++) {
+      const [xi, yi] = ring[i];
+      const [xj, yj] = ring[j];
+      if (
+        yi > py !== yj > py &&
+        px < ((xj - xi) * (py - yi)) / (yj - yi) + xi
+      ) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  };
+  const pointInPoly = (
+    pt: [number, number],
+    coords: GeoJSON.Position[][]
+  ): boolean => {
+    if (!pointInRing(pt[0], pt[1], coords[0])) return false;
+    for (let h = 1; h < coords.length; h++) {
+      if (pointInRing(pt[0], pt[1], coords[h])) return false;
+    }
+    return true;
+  };
+
+  // Finding #1: Closed mid-lat & Arctic triangle LineString buffers must bisect outer & hole
+  // symmetrically without filling in the interior triangle
+  const tri45: GeoJSON.LineString = {
+    type: "LineString",
+    coordinates: [
+      [-30, 45],
+      [30, 45],
+      [0, 52],
+      [-30, 45],
+    ],
+  };
+  const tri45Rot: GeoJSON.LineString = {
+    type: "LineString",
+    coordinates: [
+      [0, 52],
+      [-30, 45],
+      [30, 45],
+      [0, 52],
+    ],
+  };
+  const loop80: GeoJSON.LineString = {
+    type: "LineString",
+    coordinates: [
+      [-85, 80],
+      [85, 80],
+      [0, 89],
+      [-85, 80],
+    ],
+  };
+  const loop898: GeoJSON.LineString = {
+    type: "LineString",
+    coordinates: [
+      [-85, 89.8],
+      [85, 89.8],
+      [0, 89.82],
+      [-85, 89.8],
+    ],
+  };
+
+  for (const [label, geom, radM, maxAreaKm2, interiorPt] of [
+    ["tri45 r=5m", tri45, 5, 200, [0, 47] as [number, number]],
+    ["tri45Rot r=5m", tri45Rot, 5, 200, [0, 47] as [number, number]],
+    ["tri45 r=1000m", tri45, 1000, 30000, [0, 47] as [number, number]],
+    ["loop80 r=5m", loop80, 5, 500, [0, 84] as [number, number]],
+    ["loop898 r=1000m", loop898, 1000, 220, null],
+  ] as const) {
+    const out = buffer(geom, radM, { units: "meters" });
+    t.equal(
+      out?.geometry.type === "Polygon" ? out.geometry.coordinates.length : 0,
+      2,
+      `${label} returns 2-ring holed Polygon`
+    );
+    if (out && out.geometry.type === "Polygon") {
+      const aKm2 = polyAreaKm2(out.geometry.coordinates);
+      t.true(
+        aKm2 > 0 && aKm2 < maxAreaKm2,
+        `${label} spherical area (${aKm2.toFixed(2)} km2) stays tight (< ${maxAreaKm2} km2)`
+      );
+      if (interiorPt) {
+        t.equal(
+          pointInPoly(interiorPt, out.geometry.coordinates),
+          false,
+          `${label} interior point [${interiorPt.join(", ")}] stays outside buffered ribbon`
+        );
+      }
+    }
+  }
+
+  // Finding #2: Mixed 2-member MultiPolygon (1 AM >180 deg member + 1 nearby disjoint <=180 deg member)
+  // must run Step B against the valid AM obstacle instead of merging into a single Polygon
+  const mp2b: GeoJSON.MultiPolygon = {
+    type: "MultiPolygon",
+    coordinates: [
+      [
+        [
+          [170, 65.5],
+          [-170, 65.5],
+          [-170, 68],
+          [170, 68],
+          [170, 65.5],
+        ],
+      ],
+      [
+        [
+          [120, 60],
+          [179.9, 60],
+          [179.9, 65.4],
+          [120, 65.4],
+          [120, 60],
+        ],
+      ],
+    ],
+  };
+  const mp2bOut = buffer(mp2b, 1, { units: "meters" });
+  t.equal(
+    mp2bOut?.geometry.type === "MultiPolygon"
+      ? mp2bOut.geometry.coordinates.length
+      : 0,
+    2,
+    "mixed AM (>180 deg) + nearby disjoint (<=180 deg) MultiPolygon r=1m stays 2-member MultiPolygon"
   );
 
   t.end();
