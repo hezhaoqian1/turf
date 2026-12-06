@@ -36,6 +36,7 @@ const MAX_BUFFER_RADIUS_METERS = (Math.PI * earthRadius) / 2;
 
 const HALF_PI = Math.PI / 2;
 const TWO_PI = 2 * Math.PI;
+const DEG_TO_RAD = Math.PI / 180;
 const DENSIFY_STEPS_DEG: readonly number[] = [1.0, 0.25];
 const MAX_DENSIFIED_VERTICES = 20000;
 const MAX_BISECT_ROUNDS = 20;
@@ -639,33 +640,35 @@ function densifyPolygonUniform(
   return subdivided ? outRings : null;
 }
 
-// Evaluates and validates a mapped edge midpoint; returns "skip" on float underflow or null on domain violation
+// Evaluates and memoizes a mapped edge midpoint; returns "skip" on underflow or null on domain violation
 function evalEdgeMidpoint(
-  aSrc: Position,
-  bSrc: Position,
-  aDst: Position,
-  bDst: Position,
+  k: number,
+  i: number,
+  sR: Position[],
+  dR: Position[],
   mapPoint: (pt: Position) => Position | null,
-  checkLonJump: boolean
+  checkLonJump: boolean,
+  midCache: Map<string, [Position, Position]>
 ): [Position, Position] | "skip" | null {
-  const mx = 0.5 * (aSrc[0] + bSrc[0]);
-  const my = 0.5 * (aSrc[1] + bSrc[1]);
-  if (
-    (mx === aSrc[0] && my === aSrc[1]) ||
-    (mx === bSrc[0] && my === bSrc[1])
-  ) {
-    return "skip";
-  }
-  const mS: Position = [mx, my];
-  const mD = mapPoint(mS);
+  const key = `${k}:${i}`;
+  const hit = midCache.get(key);
+  if (hit !== undefined) return hit;
+  const [ax, ay] = sR[i];
+  const [bx, by] = sR[i + 1];
+  const mx = 0.5 * (ax + bx);
+  const my = 0.5 * (ay + by);
+  if ((mx === ax && my === ay) || (mx === bx && my === by)) return "skip";
+  const mD = mapPoint([mx, my]);
   if (!mD || !Number.isFinite(mD[0]) || !Number.isFinite(mD[1])) return null;
   if (
     checkLonJump &&
-    (Math.abs(mD[0] - aDst[0]) > 180 || Math.abs(bDst[0] - mD[0]) > 180)
+    (Math.abs(mD[0] - dR[i][0]) > 180 || Math.abs(dR[i + 1][0] - mD[0]) > 180)
   ) {
     return null;
   }
-  return [mS, mD];
+  const res: [Position, Position] = [[mx, my], mD];
+  midCache.set(key, res);
+  return res;
 }
 
 // Marks sagitta edges of one ring (overlapping targetBox when given, else >= 0.25 * maxSag);
@@ -685,22 +688,9 @@ function markRingSagitta(
   let maxSag = 0;
   let markedTarget = false;
   for (let i = 0; i < n; i++) {
-    const key = `${k}:${i}`;
-    let ev: [Position, Position] | "skip" | null | undefined =
-      midCache.get(key);
-    if (ev === undefined) {
-      ev = evalEdgeMidpoint(
-        sR[i],
-        sR[i + 1],
-        dR[i],
-        dR[i + 1],
-        mapPoint,
-        checkLonJump
-      );
-      if (ev === null) return false;
-      if (ev === "skip") continue;
-      midCache.set(key, ev);
-    }
+    const ev = evalEdgeMidpoint(k, i, sR, dR, mapPoint, checkLonJump, midCache);
+    if (ev === null) return false;
+    if (ev === "skip") continue;
     const [ax, ay] = dR[i];
     const [bx, by] = dR[i + 1];
     const [mx, my] = ev[1];
@@ -723,6 +713,81 @@ function markRingSagitta(
     const thresh = 0.25 * maxSag;
     for (let i = 0; i < n; i++) {
       if (sags[i] >= thresh) edgeSet.add(i);
+    }
+  }
+  return true;
+}
+
+// Mirrors inverse bisection marks between close anti-parallel sibling-ring edges
+function mirrorSiblingEdges(
+  base: number,
+  src: Position[][],
+  dst: Position[][],
+  sets: Set<number>[],
+  mapPt: (pt: Position) => Position | null,
+  cache: Map<string, [Position, Position]>,
+  matchLen: boolean
+): boolean {
+  const b0 = computeRingBBox(src[0]);
+  const ax = b0[3] - b0[1] > b0[2] - b0[0] ? 1 : 0;
+  // [ring, edge, midX, midY, dx, dy, len, lo, hi, marked(0|1)]
+  const edges: number[][] = [];
+  for (let r = 0; r < src.length; r++) {
+    const sR = src[r];
+    for (let i = 0; i < sR.length - 1; i++) {
+      const [x1, y1] = sR[i];
+      const [x2, y2] = sR[i + 1];
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const len = Math.hypot(dx, dy);
+      if (len === 0) continue;
+      const mx = 0.5 * (x1 + x2);
+      const my = 0.5 * (y1 + y2);
+      const mc = ax ? my : mx;
+      const h = 0.5 * Math.abs(ax ? dy : dx) + len;
+      const m = sets[base + r].has(i) ? 1 : 0;
+      edges.push([r, i, mx, my, dx, dy, len, mc - h, mc + h, m]);
+    }
+  }
+  edges.sort((a, b) => a[7] - b[7]);
+  const tryMark = (r: number, i: number, dp: number): boolean => {
+    const dR = dst[r];
+    const ev = evalEdgeMidpoint(base + r, i, src[r], dR, mapPt, true, cache);
+    if (ev === null) return false;
+    if (ev === "skip") return true;
+    const [mx, my] = ev[1];
+    const [x0, y0] = dR[i];
+    const [x1, y1] = dR[i + 1];
+    const dl = (mx - 0.5 * (x0 + x1)) * Math.cos(my * DEG_TO_RAD);
+    const s = Math.hypot(dl, my - 0.5 * (y0 + y1));
+    if (s * DEG_TO_RAD * earthRadius > 0.25 * dp) sets[base + r].add(i);
+    return true;
+  };
+  for (let u = 0; u < edges.length; u++) {
+    const a = edges[u];
+    const [ar, ai, amx, amy, adx, ady, al] = a;
+    for (let v = u + 1; v < edges.length; v++) {
+      const b = edges[v];
+      if (b[7] > a[8]) break;
+      const [br, bi, bmx, bmy, bdx, bdy, bl] = b;
+      if (ar === br || al > 4 * bl || bl > 4 * al) continue;
+      const mB =
+        (a[9] > 0 || (matchLen && bl > 1.75 * al)) && !sets[base + br].has(bi);
+      const mA =
+        (b[9] > 0 || (matchLen && al > 1.75 * bl)) && !sets[base + ar].has(ai);
+      const dot = adx * bdx + ady * bdy;
+      if ((!mA && !mB) || dot > -0.9 * al * bl) continue;
+      const rx = bmx - amx;
+      const ry = bmy - amy;
+      const mn = al < bl ? al : bl;
+      const ov = 0.5 * (al - dot / al) - Math.abs(rx * adx + ry * ady) / al;
+      if (ov <= 0.1 * mn) continue;
+      const dp = Math.abs(
+        al >= bl ? (rx * ady - ry * adx) / al : (rx * bdy - ry * bdx) / bl
+      );
+      if (dp > 2 * mn) continue;
+      if (mB && !tryMark(br, bi, dp)) return false;
+      if (mA && !tryMark(ar, ai, dp)) return false;
     }
   }
   return true;
@@ -772,6 +837,17 @@ function bisectPolygonsAdaptive(
 
     // In the same round, also mark sagitta edges for flipped rings and holes failing outer containment
     const midCache = new Map<string, [Position, Position]>();
+    const markSag = (k: number, p: number, r: number, box: BBox2D | null) =>
+      markRingSagitta(
+        k,
+        curSrc[p][r],
+        curDst[p][r],
+        mapPoint,
+        checkLonJump,
+        box,
+        edgeSets[k],
+        midCache
+      );
     for (let p = 0; p < curDst.length; p++) {
       if (!eligible[p] || polyFlatStart[p] < 0) continue;
       const base = polyFlatStart[p];
@@ -780,20 +856,7 @@ function bisectPolygonsAdaptive(
         const sA = ringSignedArea(curSrc[p][r]);
         const dA = ringSignedArea(curDst[p][r]);
         if (cleanRings[base + r].length < 4 || dA === 0 || sA * dA >= 0) {
-          if (
-            !markRingSagitta(
-              base + r,
-              curSrc[p][r],
-              curDst[p][r],
-              mapPoint,
-              checkLonJump,
-              null,
-              edgeSets[base + r],
-              midCache
-            )
-          ) {
-            return null;
-          }
+          if (!markSag(base + r, p, r, null)) return null;
         }
       }
       if (nRings > 1 && cleanRings[base].length >= 4) {
@@ -816,31 +879,11 @@ function bisectPolygonsAdaptive(
               }
             }
           }
-          if (holeFails) {
-            if (
-              !markRingSagitta(
-                base,
-                curSrc[p][0],
-                curDst[p][0],
-                mapPoint,
-                checkLonJump,
-                holeBox,
-                edgeSets[base],
-                midCache
-              ) ||
-              !markRingSagitta(
-                base + h,
-                curSrc[p][h],
-                curDst[p][h],
-                mapPoint,
-                checkLonJump,
-                null,
-                edgeSets[base + h],
-                midCache
-              )
-            ) {
-              return null;
-            }
+          if (
+            holeFails &&
+            (!markSag(base, p, 0, holeBox) || !markSag(base + h, p, h, null))
+          ) {
+            return null;
           }
         }
       }
@@ -852,17 +895,23 @@ function bisectPolygonsAdaptive(
     if (markedCount === 0) {
       for (let k = 0; k < owner.length; k++) {
         const [p, r] = owner[k];
-        if (!eligible[p]) continue;
+        if (eligible[p] && !markSag(k, p, r, null)) return null;
+      }
+      markedCount = edgeSets.reduce((acc, s) => acc + s.size, 0);
+    }
+    if (checkLonJump) {
+      for (let p = 0; p < curDst.length; p++) {
+        const b = polyFlatStart[p];
+        if (!eligible[p] || b < 0 || curDst[p].length < 2) continue;
         if (
-          !markRingSagitta(
-            k,
-            curSrc[p][r],
-            curDst[p][r],
+          !mirrorSiblingEdges(
+            b,
+            curSrc[p],
+            curDst[p],
+            edgeSets,
             mapPoint,
-            checkLonJump,
-            null,
-            edgeSets[k],
-            midCache
+            midCache,
+            round === 0
           )
         ) {
           return null;
@@ -888,16 +937,15 @@ function bisectPolygonsAdaptive(
       const outD: Position[] = [dR[0]];
       for (let i = 0; i < sR.length - 1; i++) {
         if (edgeSets[k].has(i)) {
-          const ev =
-            midCache.get(`${k}:${i}`) ??
-            evalEdgeMidpoint(
-              sR[i],
-              sR[i + 1],
-              dR[i],
-              dR[i + 1],
-              mapPoint,
-              checkLonJump
-            );
+          const ev = evalEdgeMidpoint(
+            k,
+            i,
+            sR,
+            dR,
+            mapPoint,
+            checkLonJump,
+            midCache
+          );
           if (ev === null) return null;
           if (ev !== "skip") {
             outS.push(ev[0]);
@@ -928,12 +976,28 @@ function repairSinglePolygon(
   isForward: boolean,
   maxVerts: number
 ): { src: Position[][]; dst: Position[][]; verts: number } | null {
+  const isFlipped = (s: Position[][], d: Position[][]): boolean =>
+    isForward ? hasOrientationFlipped(s, d) : hasOrientationFlipped(d, s);
   const isOk = (s: Position[][][], d: Position[][][]): boolean =>
-    !(isForward
-      ? hasOrientationFlipped(s[0], d[0])
-      : hasOrientationFlipped(d[0], s[0])) && isPolygonValid2d(d[0]);
+    !isFlipped(s[0], d[0]) && isPolygonValid2d(d[0]);
+  const adapt = (
+    s: Position[][][],
+    d: Position[][][],
+    bud: number,
+    ok: (s: Position[][][], d: Position[][][]) => boolean
+  ) =>
+    bisectPolygonsAdaptive(
+      s,
+      d,
+      s.map(() => true),
+      mapPt,
+      !isForward,
+      bud,
+      ok
+    );
+  const llRings = isForward ? srcRings : dstRings;
 
-  if (maxPolygonLonJump(isForward ? srcRings : dstRings) <= 180) {
+  if (maxPolygonLonJump(llRings) <= 180) {
     if (isOk([srcRings], [dstRings])) return null;
     if (isForward && !isPolygonValid2d(srcRings)) return null;
 
@@ -958,55 +1022,62 @@ function repairSinglePolygon(
     }
 
     const adapted =
-      bisectPolygonsAdaptive(
-        [baseSrc],
-        [baseDst],
-        [true],
-        mapPt,
-        !isForward,
-        maxVerts,
-        isOk
-      ) ??
+      adapt([baseSrc], [baseDst], maxVerts, isOk) ??
       (baseSrc !== srcRings
-        ? bisectPolygonsAdaptive(
-            [srcRings],
-            [dstRings],
-            [true],
-            mapPt,
-            !isForward,
-            maxVerts,
-            isOk
-          )
+        ? adapt([srcRings], [dstRings], maxVerts, isOk)
         : null);
-    if (adapted !== null) {
-      return { src: adapted.src[0], dst: adapted.dst[0], verts: adapted.verts };
-    }
+    return adapted !== null
+      ? { src: adapted.src[0], dst: adapted.dst[0], verts: adapted.verts }
+      : null;
   }
 
-  // On inverse unprojection of a > 180 deg polar/antimeridian outer ring, still repair <= 180 deg holes
-  if (isForward || dstRings.length <= 1) return null;
+  // For > 180 deg polar/antimeridian outer rings, repair <= 180 deg holes individually and jointly
+  if (llRings.length <= 1 || maxRingLonJump(llRings[0]) <= 180) return null;
   const curSrc = srcRings.slice();
   const curDst = dstRings.slice();
   let curVerts = countPolygonVertices(curDst);
   let modified = false;
+  const elig: number[] = [];
   for (let r = 1; r < curDst.length; r++) {
-    if (maxRingLonJump(curDst[r]) > 180 || isOk([[curSrc[r]]], [[curDst[r]]])) {
+    if (maxRingLonJump(llRings[r]) > 180) continue;
+    if (isForward && !isPolygonValid2d([curSrc[r]])) continue;
+    if (isOk([[curSrc[r]]], [[curDst[r]]])) {
+      elig.push(r);
       continue;
     }
-    const rep = bisectPolygonsAdaptive(
-      [[curSrc[r]]],
-      [[curDst[r]]],
-      [true],
-      mapPt,
-      true,
-      maxVerts - (curVerts - curDst[r].length),
-      isOk
-    );
+    const bud = maxVerts - (curVerts - curDst[r].length);
+    const rep = adapt([[curSrc[r]]], [[curDst[r]]], bud, isOk);
     if (rep !== null) {
-      curVerts = curVerts - curDst[r].length + rep.verts;
+      curVerts += rep.verts - curDst[r].length;
       curSrc[r] = rep.src[0][0];
       curDst[r] = rep.dst[0][0];
+      elig.push(r);
       modified = true;
+    }
+  }
+  if (elig.length >= 2) {
+    const hSrc = elig.map((r) => [curSrc[r]]);
+    const hDst = elig.map((r) => [curDst[r]]);
+    if (
+      (!isForward || isMultiPolygonValid2d(hSrc)) &&
+      !isMultiPolygonValid2d(hDst)
+    ) {
+      const hV = elig.reduce((a, r) => a + curDst[r].length, 0);
+      const rep = adapt(
+        hSrc,
+        hDst,
+        maxVerts - (curVerts - hV),
+        (s, d) =>
+          d.every((p, i) => !isFlipped(s[i], p)) && isMultiPolygonValid2d(d)
+      );
+      if (rep !== null) {
+        for (let i = 0; i < elig.length; i++) {
+          curSrc[elig[i]] = rep.src[i][0];
+          curDst[elig[i]] = rep.dst[i][0];
+        }
+        curVerts += rep.verts - hV;
+        modified = true;
+      }
     }
   }
   return modified ? { src: curSrc, dst: curDst, verts: curVerts } : null;
