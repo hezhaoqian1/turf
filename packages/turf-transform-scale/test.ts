@@ -1437,3 +1437,764 @@ test("scale -- overflow rejection and atomic mutate: true (Blocker 2)", (t) => {
   );
   t.end();
 });
+
+function lonDiffMod360(a: number, b: number): number {
+  const d = ((((a - b + 180) % 360) + 360) % 360) - 180;
+  return Math.abs(d);
+}
+
+test("scale -- nested geometry.bbox and per-feature bbox under explicit origin (125-1)", (t) => {
+  const amCoords: Position[][] = [
+    [
+      [179.4, -17],
+      [-179.4, -17],
+      [-179.4, -16],
+      [179.4, -16],
+      [179.4, -17],
+    ],
+  ];
+  const amBbox4D: BBox = [179.4, -17, -179.4, -16];
+  const amBbox6D: BBox = [179.4, -17, 0, -179.4, -16, 100];
+  const mkAmGeom = (bbox: BBox = amBbox4D): Polygon => ({
+    type: "Polygon",
+    bbox: bbox.slice() as BBox,
+    coordinates: JSON.parse(JSON.stringify(amCoords)) as Position[][],
+  });
+
+  const expectedCentroid = scale(mkAmGeom(), 2).coordinates;
+  const featScaled = scale(feature(mkAmGeom()), 2);
+  t.deepEqual(
+    featScaled.geometry.coordinates,
+    expectedCentroid,
+    "feature(amGeom) inherits geometry.bbox for default centroid scaling"
+  );
+  t.ok(
+    ringSignedArea(featScaled.geometry.coordinates[0]) > 0,
+    "feature(amGeom) preserves CCW winding"
+  );
+
+  const feat6D = scale(feature(mkAmGeom(amBbox6D)), 2);
+  t.deepEqual(
+    feat6D.geometry.coordinates,
+    expectedCentroid,
+    "feature(amGeom) inherits 6D geometry.bbox"
+  );
+
+  const gcFeatScaled = scale(geometryCollection([mkAmGeom()]), 2);
+  const gcPoly = gcFeatScaled.geometry.geometries[0] as Polygon;
+  t.deepEqual(
+    gcPoly.coordinates,
+    expectedCentroid,
+    "geometryCollection([amGeom]) inherits nested geometry.bbox"
+  );
+
+  const bareNestedGC: GeometryCollection = {
+    type: "GeometryCollection",
+    geometries: [
+      {
+        type: "GeometryCollection",
+        geometries: [mkAmGeom()],
+      },
+    ],
+  };
+  const nestedScaled = scale(bareNestedGC, 2);
+  const innerPoly = (nestedScaled.geometries[0] as GeometryCollection)
+    .geometries[0] as Polygon;
+  t.deepEqual(
+    innerPoly.coordinates,
+    expectedCentroid,
+    "nested GeometryCollection inherits child AM geometry.bbox"
+  );
+
+  // Named origins fall back to geometry.bbox on Feature when feature.bbox is absent
+  for (const origin of ["sw", "se", "nw", "ne", "center"] as Corners[]) {
+    t.deepEqual(
+      scale(feature(mkAmGeom()), 2, { origin }).geometry.coordinates,
+      scale(mkAmGeom(), 2, { origin }).coordinates,
+      `feature(amGeom) matches raw amGeom for origin=${origin}`
+    );
+  }
+
+  // Holed AM geometry wrapped in feature()
+  const holedAMGeom: Polygon = {
+    type: "Polygon",
+    bbox: [179, -17.5, -179, -15.5],
+    coordinates: [
+      [
+        [179, -17.5],
+        [-179, -17.5],
+        [-179, -15.5],
+        [179, -15.5],
+        [179, -17.5],
+      ],
+      [
+        [179.5, -17],
+        [179.5, -16],
+        [-179.5, -16],
+        [-179.5, -17],
+        [179.5, -17],
+      ],
+    ],
+  };
+  const holedOut = scale(feature(holedAMGeom), 2);
+  const hExt = holedOut.geometry.coordinates[0];
+  const hHole = holedOut.geometry.coordinates[1];
+  const hExtMinX = Math.min(...hExt.map((p) => p[0]));
+  const hExtMaxX = Math.max(...hExt.map((p) => p[0]));
+  t.ok(
+    hExtMaxX - hExtMinX > 3.5 && hExtMaxX - hExtMinX < 4.5,
+    "feature(holedAMGeom) exterior stays compact ~4 deg"
+  );
+  t.ok(ringSignedArea(hExt) > 0, "feature(holedAMGeom) exterior stays CCW");
+  t.ok(ringSignedArea(hHole) < 0, "feature(holedAMGeom) hole stays CW");
+  t.ok(
+    hHole.every((p) => p[0] > hExtMinX && p[0] < hExtMaxX),
+    "feature(holedAMGeom) hole stays strictly inside exterior"
+  );
+
+  // FeatureCollection with explicit origin: single AM feature & mixed [normal, AM]
+  for (const origin of [
+    [180, -16.5],
+    [-180, -16.5],
+    [900, -16.5],
+    [0, 0],
+  ] as Position[]) {
+    const amFeat = polygon(amCoords, {}, { bbox: amBbox4D.slice() as BBox });
+    const singleExpected = scale(amFeat, 2, { origin }).geometry.coordinates;
+    const fcSingle = scale(featureCollection([amFeat]), 2, { origin });
+    t.deepEqual(
+      (fcSingle.features[0].geometry as Polygon).coordinates,
+      singleExpected,
+      `featureCollection([amFeat]) matches standalone amFeat for origin=${JSON.stringify(origin)}`
+    );
+
+    const normalFeat = polygon([
+      [
+        [-5, 0],
+        [5, 0],
+        [5, 10],
+        [-5, 10],
+        [-5, 0],
+      ],
+    ]);
+    const normalExpected = scale(normalFeat, 2, { origin }).geometry
+      .coordinates;
+    const fcMixed = scale(featureCollection([normalFeat, amFeat]), 2, {
+      origin,
+    });
+    const outNormal = (fcMixed.features[0].geometry as Polygon).coordinates[0];
+    const outAm = (fcMixed.features[1].geometry as Polygon).coordinates[0];
+    t.deepEqual(
+      [outNormal],
+      normalExpected,
+      `mixed FC normalFeat matches standalone for origin=${JSON.stringify(origin)}`
+    );
+    t.ok(
+      ringSignedArea(outNormal) > 0,
+      `mixed FC normalFeat preserves CCW for origin=${JSON.stringify(origin)}`
+    );
+    t.deepEqual(
+      [outAm],
+      singleExpected,
+      `mixed FC amFeat matches standalone for origin=${JSON.stringify(origin)}`
+    );
+    t.ok(
+      ringSignedArea(outAm) > 0,
+      `mixed FC amFeat preserves CCW for origin=${JSON.stringify(origin)}`
+    );
+  }
+
+  // Mixed GeometryCollection([normalGeom, amGeom])
+  const normalGeom: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [-5, 0],
+        [5, 0],
+        [5, 10],
+        [-5, 10],
+        [-5, 0],
+      ],
+    ],
+  };
+  const mixedGCOut = scale(geometryCollection([normalGeom, mkAmGeom()]), 2, {
+    origin: [180, -16.5],
+  });
+  const mgNorm = (mixedGCOut.geometry.geometries[0] as Polygon).coordinates[0];
+  const mgAm = (mixedGCOut.geometry.geometries[1] as Polygon).coordinates[0];
+  const expectedMgNorm = scale(normalGeom, 2, { origin: [180, -16.5] })
+    .coordinates[0];
+  const expectedMgAm = scale(mkAmGeom(), 2, { origin: [180, -16.5] })
+    .coordinates[0];
+  t.deepEqual(
+    mgNorm,
+    expectedMgNorm,
+    "mixed GC normalGeom matches standalone scaling without tearing"
+  );
+  t.ok(ringSignedArea(mgNorm) > 0, "mixed GC normalGeom stays CCW");
+  t.deepEqual(
+    mgAm,
+    expectedMgAm,
+    "mixed GC amGeom matches standalone AM scaling"
+  );
+  t.ok(
+    ringSignedArea(mgAm) > 0 &&
+      Math.max(...mgAm.map((p) => p[0])) - Math.min(...mgAm.map((p) => p[0])) <
+        3,
+    "mixed GC amGeom stays compact CCW"
+  );
+
+  // Mixed FC with heuristic AM-split MultiPolygon (no bbox) under explicit origin
+  const fijiNoBbox = multiPolygon([
+    [
+      [
+        [179.4, -17],
+        [180, -17],
+        [180, -16],
+        [179.4, -16],
+        [179.4, -17],
+      ],
+    ],
+    [
+      [
+        [-180, -17],
+        [-179.4, -17],
+        [-179.4, -16],
+        [-180, -16],
+        [-180, -17],
+      ],
+    ],
+  ]);
+  const fcMixedHeuristic = scale(
+    featureCollection<Geometry>([feature(normalGeom), fijiNoBbox]),
+    2,
+    { origin: [180, -16.5] }
+  );
+  const fijiMixedCoords = (
+    fcMixedHeuristic.features[1].geometry as { coordinates: Position[][][] }
+  ).coordinates;
+  t.deepEqual(
+    fijiMixedCoords,
+    scale(fijiNoBbox, 2, { origin: [180, -16.5] }).geometry.coordinates,
+    "mixed FC with heuristic AM-split MultiPolygon matches standalone"
+  );
+
+  // Non-AM geometry.bbox fallback in resolveOrigin
+  const gNonAm: Polygon = {
+    type: "Polygon",
+    bbox: [0, 0, 10, 10],
+    coordinates: [
+      [
+        [2, 2],
+        [4, 2],
+        [4, 4],
+        [2, 4],
+        [2, 2],
+      ],
+    ],
+  };
+  for (const origin of ["sw", "se", "nw", "ne", "center"] as Corners[]) {
+    t.deepEqual(
+      scale(feature(gNonAm), 2, { origin }).geometry.coordinates,
+      scale(gNonAm, 2, { origin }).coordinates,
+      `feature(nonAmGeom) falls back to geometry.bbox for origin=${origin}`
+    );
+  }
+
+  // Malformed nested geometry.bbox still throws when feature.bbox is undefined
+  const badNestedGeom: Polygon = {
+    type: "Polygon",
+    bbox: [0, -95, 1, 1],
+    coordinates: gNonAm.coordinates,
+  };
+  t.throws(
+    () => scale(feature(badNestedGeom), 2, { origin: "sw" }),
+    /bbox latitude must be between -90 and 90/,
+    "malformed geometry.bbox throws when used as Feature fallback origin"
+  );
+  const badFeatBbox = feature(gNonAm, {}, { bbox: [0, 95, 1, 1] });
+  t.throws(
+    () => scale(badFeatBbox, 2, { origin: "sw" }),
+    /bbox latitude must be between -90 and 90/,
+    "malformed feature.bbox takes precedence over valid geometry.bbox"
+  );
+  t.end();
+});
+
+test("scale -- shared cluster wrapK and strict |dLon| > 180 tie (125-2)", (t) => {
+  // 1. Chukotka AM-split MultiPolygon with origins across (-10, +5)
+  const chukotka = multiPolygon([
+    [
+      [
+        [160, 65],
+        [180, 65],
+        [180, 68],
+        [160, 68],
+        [160, 65],
+      ],
+    ],
+    [
+      [
+        [-180, 65],
+        [-170, 65],
+        [-170, 68],
+        [-180, 68],
+        [-180, 65],
+      ],
+    ],
+  ]);
+  for (const oLon of [-9, -6, -5, 0, 4]) {
+    const out = scale(chukotka, 0.5, { origin: [oLon, 65] });
+    const seam0 = out.geometry.coordinates[0][0][1];
+    const seam1 = out.geometry.coordinates[1][0][0];
+    t.ok(
+      lonDiffMod360(seam0[0], seam1[0]) < 1e-9 &&
+        Math.abs(seam0[1] - seam1[1]) < 1e-9,
+      `Chukotka seam stays joined for origin lon=${oLon} (got ${seam0[0]} vs ${seam1[0]})`
+    );
+    t.ok(
+      ringSignedArea(out.geometry.coordinates[0][0]) > 0 &&
+        ringSignedArea(out.geometry.coordinates[1][0]) > 0,
+      `Chukotka both halves stay CCW for origin lon=${oLon}`
+    );
+  }
+
+  // 2. Fiji AM-split MultiPolygon with turf.bbox(fiji) = [-180, -17, 180, -16]
+  const fiji = multiPolygon([
+    [
+      [
+        [179.4, -17],
+        [180, -17],
+        [180, -16],
+        [179.4, -16],
+        [179.4, -17],
+      ],
+    ],
+    [
+      [
+        [-180, -17],
+        [-179.4, -17],
+        [-179.4, -16],
+        [-180, -16],
+        [-180, -17],
+      ],
+    ],
+  ]);
+  fiji.bbox = turfBBox(fiji);
+  for (const factor of [0.5, 2]) {
+    const out = scale(fiji, factor, { origin: "center" });
+    const seam0 = out.geometry.coordinates[0][0][1];
+    const seam1 = out.geometry.coordinates[1][0][0];
+    t.ok(
+      lonDiffMod360(seam0[0], seam1[0]) < 1e-9 &&
+        Math.abs(seam0[1] - seam1[1]) < 1e-9,
+      `Fiji with turf.bbox origin=center factor=${factor} keeps seam joined (${seam0[0]} vs ${seam1[0]})`
+    );
+  }
+  const wideSplit = multiPolygon([
+    [
+      [
+        [170, -17],
+        [180, -17],
+        [180, -16],
+        [170, -16],
+        [170, -17],
+      ],
+    ],
+    [
+      [
+        [-180, -17],
+        [-170, -17],
+        [-170, -16],
+        [-180, -16],
+        [-180, -17],
+      ],
+    ],
+  ]);
+  wideSplit.bbox = turfBBox(wideSplit);
+  const wideOut = scale(wideSplit, 2, { origin: "center" });
+  t.ok(
+    lonDiffMod360(
+      wideOut.geometry.coordinates[0][0][1][0],
+      wideOut.geometry.coordinates[1][0][0][0]
+    ) < 1e-9,
+    "wider AM-split [170..180]/[-180..-170] with turf.bbox keeps seam joined at factor=2"
+  );
+
+  // 3. Adjacent non-AM MultiPolygon at antipodal origin [-165, 0]
+  const adjMP = multiPolygon([
+    [
+      [
+        [10, 0],
+        [15, 0],
+        [15, 10],
+        [10, 10],
+        [10, 0],
+      ],
+    ],
+    [
+      [
+        [15, 0],
+        [20, 0],
+        [20, 10],
+        [15, 10],
+        [15, 0],
+      ],
+    ],
+  ]);
+  for (const oLon of [-166, -165, -164]) {
+    const out = scale(adjMP, 0.5, { origin: [oLon, 0] });
+    const shared0 = out.geometry.coordinates[0][0][1];
+    const shared1 = out.geometry.coordinates[1][0][0];
+    t.ok(
+      Math.abs(shared0[0] - shared1[0]) < 1e-9 &&
+        Math.abs(shared0[1] - shared1[1]) < 1e-9,
+      `adjacent non-AM MP shared vertex stays identical at origin lon=${oLon} (${shared0[0]} vs ${shared1[0]})`
+    );
+  }
+
+  // 4. dLon = ±180° tie does not wrap to +270°
+  const ptPos180 = scale(point([180, 10]), 0.5, { origin: [0, 10] });
+  const linePos180 = scale(
+    lineString([
+      [0, 10],
+      [180, 10],
+    ]),
+    0.5,
+    { origin: [0, 10] }
+  );
+  const mpPos180 = scale(
+    multiPoint([
+      [0, 10],
+      [180, 10],
+    ]),
+    0.5,
+    { origin: [0, 10] }
+  );
+  t.ok(
+    Math.abs(ptPos180.geometry.coordinates[0] - 90) < 1e-9,
+    `point([180, 10]) scaled 0.5x from [0, 10] lands at 90 (got ${ptPos180.geometry.coordinates[0]})`
+  );
+  t.deepEqual(
+    ptPos180.geometry.coordinates,
+    linePos180.geometry.coordinates[1],
+    "point([180, 10]) matches lineString endpoint"
+  );
+  t.deepEqual(
+    ptPos180.geometry.coordinates,
+    mpPos180.geometry.coordinates[1],
+    "point([180, 10]) matches multiPoint vertex"
+  );
+  const ptNeg180 = scale(point([-180, 10]), 0.5, { origin: [0, 10] });
+  t.ok(
+    Math.abs(ptNeg180.geometry.coordinates[0] - -90) < 1e-9,
+    `point([-180, 10]) scaled 0.5x from [0, 10] lands at -90 (got ${ptNeg180.geometry.coordinates[0]})`
+  );
+  t.end();
+});
+
+test("scale -- post-scale AM recentering and chained scaling roundtrips (125-3)", (t) => {
+  // 1. Asymmetric Fiji default centroid roundtrip (2x -> 0.5x and 2x -> 2x -> 0.25x)
+  const fijiAsym = multiPolygon([
+    [
+      [
+        [179.0, -17],
+        [180.0, -17],
+        [180.0, -16],
+        [179.0, -16],
+        [179.0, -17],
+      ],
+    ],
+    [
+      [
+        [-180.0, -17],
+        [-179.6, -17],
+        [-179.6, -16],
+        [-180.0, -16],
+        [-180.0, -17],
+      ],
+    ],
+  ]);
+  const a1 = scale(fijiAsym, 2);
+  const a2 = scale(a1, 0.5);
+  t.ok(
+    lonDiffMod360(a2.geometry.coordinates[0][0][1][0], 180) < 1e-6 &&
+      lonDiffMod360(a2.geometry.coordinates[1][0][0][0], -180) < 1e-6,
+    `fijiAsym 2x -> 0.5x stays at ±180 (got ${a2.geometry.coordinates[0][0][1][0]} and ${a2.geometry.coordinates[1][0][0][0]})`
+  );
+  t.ok(
+    ringSignedArea(a2.geometry.coordinates[0][0]) > 0 &&
+      ringSignedArea(a2.geometry.coordinates[1][0]) > 0,
+    "fijiAsym 2x -> 0.5x preserves CCW winding on both halves"
+  );
+  const a3 = scale(scale(a1, 2), 0.25);
+  t.ok(
+    lonDiffMod360(a3.geometry.coordinates[0][0][1][0], 180) < 1e-6 &&
+      lonDiffMod360(a3.geometry.coordinates[1][0][0][0], -180) < 1e-6,
+    "fijiAsym 3-step 2x -> 2x -> 0.25x stays at ±180"
+  );
+
+  // 2. Symmetric Fiji sw/ne chained scaling
+  const fiji = multiPolygon([
+    [
+      [
+        [179.4, -17],
+        [180.0, -17],
+        [180.0, -16],
+        [179.4, -16],
+        [179.4, -17],
+      ],
+    ],
+    [
+      [
+        [-180.0, -17],
+        [-179.4, -17],
+        [-179.4, -16],
+        [-180.0, -16],
+        [-180.0, -17],
+      ],
+    ],
+  ]);
+  const sw1 = scale(fiji, 2, { origin: "sw" });
+  const sw2Centroid = scale(sw1, 0.5);
+  t.ok(
+    lonDiffMod360(
+      sw2Centroid.geometry.coordinates[0][0][1][0],
+      sw2Centroid.geometry.coordinates[1][0][0][0]
+    ) < 1e-9 &&
+      lonDiffMod360(sw2Centroid.geometry.coordinates[0][0][1][0], 180.6) < 0.1,
+    "fiji sw 2x -> centroid 0.5x stays near antimeridian (not Null Island)"
+  );
+  const sw2Back = scale(sw1, 0.5, { origin: "sw" });
+  t.ok(
+    lonDiffMod360(sw2Back.geometry.coordinates[0][0][1][0], 180) < 1e-6 &&
+      lonDiffMod360(sw2Back.geometry.coordinates[1][0][0][0], -180) < 1e-6,
+    "fiji sw 2x -> sw 0.5x roundtrips to ±180"
+  );
+
+  const ne1 = scale(fiji, 2, { origin: "ne" });
+  const ne2 = scale(ne1, 0.5);
+  t.ok(
+    lonDiffMod360(
+      ne2.geometry.coordinates[0][0][1][0],
+      ne2.geometry.coordinates[1][0][0][0]
+    ) < 1e-9 &&
+      lonDiffMod360(ne2.geometry.coordinates[0][0][1][0], 179.4) < 0.1,
+    "fiji ne 2x -> centroid 0.5x stays near antimeridian"
+  );
+
+  // 3. Pulling split Fiji completely into eastern / western hemisphere
+  const pullEast = scale(fiji, 0.5, { origin: [175, -16.5] });
+  const pe0 = pullEast.geometry.coordinates[0][0];
+  const pe1 = pullEast.geometry.coordinates[1][0];
+  t.ok(
+    pe0.every((p) => p[0] > 177 && p[0] < 178) &&
+      pe1.every((p) => p[0] > 177 && p[0] < 178),
+    `pulling fiji east places both halves in [177, 178] (part1[0]=${pe1[0][0]})`
+  );
+  t.ok(
+    Math.abs(pe0[1][0] - pe1[0][0]) < 1e-9,
+    "pulling fiji east joins seam seamlessly in planar space"
+  );
+
+  const pullWest = scale(fiji, 0.5, { origin: [-175, -16.5] });
+  const pw0 = pullWest.geometry.coordinates[0][0];
+  const pw1 = pullWest.geometry.coordinates[1][0];
+  t.ok(
+    pw0.every((p) => p[0] > -178 && p[0] < -177) &&
+      pw1.every((p) => p[0] > -178 && p[0] < -177),
+    `pulling fiji west places both halves in [-178, -177] (part0[0]=${pw0[0][0]})`
+  );
+  t.ok(
+    Math.abs(pw0[1][0] - pw1[0][0]) < 1e-9,
+    "pulling fiji west joins seam seamlessly in planar space"
+  );
+
+  // 4. Disjoint far-unwrapped MultiPolygon is not misclassified as AM split
+  const farDisjoint = multiPolygon([
+    [
+      [
+        [-360, 0],
+        [-350, 0],
+        [-350, 10],
+        [-360, 10],
+        [-360, 0],
+      ],
+    ],
+    [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+    ],
+  ]);
+  const farOut = scale(farDisjoint, 0.5, { origin: [-175, 5] });
+  t.ok(
+    farOut.geometry.coordinates[0][0][0][0] < -200 &&
+      farOut.geometry.coordinates[1][0][0][0] > -100,
+    "disjoint far-unwrapped MultiPolygon keeps separate non-AM coordinates"
+  );
+  t.end();
+});
+
+test("scale -- explicit RFC 7946 AM bbox >= 180 deg wide (125-4)", (t) => {
+  const wideAMCoords: Position[][] = [
+    [
+      [100, -10],
+      [-70, -10],
+      [-70, 10],
+      [100, 10],
+      [100, -10],
+    ],
+  ];
+  const wideBbox4D: BBox = [100, -10, -70, 10];
+  const wideBbox6D: BBox = [100, -10, 0, -70, 10, 50];
+
+  for (const origin of [
+    "center",
+    "centroid",
+    "sw",
+    "se",
+    "nw",
+    "ne",
+  ] as Corners[]) {
+    const wideAM = polygon(
+      wideAMCoords,
+      {},
+      { bbox: wideBbox4D.slice() as BBox }
+    );
+    const out = scale(wideAM, 0.5, { origin });
+    const ring = out.geometry.coordinates[0];
+    const lons = ring.map((p) => p[0]);
+    const span = Math.max(...lons) - Math.min(...lons);
+    t.ok(
+      span > 92 && span < 98,
+      `190-deg wideAM 0.5x origin=${origin} span is ~95 deg (got ${span.toFixed(2)})`
+    );
+    t.ok(
+      ringSignedArea(ring) > 800,
+      `190-deg wideAM 0.5x origin=${origin} preserves CCW winding (area=${ringSignedArea(ring).toFixed(2)})`
+    );
+  }
+
+  const wideCenter = scale(
+    polygon(wideAMCoords, {}, { bbox: wideBbox4D.slice() as BBox }),
+    0.5,
+    { origin: "center" }
+  ).geometry.coordinates[0];
+  t.ok(
+    Math.abs(Math.min(...wideCenter.map((p) => p[0])) - 147.5) < 1 &&
+      Math.abs(Math.max(...wideCenter.map((p) => p[0])) - 242.5) < 1,
+    "190-deg wideAM 0.5x center lands in ~[147.5, 242.5]"
+  );
+
+  t.deepEqual(
+    scale(
+      polygon(wideAMCoords, {}, { bbox: wideBbox6D.slice() as BBox }),
+      0.5,
+      { origin: "center" }
+    ).geometry.coordinates,
+    [wideCenter],
+    "190-deg wideAM 6D bbox matches 4D bbox"
+  );
+
+  // Exact 180-deg wide AM polygon
+  const exact180Coords: Position[][] = [
+    [
+      [170, -10],
+      [-10, -10],
+      [-10, 10],
+      [170, 10],
+      [170, -10],
+    ],
+  ];
+  for (const origin of ["center", "centroid"] as Corners[]) {
+    const p180 = polygon(exact180Coords, {}, { bbox: [170, -10, -10, 10] });
+    const ring = scale(p180, 0.5, { origin }).geometry.coordinates[0];
+    const span =
+      Math.max(...ring.map((p) => p[0])) - Math.min(...ring.map((p) => p[0]));
+    t.ok(
+      span > 88 && span < 92 && ringSignedArea(ring) > 800,
+      `exact 180-deg wideAM 0.5x origin=${origin} stays ~90 deg CCW (span=${span.toFixed(2)}, area=${ringSignedArea(ring).toFixed(2)})`
+    );
+  }
+
+  // 190-deg wide AM-split MultiPolygon
+  const wideAMMP = multiPolygon(
+    [
+      [
+        [
+          [100, -10],
+          [180, -10],
+          [180, 10],
+          [100, 10],
+          [100, -10],
+        ],
+      ],
+      [
+        [
+          [-180, -10],
+          [-70, -10],
+          [-70, 10],
+          [-180, 10],
+          [-180, -10],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [100, -10, -70, 10] }
+  );
+  for (const origin of ["centroid", "center"] as Corners[]) {
+    const out = scale(wideAMMP, 0.5, { origin });
+    const seam0 = out.geometry.coordinates[0][0][1];
+    const seam1 = out.geometry.coordinates[1][0][0];
+    t.ok(
+      lonDiffMod360(seam0[0], seam1[0]) < 1e-9 &&
+        Math.abs(seam0[1] - seam1[1]) < 1e-9,
+      `190-deg wideAMMP 0.5x origin=${origin} keeps seam joined (${seam0[0]} vs ${seam1[0]})`
+    );
+    t.ok(
+      ringSignedArea(out.geometry.coordinates[0][0]) > 0 &&
+        ringSignedArea(out.geometry.coordinates[1][0]) > 0,
+      `190-deg wideAMMP 0.5x origin=${origin} preserves CCW winding`
+    );
+  }
+
+  // Holed 190-deg wideAM polygon
+  const holedWide = polygon(
+    [
+      [
+        [100, -10],
+        [-70, -10],
+        [-70, 10],
+        [100, 10],
+        [100, -10],
+      ],
+      [
+        [150, -5],
+        [150, 5],
+        [-150, 5],
+        [-150, -5],
+        [150, -5],
+      ],
+    ],
+    {},
+    { bbox: [100, -10, -70, 10] }
+  );
+  const hwOut = scale(holedWide, 0.5, { origin: "center" });
+  const hwExt = hwOut.geometry.coordinates[0];
+  const hwHole = hwOut.geometry.coordinates[1];
+  t.ok(ringSignedArea(hwExt) > 800, "holed wideAM exterior stays CCW");
+  t.ok(ringSignedArea(hwHole) < -100, "holed wideAM hole stays CW");
+  t.ok(
+    Math.min(...hwHole.map((p) => p[0])) >
+      Math.min(...hwExt.map((p) => p[0])) &&
+      Math.max(...hwHole.map((p) => p[0])) <
+        Math.max(...hwExt.map((p) => p[0])),
+    "holed wideAM hole stays strictly inside exterior"
+  );
+  t.end();
+});
