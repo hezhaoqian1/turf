@@ -10,6 +10,7 @@ const HALF_PI = Math.PI / 2;
 const QUARTER_PI = Math.PI / 4;
 const POLE_LAT_EPS = 1e-12;
 const POLE_RAD_EPS = 1e-10;
+const POLE_DEG_EPS = POLE_RAD_EPS * RAD_TO_DEG;
 const DELTA_PSI_EPS = 1e-11;
 const POLE_RXY_EPS = 1e-15;
 const RING_CLOSURE_EPS = 1e-6;
@@ -211,70 +212,82 @@ function transformRotate<T extends GeoJSON | GeometryCollection>(
   const cosA = exactCosDeg(normAngle, angleRad);
   const sinA = exactSinDeg(normAngle, angleRad);
 
-  // Process each geometry unit independently to avoid cross-feature contamination
-  for (let u = 0; u < scan.units.length; u++) {
-    const unit = scan.units[u];
-    const rhumbOk = tryRhumbUnit(
-      unit,
-      scan,
-      antimeridianSplit,
-      pivotLon,
-      pivotLat,
-      phi1,
-      absPhi1,
-      tanHalfPhi1,
-      cosPhi1,
-      angleRad,
-      outLons,
-      outLats
-    );
+  // Use one consistent rotation model across all units so shared vertices never
+  // tear between rhumb (Regime 2) and 3D spherical Rodrigues (Regime 3A).
+  // Keep Regime 3B planar fallback per-unit so a pole-enclosing polygon cannot
+  // contaminate sibling units.
+  let allRhumbOk = absPhi1 < NEAR_POLAR_PIVOT_RAD;
+  if (allRhumbOk) {
+    for (let u = 0; u < scan.units.length; u++) {
+      if (
+        !tryRhumbUnit(
+          scan.units[u],
+          scan,
+          antimeridianSplit,
+          pivotLon,
+          pivotLat,
+          phi1,
+          tanHalfPhi1,
+          cosPhi1,
+          angleRad,
+          outLons,
+          outLats
+        )
+      ) {
+        allRhumbOk = false;
+        break;
+      }
+    }
+  }
 
-    if (rhumbOk) {
+  if (allRhumbOk) {
+    if (antimeridianSplit) {
+      for (let p = 0; p < scan.parts.length; p++) {
+        recenterPart(scan.parts[p], outLons);
+      }
+    }
+  } else {
+    for (let u = 0; u < scan.units.length; u++) {
+      const unit = scan.units[u];
+
+      // Regime 3A: Exact 3D spherical rotation (Rodrigues) with continuous ring unwrapping
+      if (
+        tryRodriguesUnit(
+          unit,
+          scan,
+          antimeridianSplit,
+          pivotLon,
+          pivotLat,
+          kx,
+          ky,
+          kz,
+          cosA,
+          sinA,
+          outLons,
+          outLats
+        )
+      ) {
+        continue;
+      }
+
+      // Regime 3B: Per-unit orientation-preserving planar fallback for pole-enclosing
+      // or topologically folded polygons strictly within (-90, 90)
+      applyPlanarFallbackUnit(
+        unit,
+        scan,
+        antimeridianSplit,
+        pivotLon,
+        pivotLat,
+        phi1,
+        cosA,
+        sinA,
+        outLons,
+        outLats
+      );
       if (antimeridianSplit) {
         for (let k = 0; k < unit.partIds.length; k++) {
           recenterPart(scan.parts[unit.partIds[k]], outLons);
         }
-      }
-      continue;
-    }
-
-    // Regime 3A: Exact 3D spherical rotation (Rodrigues) with continuous ring unwrapping
-    const rodriguesOk = tryRodriguesUnit(
-      unit,
-      scan,
-      antimeridianSplit,
-      pivotLon,
-      pivotLat,
-      kx,
-      ky,
-      kz,
-      cosA,
-      sinA,
-      outLons,
-      outLats
-    );
-
-    if (rodriguesOk) {
-      continue;
-    }
-
-    // Regime 3B: Per-unit orientation-preserving planar fallback for pole-enclosing
-    // or topologically folded polygons strictly within (-90, 90)
-    applyPlanarFallbackUnit(
-      unit,
-      scan,
-      antimeridianSplit,
-      pivotLon,
-      pivotLat,
-      phi1,
-      cosA,
-      sinA,
-      outLons,
-      outLats
-    );
-    if (antimeridianSplit) {
-      for (let k = 0; k < unit.partIds.length; k++) {
-        recenterPart(scan.parts[unit.partIds[k]], outLons);
       }
     }
   }
@@ -367,7 +380,6 @@ function tryRhumbUnit(
   pivotLon: number,
   pivotLat: number,
   phi1: number,
-  absPhi1: number,
   tanHalfPhi1: number,
   cosPhi1: number,
   angleRad: number,
@@ -407,16 +419,6 @@ function tryRhumbUnit(
       const delta = Math.sqrt(
         deltaPhi * deltaPhi + q * q * deltaLambda * deltaLambda
       );
-
-      // For near-polar pivots (|pivotLat| >= 80 deg), if the 360-degree rhumb orbit
-      // reaches or crosses a pole, delegate the unit to exact 3D spherical rotation
-      // for global angle smoothness while preserving upstream rhumb at mid/low latitudes
-      if (
-        absPhi1 >= NEAR_POLAR_PIVOT_RAD &&
-        absPhi1 + delta >= HALF_PI - POLE_RAD_EPS
-      ) {
-        return false;
-      }
 
       const finalTheta = initialTheta + angleRad;
       const outDeltaPhi = delta * Math.cos(finalTheta);
@@ -584,7 +586,7 @@ function tryRodriguesUnit(
         const raw = getRaw(verts[i], rawCache);
         const lon =
           maxInputEdgeDLon <= 180
-            ? uLons[i - 1] + wrapDelta180(raw[0] - uLons[i - 1])
+            ? raw[0] + Math.round((uLons[i - 1] - raw[0]) / 360) * 360
             : raw[0];
         uLons[i] = lon;
         uLats[i] = raw[1];
@@ -648,8 +650,8 @@ function tryRodriguesUnit(
       if (m > 0) {
         const firstRaw = getRaw(verts[0], rawCache);
         if (
-          Math.abs(firstRaw[1]) >= 90 - POLE_RAD_EPS &&
-          Math.abs(inRing[0][1]) < 90 - POLE_RAD_EPS
+          Math.abs(firstRaw[1]) >= 90 - POLE_DEG_EPS &&
+          Math.abs(inRing[0][1]) < 90 - POLE_DEG_EPS
         ) {
           return false;
         }
@@ -658,14 +660,14 @@ function tryRodriguesUnit(
         for (let i = 1; i < m; i++) {
           const raw = getRaw(verts[i], rawCache);
           if (
-            Math.abs(raw[1]) >= 90 - POLE_RAD_EPS &&
-            Math.abs(inRing[i][1]) < 90 - POLE_RAD_EPS
+            Math.abs(raw[1]) >= 90 - POLE_DEG_EPS &&
+            Math.abs(inRing[i][1]) < 90 - POLE_DEG_EPS
           ) {
             return false;
           }
           const lon =
             maxInputEdgeDLon <= 180
-              ? outRing[i - 1][0] + wrapDelta180(raw[0] - outRing[i - 1][0])
+              ? raw[0] + Math.round((outRing[i - 1][0] - raw[0]) / 360) * 360
               : raw[0];
           outRing[i] = [lon, raw[1]];
         }
@@ -752,9 +754,13 @@ function tryRodriguesUnit(
 }
 
 function ringSignedArea(ring: [number, number][]): number {
+  if (ring.length < 3) return 0;
+  const [x0, y0] = ring[0];
   let sum = 0;
   for (let i = 0; i < ring.length - 1; i++) {
-    sum += ring[i][0] * ring[i + 1][1] - ring[i + 1][0] * ring[i][1];
+    sum +=
+      (ring[i][0] - x0) * (ring[i + 1][1] - y0) -
+      (ring[i + 1][0] - x0) * (ring[i][1] - y0);
   }
   return sum / 2;
 }
@@ -1144,6 +1150,19 @@ function hasAntimeridianBbox(geojson: GeoJSON): boolean {
   }
   if (geojson.type === "Feature" && geojson.geometry != null) {
     return hasAntimeridianBbox(geojson.geometry);
+  }
+  if (geojson.type === "FeatureCollection") {
+    for (let i = 0; i < geojson.features.length; i++) {
+      if (geojson.features[i] && hasAntimeridianBbox(geojson.features[i])) {
+        return true;
+      }
+    }
+  } else if (geojson.type === "GeometryCollection") {
+    for (let i = 0; i < geojson.geometries.length; i++) {
+      if (geojson.geometries[i] && hasAntimeridianBbox(geojson.geometries[i])) {
+        return true;
+      }
+    }
   }
   return false;
 }

@@ -1527,3 +1527,357 @@ test("rotate -- closed LineString parity, wide polygon area bound, and mid-lat r
   );
   t.end();
 });
+
+test("rotate -- consistent FC model, shifted polar area, pole degree eps, and recursive AM bbox (ROTATE-12 / 129-1..2)", (t) => {
+  const shiftedArea = (ring: Position[]): number => {
+    if (ring.length < 3) return 0;
+    const [x0, y0] = ring[0];
+    let sum = 0;
+    for (let i = 0; i < ring.length - 1; i++) {
+      sum +=
+        (ring[i][0] - x0) * (ring[i + 1][1] - y0) -
+        (ring[i + 1][0] - x0) * (ring[i][1] - y0);
+    }
+    return sum / 2;
+  };
+
+  // 129-1: Touching Arctic squares FC at pivot=[0, 80], angle=90 have zero seam tear & standalone parity
+  const sqN80 = polygon([
+    [
+      [0, 70.5],
+      [1, 70.5],
+      [1, 72.5],
+      [0, 72.5],
+      [0, 70.5],
+    ],
+  ]);
+  const sqS80 = polygon([
+    [
+      [0, 68.5],
+      [1, 68.5],
+      [1, 70.5],
+      [0, 70.5],
+      [0, 68.5],
+    ],
+  ]);
+  const rotFC80 = rotate(featureCollection([sqN80, sqS80]), 90, {
+    pivot: [0, 80],
+  });
+  const rotMP80 = rotate(
+    multiPolygon([sqN80.geometry.coordinates, sqS80.geometry.coordinates]),
+    90,
+    { pivot: [0, 80] }
+  );
+  t.deepEqual(
+    rotFC80.features[0].geometry.coordinates[0][0],
+    rotFC80.features[1].geometry.coordinates[0][3],
+    "129-1: touching Arctic squares at pivot=[0, 80] angle=90 have exact zero seam tear"
+  );
+  t.deepEqual(
+    rotFC80.features[0].geometry.coordinates,
+    rotMP80.geometry.coordinates[0],
+    "129-1: Arctic FC north square matches MultiPolygon identically"
+  );
+  t.deepEqual(
+    rotFC80.features[0].geometry,
+    rotate(sqN80, 90, { pivot: [0, 80] }).geometry,
+    "129-1: Arctic FC preserves standalone parity at pivot=[0, 80]"
+  );
+
+  // 129-1: Touching Arctic squares FC at pivot=[0, 85], angle=10
+  const sqN85 = polygon([
+    [
+      [0, 80.5],
+      [1, 80.5],
+      [1, 82.5],
+      [0, 82.5],
+      [0, 80.5],
+    ],
+  ]);
+  const sqS85 = polygon([
+    [
+      [0, 78.5],
+      [1, 78.5],
+      [1, 80.5],
+      [0, 80.5],
+      [0, 78.5],
+    ],
+  ]);
+  const rotFC85 = rotate(featureCollection([sqN85, sqS85]), 10, {
+    pivot: [0, 85],
+  });
+  t.deepEqual(
+    rotFC85.features[0].geometry.coordinates[0][0],
+    rotFC85.features[1].geometry.coordinates[0][3],
+    "129-1: touching Arctic squares at pivot=[0, 85] angle=10 have exact zero seam tear"
+  );
+  t.deepEqual(
+    rotFC85.features[0].geometry,
+    rotate(sqN85, 10, { pivot: [0, 85] }).geometry,
+    "129-1: Arctic FC preserves standalone parity at pivot=[0, 85]"
+  );
+
+  // 129-1: Antarctic mirror at pivot=[0, -80], angle=90
+  const sqAN = polygon([
+    [
+      [0, -70.5],
+      [1, -70.5],
+      [1, -68.5],
+      [0, -68.5],
+      [0, -70.5],
+    ],
+  ]);
+  const sqAS = polygon([
+    [
+      [0, -72.5],
+      [1, -72.5],
+      [1, -70.5],
+      [0, -70.5],
+      [0, -72.5],
+    ],
+  ]);
+  const rotFCA = rotate(featureCollection([sqAN, sqAS]), 90, {
+    pivot: [0, -80],
+  });
+  t.deepEqual(
+    rotFCA.features[0].geometry.coordinates[0][0],
+    rotFCA.features[1].geometry.coordinates[0][3],
+    "129-1: touching Antarctic squares at pivot=[0, -80] angle=90 have exact zero seam tear"
+  );
+
+  // 129-1: Mid-lat touching squares when one unit crosses pole at pivot=[0, 45], angle=170
+  const sqMN = polygon([
+    [
+      [0, 1],
+      [2, 1],
+      [2, 3],
+      [0, 3],
+      [0, 1],
+    ],
+  ]);
+  const sqMS = polygon([
+    [
+      [0, -1],
+      [2, -1],
+      [2, 1],
+      [0, 1],
+      [0, -1],
+    ],
+  ]);
+  const rotFCM = rotate(featureCollection([sqMN, sqMS]), 170, {
+    pivot: [0, 45],
+  });
+  const rotMPM = rotate(
+    multiPolygon([sqMN.geometry.coordinates, sqMS.geometry.coordinates]),
+    170,
+    { pivot: [0, 45] }
+  );
+  t.deepEqual(
+    rotFCM.features[0].geometry.coordinates[0][0],
+    rotFCM.features[1].geometry.coordinates[0][3],
+    "129-1: mid-lat touching squares crossing pole at pivot=[0, 45] angle=170 have exact zero seam tear"
+  );
+  t.deepEqual(
+    rotFCM.features[0].geometry.coordinates,
+    rotMPM.geometry.coordinates[0],
+    "129-1: mid-lat pole-crossing FC matches MultiPolygon identically"
+  );
+
+  // 129-1: Regime 3B planar fallback stays strictly per-unit (no sibling contamination)
+  const poleEnc80 = polygon([
+    [
+      [-5, 68],
+      [5, 68],
+      [5, 72],
+      [-5, 72],
+      [-5, 68],
+    ],
+  ]);
+  const sibPt80 = point([0, 75]);
+  const mixed80 = rotate(
+    featureCollection<Polygon | Point>([poleEnc80, sibPt80]),
+    180,
+    { pivot: [0, 80] }
+  );
+  t.deepEqual(
+    mixed80.features[1].geometry,
+    rotate(sibPt80, 180, { pivot: [0, 80] }).geometry,
+    "129-1: pole-enclosing polygon at pivot=[0, 80] does not contaminate sibling point"
+  );
+
+  // 129-2: Small 1e-6 deg Arctic footprint near (175, 85) stays in Rodrigues across 1..180 deg
+  const tinyArctic = polygon([
+    [
+      [175.123, 85.456],
+      [175.123001, 85.456],
+      [175.123001, 85.456001],
+      [175.123, 85.456001],
+      [175.123, 85.456],
+    ],
+  ]);
+  let maxTinyErr = 0;
+  let allTinyCCW = true;
+  for (let a = 1; a <= 180; a++) {
+    const outRing = rotate(tinyArctic, a, { pivot: [175, 88] }).geometry
+      .coordinates[0];
+    const refPt = rotate(point([175.123, 85.456]), a, { pivot: [175, 88] })
+      .geometry.coordinates;
+    const dLon = ((((outRing[0][0] - refPt[0] + 180) % 360) + 360) % 360) - 180;
+    const dLat = outRing[0][1] - refPt[1];
+    maxTinyErr = Math.max(maxTinyErr, Math.hypot(dLon, dLat));
+    if (shiftedArea(outRing) <= 0) allTinyCCW = false;
+  }
+  t.ok(
+    maxTinyErr < 1e-12,
+    `129-2: 1e-6 deg Arctic polygon matches point rotation across 1..180 deg (maxErr=${maxTinyErr})`
+  );
+  t.ok(
+    allTinyCCW,
+    "129-2: 1e-6 deg Arctic polygon preserves CCW winding across 1..180 deg"
+  );
+
+  // 129-2: South mirror 1e-7 deg footprint near (-175, -85)
+  const tinySouth = polygon([
+    [
+      [-175.4, -85.2000001],
+      [-175.3999999, -85.2000001],
+      [-175.3999999, -85.2],
+      [-175.4, -85.2],
+      [-175.4, -85.2000001],
+    ],
+  ]);
+  const tinySOut = rotate(tinySouth, 110, { pivot: [-175, -88] }).geometry
+    .coordinates[0];
+  const tinySRef = rotate(point([-175.4, -85.2000001]), 110, {
+    pivot: [-175, -88],
+  }).geometry.coordinates;
+  const sDLon =
+    ((((tinySOut[0][0] - tinySRef[0] + 180) % 360) + 360) % 360) - 180;
+  t.ok(
+    Math.hypot(sDLon, tinySOut[0][1] - tinySRef[1]) < 1e-12 &&
+      shiftedArea(tinySOut) > 0,
+    "129-2: 1e-7 deg Antarctic polygon stays in Rodrigues with CCW winding"
+  );
+
+  // 129-2: POLE_DEG_EPS consistency — 1e-8 deg (> 5.73e-9) stays Rodrigues, 2e-9 deg (< 5.73e-9) falls back cleanly
+  const outsidePoleEps = polygon([
+    [
+      [0, 86 + 1e-8],
+      [1e-9, 86 + 1e-8],
+      [1e-9, 86 + 1.1e-8],
+      [0, 86 + 1.1e-8],
+      [0, 86 + 1e-8],
+    ],
+  ]);
+  const insidePoleEps = polygon([
+    [
+      [0, 86 + 2e-9],
+      [1e-9, 86 + 2e-9],
+      [1e-9, 86 + 3e-9],
+      [0, 86 + 3e-9],
+      [0, 86 + 2e-9],
+    ],
+  ]);
+  const outPoleLat = rotate(outsidePoleEps, 180, { pivot: [0, 88] }).geometry
+    .coordinates[0][0][1];
+  const inPoleOut = rotate(insidePoleEps, 180, { pivot: [0, 88] }).geometry
+    .coordinates[0];
+  t.ok(
+    Math.abs(outPoleLat - (90 - 1e-8)) < 1e-11 &&
+      inPoleOut.every((p) => p[1] > -90 && p[1] < 90 - 1e-7) &&
+      shiftedArea(inPoleOut) > 0,
+    "129-2: POLE_DEG_EPS scales radians to degrees (1e-8 stays Rodrigues, 2e-9 triggers planar fallback)"
+  );
+
+  // Pre-existing: hasAntimeridianBbox recurses into FeatureCollection and GeometryCollection
+  const amFeat = polygon(
+    [
+      [
+        [175, -20],
+        [-175, -20],
+        [-175, -10],
+        [175, -10],
+        [175, -20],
+      ],
+    ],
+    {},
+    { bbox: [175, -20, -175, -10] }
+  );
+  const amSoloRing = rotate(amFeat, 30).geometry.coordinates[0];
+  const amFCRing = rotate(featureCollection([amFeat]), 30).features[0].geometry
+    .coordinates[0];
+  const amGeomWithBbox: Polygon = {
+    type: "Polygon",
+    bbox: [175, -20, -175, -10],
+    coordinates: amFeat.geometry.coordinates,
+  };
+  const amGCOut = rotate(geometryCollection([amGeomWithBbox]), 30).geometry
+    .geometries[0] as Polygon;
+  const nestedAMGC: GeometryCollection = {
+    type: "GeometryCollection",
+    geometries: [{ type: "GeometryCollection", geometries: [amGeomWithBbox] }],
+  };
+  const nestedAMOut = (
+    rotate(nestedAMGC, 30).geometries[0] as GeometryCollection
+  ).geometries[0] as Polygon;
+  t.deepEqual(
+    amFCRing,
+    amSoloRing,
+    "AM-bbox Feature wrapped in FeatureCollection matches standalone rotation"
+  );
+  t.deepEqual(
+    amGCOut.coordinates[0],
+    amSoloRing,
+    "AM-bbox Polygon wrapped in GeometryCollection matches standalone rotation"
+  );
+  t.deepEqual(
+    nestedAMOut.coordinates[0],
+    amSoloRing,
+    "AM-bbox Polygon in nested GeometryCollection matches standalone rotation"
+  );
+  t.ok(
+    shiftedArea(amFCRing) > 90 &&
+      Math.max(...amFCRing.map((p) => p[0])) -
+        Math.min(...amFCRing.map((p) => p[0])) <
+        20,
+    "AM-bbox in FeatureCollection preserves positive CCW area without 360-deg tear"
+  );
+
+  // Holed AM-bbox Feature wrapped in FeatureCollection (default centroid + vertex pivot)
+  const amHoledFeat = polygon(
+    [
+      [
+        [175, -20],
+        [-175, -20],
+        [-175, -10],
+        [175, -10],
+        [175, -20],
+      ],
+      [
+        [178, -18],
+        [178, -12],
+        [-178, -12],
+        [-178, -18],
+        [178, -18],
+      ],
+    ],
+    {},
+    { bbox: [175, -20, 0, -175, -10, 100] }
+  );
+  for (const opts of [undefined, { pivot: [-178, -18] as Position }]) {
+    const outFC = rotate(featureCollection([amHoledFeat]), 30, opts).features[0]
+      .geometry.coordinates;
+    t.ok(
+      shiftedArea(outFC[0]) > 90 && shiftedArea(outFC[1]) < -20,
+      `3D AM-bbox holed polygon in FC preserves CCW outer and CW hole (pivot=${opts ? "vertex" : "centroid"})`
+    );
+    t.ok(
+      Math.min(...outFC[1].map((p) => p[0])) >
+        Math.min(...outFC[0].map((p) => p[0])) &&
+        Math.max(...outFC[1].map((p) => p[0])) <
+          Math.max(...outFC[0].map((p) => p[0])),
+      `3D AM-bbox holed polygon in FC keeps hole strictly inside outer (pivot=${opts ? "vertex" : "centroid"})`
+    );
+  }
+  t.end();
+});
