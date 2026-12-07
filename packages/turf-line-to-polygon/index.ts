@@ -728,80 +728,77 @@ function ringFlip(coords: Position[], n: number): 1 | -1 {
   return latSum < 0 ? -1 : 1;
 }
 
+// Signed spherical excess (Eriksson half-angle formula) of one edge anchored at `flip` pole.
+function erikssonEdge(
+  lat1: number,
+  lat2: number,
+  dLonDeg: number,
+  flip: 1 | -1
+): number {
+  const dLon = dLonDeg * PI_OVER_180;
+  const hc1 = ((90 - flip * lat1) * PI_OVER_180) / 2;
+  const hc2 = ((90 - flip * lat2) * PI_OVER_180) / 2;
+  const prod = Math.sin(hc1) * Math.sin(hc2);
+  const den = Math.cos(hc1) * Math.cos(hc2) + prod * Math.cos(dLon);
+  return 2 * Math.atan2(prod * Math.sin(dLon), den);
+}
+
 // Exact spherical excess (Eriksson colatitude half-angle formula) anchored at `flip` pole.
 function erikssonTotal(coords: Position[], n: number, flip: 1 | -1): number {
   let total = 0;
   for (let i = 0; i < n; i++) {
     const p1 = coords[i];
     const p2 = coords[i + 1 === n ? 0 : i + 1];
-    const dLonDeg = wrapLonDeltaDeg(p2[0] - p1[0]);
-    const dLon = dLonDeg * PI_OVER_180;
-    const halfColat1 = ((90 - flip * p1[1]) * PI_OVER_180) / 2;
-    const halfColat2 = ((90 - flip * p2[1]) * PI_OVER_180) / 2;
-    const s1 = Math.sin(halfColat1);
-    const c1 = Math.cos(halfColat1);
-    const s2 = Math.sin(halfColat2);
-    const c2 = Math.cos(halfColat2);
-    const prod = s1 * s2;
-    total +=
-      2 * Math.atan2(prod * Math.sin(dLon), c1 * c2 + prod * Math.cos(dLon));
+    total += erikssonEdge(p1[1], p2[1], wrapLonDeltaDeg(p2[0] - p1[0]), flip);
   }
   return total;
 }
 
 // Exact spherical solid angle in [0, 4*pi] steradians for a full-longitude cylindrical or pole-cut ring.
 function fullLonWorldSolidAngle(coords: Position[], n: number): number {
-  let useEriksson = true;
-  for (let i = 0; i < n; i++) {
-    const p1 = coords[i];
-    const p2 = coords[i + 1 === n ? 0 : i + 1];
-    const absRawDelta = Math.abs(p2[0] - p1[0]);
-    const onSamePole =
-      Math.abs(p1[1]) >= 90 - GEO_BOUNDARY_TOL &&
-      Math.abs(p2[1]) >= 90 - GEO_BOUNDARY_TOL &&
-      p1[1] * p2[1] > 0;
-    const isFullLonEdge = absRawDelta >= 360 - GEO_BOUNDARY_TOL;
-    if (
-      !onSamePole &&
-      !isFullLonEdge &&
-      absRawDelta >= 180 - GEO_BOUNDARY_TOL
-    ) {
-      useEriksson = false;
+  const flip = ringFlip(coords, n);
+  let start = 0;
+  for (let k = 0; k < n; k++) {
+    const prev = coords[k === 0 ? n - 1 : k - 1];
+    if (Math.abs(coords[k][1] - prev[1]) > GEO_BOUNDARY_TOL) {
+      start = k;
       break;
     }
   }
-  const flip = ringFlip(coords, n);
   let total = 0;
-  for (let i = 0; i < n; i++) {
-    const p1 = coords[i];
-    const p2 = coords[i + 1 === n ? 0 : i + 1];
-    const rawDelta = p2[0] - p1[0];
-    const onSamePole =
-      Math.abs(p1[1]) >= 90 - GEO_BOUNDARY_TOL &&
-      Math.abs(p2[1]) >= 90 - GEO_BOUNDARY_TOL &&
-      p1[1] * p2[1] > 0;
-    const isFullLonEdge = Math.abs(rawDelta) >= 360 - GEO_BOUNDARY_TOL;
-    if (useEriksson && !onSamePole && !isFullLonEdge) {
-      const dLon = rawDelta * PI_OVER_180;
-      const halfColat1 = ((90 - flip * p1[1]) * PI_OVER_180) / 2;
-      const halfColat2 = ((90 - flip * p2[1]) * PI_OVER_180) / 2;
-      const s1 = Math.sin(halfColat1);
-      const c1 = Math.cos(halfColat1);
-      const s2 = Math.sin(halfColat2);
-      const c2 = Math.cos(halfColat2);
-      const prod = s1 * s2;
-      total +=
-        2 * Math.atan2(prod * Math.sin(dLon), c1 * c2 + prod * Math.cos(dLon));
-    } else {
+  let off = 0;
+  while (off < n) {
+    let cylRun = 0;
+    let erikRun = 0;
+    let useCyl = false;
+    let inRun = true;
+    while (off < n && inRun) {
+      const p1 = coords[(start + off) % n];
+      const p2 = coords[(start + off + 1) % n];
+      const rawDelta = p2[0] - p1[0];
       const dLon = rawDelta * PI_OVER_180;
       const phi1 = p1[1] * PI_OVER_180;
       const phi2 = p2[1] * PI_OVER_180;
-      const midPhi = 0.5 * (phi1 + phi2);
       const halfDPhi = 0.5 * (phi2 - phi1);
       const sinc =
         Math.abs(halfDPhi) <= 1e-12 ? 1 : Math.sin(halfDPhi) / halfDPhi;
-      total += dLon * (1 - flip * Math.sin(midPhi) * sinc);
+      const onSamePole =
+        Math.abs(p1[1]) >= 90 - GEO_BOUNDARY_TOL &&
+        Math.abs(p2[1]) >= 90 - GEO_BOUNDARY_TOL &&
+        p1[1] * p2[1] > 0;
+      cylRun += dLon * (1 - flip * Math.sin(0.5 * (phi1 + phi2)) * sinc);
+      if (onSamePole || Math.abs(rawDelta) >= 180 - GEO_BOUNDARY_TOL) {
+        useCyl = true;
+      } else if (!useCyl) {
+        erikRun += erikssonEdge(p1[1], p2[1], rawDelta, flip);
+      }
+      off++;
+      inRun =
+        Math.abs(p2[1] - p1[1]) <= GEO_BOUNDARY_TOL &&
+        off < n &&
+        Math.abs(coords[(start + off + 1) % n][1] - p2[1]) <= GEO_BOUNDARY_TOL;
     }
+    total += useCyl ? cylRun : erikRun;
   }
   return Math.min(Math.abs(total), FOUR_PI);
 }

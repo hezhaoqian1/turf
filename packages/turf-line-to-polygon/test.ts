@@ -4623,5 +4623,188 @@ test("turf-line-to-polygon -- spherical geodesic bulges, pole-cut solid angles, 
     "L2P-AUDIT-2 [0, 360] 5-vtx rect North polar cap (span 240 <= 270) stays outer over AM hole"
   );
 
+  // L2P-133-1: Top-midpoint-split and asymmetrically split constant-latitude polar collars
+  const l2p133Cap60: Position[] = [
+    [-180, 60],
+    [-60, 60.1],
+    [60, 60],
+    [-180, 60],
+  ];
+  const makeL2p133Collar1 = (topPts: Position[]): Position[] => [
+    ...topPts,
+    [180, 60],
+    [120, 75],
+    [60, 60],
+    [0, 75],
+    [-60, 60.1],
+    [-120, 75],
+    [-180, 60],
+    topPts[0].slice(),
+  ];
+  const mirrorLat = (ring: Position[]): Position[] =>
+    ring.map(([x, y]) => [x, -y]);
+  for (const topLat of [85.0511287798, 89.5, 89.9, 89.999999]) {
+    assertOuterBothOrdersAndOrientations(
+      l2p133Cap60,
+      makeL2p133Collar1([
+        [-180, topLat],
+        [0, topLat],
+        [180, topLat],
+      ]),
+      `L2P-133-1 vertex-touching cap60 + midpoint-split collar at ${topLat}`
+    );
+  }
+  for (const topLat of [85.0511287798, 89.9]) {
+    const midCollar = makeL2p133Collar1([
+      [-180, topLat],
+      [0, topLat],
+      [180, topLat],
+    ]);
+    assertOuterBothOrdersAndOrientations(
+      mirrorLat(l2p133Cap60),
+      mirrorLat(midCollar),
+      `L2P-133-1 South mirror cap-60 + midpoint-split collar at -${topLat}`
+    );
+    for (const splitLon of [10, -10]) {
+      assertOuterBothOrdersAndOrientations(
+        l2p133Cap60,
+        makeL2p133Collar1([
+          [-180, topLat],
+          [splitLon, topLat],
+          [180, topLat],
+        ]),
+        `L2P-133-1 cap60 + asymmetric split [${splitLon}, ${topLat}] collar`
+      );
+    }
+  }
+  assertOuterBothOrdersAndOrientations(
+    l2p133Cap60,
+    makeL2p133Collar1([
+      [-180, 89.9],
+      [0, 89.9],
+      [90, 89.9],
+      [180, 89.9],
+    ]),
+    "L2P-133-1 cap60 + 180+90+90 split collar at 89.9"
+  );
+
+  const l2p133Outer2: Position[] = [
+    [120, -10],
+    [60, 60],
+    [0, 60],
+    [-60, 60],
+    [-120, -10],
+    [120, -10],
+  ];
+  const makeL2p133Collar2 = (topPts: Position[]): Position[] => [
+    ...topPts,
+    [180, -18],
+    [120, -8],
+    [60, 65],
+    [0, 65],
+    [-60, 65],
+    [-120, -8],
+    [-180, -18],
+    topPts[0].slice(),
+  ];
+  for (const topLat of [85.0511287798, 89.5, 89.9, 89.999999]) {
+    assertOuterBothOrdersAndOrientations(
+      l2p133Outer2,
+      makeL2p133Collar2([
+        [-180, topLat],
+        [0, topLat],
+        [180, topLat],
+      ]),
+      `L2P-133-1 strictly interior +2deg collar split at [0, ${topLat}]`
+    );
+  }
+  for (const topLat of [85.0511287798, 89.9]) {
+    assertOuterBothOrdersAndOrientations(
+      mirrorLat(l2p133Outer2),
+      mirrorLat(
+        makeL2p133Collar2([
+          [-180, topLat],
+          [0, topLat],
+          [180, topLat],
+        ])
+      ),
+      `L2P-133-1 South mirror strictly interior collar split at [0, -${topLat}]`
+    );
+  }
+  for (const splitLon of [10, -10]) {
+    assertOuterBothOrdersAndOrientations(
+      l2p133Outer2,
+      makeL2p133Collar2([
+        [-180, 89.9],
+        [splitLon, 89.9],
+        [180, 89.9],
+      ]),
+      `L2P-133-1 strictly interior collar split at [${splitLon}, 89.9]`
+    );
+  }
+
+  const l2p133Cap30: Position[] = [
+    [-180, 30],
+    [-60, 30.1],
+    [60, 30],
+    [-180, 30],
+  ];
+  for (const bayLat of [50, 52, 55]) {
+    assertOuterBothOrdersAndOrientations(
+      l2p133Cap30,
+      [
+        [-180, 89.9],
+        [0, 89.9],
+        [180, 89.9],
+        [180, 30],
+        [120, bayLat],
+        [60, 30],
+        [0, bayLat],
+        [-60, 30.1],
+        [-120, bayLat],
+        [-180, 30],
+        [-180, 89.9],
+      ],
+      `L2P-133-1 mid-lat cap30 + midpoint-split collar bayLat=${bayLat}`
+    );
+  }
+  assertOuterBothOrdersAndOrientations(
+    l2p133Cap60.map(([x, y]) => [x + 180, y]),
+    makeL2p133Collar1([
+      [-180, 89.9],
+      [0, 89.9],
+      [180, 89.9],
+    ]).map(([x, y]) => [x + 180, y]),
+    "L2P-133-1 [0, 360] cap60 + midpoint-split [180, 89.9] collar"
+  );
+  assertOuterBothOrdersAndOrientations(
+    l2p133Cap60,
+    [
+      [-180, 89.9],
+      [0, 89.9],
+      [180, 89.9],
+      [180, 60.5],
+      [60, 60.5],
+      [-60, 60.5],
+      [-180, 60.5],
+      [-180, 89.9],
+    ],
+    "L2P-133-1 guard: flat 3x120 geodesic bay stays Eriksson inside cap60 with split top"
+  );
+  for (const sx of [179.99999, 180.00001]) {
+    assertOuterBothOrdersAndOrientations(
+      [
+        [0, -90],
+        [360, -90],
+        [360, -85],
+        [sx, -85],
+        [0, -85],
+        [0, -90],
+      ],
+      makePolarCircle36(-86),
+      `L2P-133-1 guard: mixed-frame [0, 360] pole-cut South cap split at ${sx} stays cylindrical outer`
+    );
+  }
+
   t.end();
 });
