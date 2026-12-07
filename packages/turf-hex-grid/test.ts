@@ -403,12 +403,148 @@ test("mask validation, bare geometries, Feature(null), and antimeridian split", 
         ],
       ],
     };
-    t.throws(
-      () => hexGrid([0, 0, 5, 5], 1, { units: "degrees", mask: hugeMask }),
-      /too large for mask alignment/,
-      `huge mask longitude ${x} throws instead of looping`
+    t.equal(
+      hexGrid([0, 0, 5, 5], 1, { units: "degrees", mask: hugeMask }).features
+        .length,
+      0,
+      `huge mask longitude ${x} keeps k=0 and returns empty without throwing`
     );
   }
+  t.end();
+});
+
+test("geo-gated mask alignment, yDist >= 360 guard, and holed triangle masking", (t) => {
+  const rect = (x0: number, y0: number, x1: number, y1: number): Polygon => ({
+    type: "Polygon",
+    coordinates: [
+      [
+        [x0, y0],
+        [x1, y0],
+        [x1, y1],
+        [x0, y1],
+        [x0, y0],
+      ],
+    ],
+  });
+
+  // Large UTM masked bbox does not throw and keeps k = 0
+  const bigUtm = hexGrid([500000, 4000000, 600000, 4100000], 5000, {
+    units: "degrees",
+    mask: rect(510000, 4010000, 540000, 4040000),
+  });
+  t.ok(bigUtm.features.length > 0, "large UTM masked bbox succeeds");
+  t.ok(
+    bigUtm.features.every((f) =>
+      f.geometry.coordinates[0].some(([x]) => x >= 510000 && x <= 540000)
+    ),
+    "large UTM masked bbox has no wrapped ghost hexes"
+  );
+
+  // 1 km UTM mask produces no +/-360 or +/-720 ghost hexes
+  const utm1k = hexGrid([500000, 4000000, 501000, 4001000], 15, {
+    units: "degrees",
+    mask: rect(500050, 4000050, 500200, 4000950),
+  });
+  t.ok(utm1k.features.length > 0, "1 km UTM masked bbox produces hexes");
+  t.ok(
+    utm1k.features.every((f) =>
+      f.geometry.coordinates[0].some(([x]) => x <= 500200)
+    ),
+    "1 km UTM mask emits no +360/+720 ghost hexes"
+  );
+
+  // Disjoint geographic mask does not wrap onto planar/huge longitude bbox
+  t.equal(
+    hexGrid([500040, 0, 500050, 10], 1, {
+      units: "degrees",
+      mask: rect(0, 0, 10, 10),
+    }).features.length,
+    0,
+    "disjoint geo mask does not wrap at k=1389"
+  );
+  t.equal(
+    hexGrid([360e14, 0, 360e14 + 100, 100], 10, {
+      units: "degrees",
+      mask: rect(0, 0, 100, 100),
+    }).features.length,
+    0,
+    "non-safe k0*360 shift does not wrap disjoint mask"
+  );
+
+  // Local planar [0,0,500,500] (y > 90) emits no +360 ghost hexes
+  const planar = hexGrid([0, 0, 500, 500], 10, {
+    units: "degrees",
+    mask: rect(10, 10, 80, 80),
+  });
+  t.ok(planar.features.length > 0, "local planar masked bbox produces hexes");
+  t.ok(
+    planar.features.every((f) =>
+      f.geometry.coordinates[0].some(([x]) => x <= 80)
+    ),
+    "local planar mask (y > 90) emits no +360 ghost hexes"
+  );
+
+  // yDist absH >= 360 guard (normal and south > north A2 hold)
+  const y360 = hexGrid([500000, 4000000, 500360, 4000360], 40, {
+    units: "degrees",
+  });
+  const y360Inv = hexGrid([500000, 4000360, 500360, 4000000], 40, {
+    units: "degrees",
+  });
+  t.ok(y360.features.length > 0, "360-deg Y span produces cells");
+  t.ok(
+    y360Inv.features.length > 0,
+    "inverted 360-deg Y span (south > north) preserves A2 hold"
+  );
+  t.ok(
+    y360Inv.features.every((f) => signedArea(f.geometry.coordinates[0]) < 0),
+    "inverted 360-deg Y span preserves signed cell orientation"
+  );
+
+  // Holed antimeridian-split mask with triangles: true
+  const amHoled: MultiPolygon = {
+    type: "MultiPolygon",
+    coordinates: [
+      [
+        [
+          [175, -5],
+          [180, -5],
+          [180, 5],
+          [175, 5],
+          [175, -5],
+        ],
+        [
+          [177, -2],
+          [177, 2],
+          [179, 2],
+          [179, -2],
+          [177, -2],
+        ],
+      ],
+      [
+        [
+          [-180, -5],
+          [-175, -5],
+          [-175, 5],
+          [-180, 5],
+          [-180, -5],
+        ],
+        [
+          [-179, -2],
+          [-179, 2],
+          [-177, 2],
+          [-177, -2],
+          [-179, -2],
+        ],
+      ],
+    ],
+  };
+  const triGrid = hexGrid([-180, -10, 180, 10], 1, {
+    units: "degrees",
+    mask: amHoled,
+    triangles: true,
+  });
+  t.equal(triGrid.features.length, 192, "AM-split holed triangle grid count");
   t.end();
 });
 

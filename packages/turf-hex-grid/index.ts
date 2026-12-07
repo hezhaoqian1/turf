@@ -22,6 +22,7 @@ const INVALID_MASK =
   "options.mask must be a Polygon or MultiPolygon Feature or Geometry";
 const INVALID_COORDS =
   "Coordinates must contain arrays of at least two finite numbers";
+type MaskPart = [Feature<Polygon>, number, number, number, number];
 
 /**
  * Takes a bounding box and the diameter of the cell and returns a {@link FeatureCollection} of flat-topped
@@ -65,9 +66,9 @@ function hexGrid<P extends GeoJsonProperties = GeoJsonProperties>(
   if (!Number.isFinite(cellSide) || cellSide <= 0)
     throw new Error("cellSide must be a finite positive number");
   radiansToLength(0, options.units);
-  const maskFeature =
+  const maskParts =
     options.mask !== undefined
-      ? prepareMask(options.mask, west, east)
+      ? prepareMask(options.mask, west, south, east, north)
       : undefined;
   // Issue => https://github.com/Turfjs/turf/issues/1284
   const baseProperties = options.properties ?? null;
@@ -91,7 +92,11 @@ function hexGrid<P extends GeoJsonProperties = GeoJsonProperties>(
           options.units
         )
       : distance([west, centerY], [east, centerY], distOpts);
-  const yDist = distance([centerX, south], [centerX, north], distOpts);
+  const absH = Math.abs(box_height);
+  const yDist =
+    absH >= 360
+      ? radiansToLength(absH * (Math.PI / 180), options.units)
+      : distance([centerX, south], [centerX, north], distOpts);
   if (xDist === 0 || yDist === 0) return empty();
 
   const cellWidth = ((cellSide * 2) / xDist) * box_width;
@@ -120,7 +125,7 @@ function hexGrid<P extends GeoJsonProperties = GeoJsonProperties>(
   const cellCount = options.triangles === true ? hexCount * 6 : hexCount;
   if (!Number.isFinite(cellCount) || cellCount > MAX_CELLS)
     throw new Error(`grid size exceeds maximum allowed cells (${MAX_CELLS})`);
-  if (maskFeature === null) return empty();
+  if (maskParts === null) return empty();
 
   const x_adjust =
     (x_count * x_interval - radius / 2 - box_width) / 2 -
@@ -141,8 +146,19 @@ function hexGrid<P extends GeoJsonProperties = GeoJsonProperties>(
 
   const results: Feature<Polygon>[] = [];
   const pushCell = (cell: Feature<Polygon>) => {
-    if (!maskFeature || intersect(featureCollection([maskFeature, cell]))) {
-      results.push(cell);
+    if (!maskParts) return results.push(cell);
+    const ring = cell.geometry.coordinates[0];
+    let [cx0, cy0, cx1, cy1] = [Infinity, Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < ring.length - 1; i++) {
+      const p = ring[i];
+      if (p[0] < cx0) cx0 = p[0];
+      if (p[0] > cx1) cx1 = p[0];
+      if (p[1] < cy0) cy0 = p[1];
+      if (p[1] > cy1) cy1 = p[1];
+    }
+    for (const [part, bx0, by0, bx1, by1] of maskParts) {
+      if (bx1 <= cx0 || bx0 >= cx1 || by1 <= cy0 || by0 >= cy1) continue;
+      if (intersect(featureCollection([part, cell]))) return results.push(cell);
     }
   };
   for (let x = 0; x <= x_count; x++) {
@@ -212,12 +228,14 @@ function parseBBox(bbox: unknown): [number, number, number, number] {
   return [west, south, east, north];
 }
 
-// Validate Polygon/MultiPolygon mask and shift parts by 360 deg into [west, east] across +/-180
+// Validate Polygon/MultiPolygon mask and shift geographic parts by 360 deg into [west, east]
 function prepareMask(
   rawMask: unknown,
   west: number,
-  east: number
-): Feature<Polygon | MultiPolygon> | null {
+  south: number,
+  east: number,
+  north: number
+): MaskPart[] | null {
   if (!isRecord(rawMask)) throw new Error(INVALID_MASK);
   const geom = rawMask.type === "Feature" ? rawMask.geometry : rawMask;
   if (rawMask.type === "Feature" && geom === null) return null;
@@ -232,13 +250,14 @@ function prepareMask(
   const polys = (
     geom.type === "MultiPolygon" ? geom.coordinates : [geom.coordinates]
   ) as Position[][][];
-  const inRange = west >= -180 && east <= 180;
-  const aligned: Position[][][] = [];
+  const loY = Math.min(south, north);
+  const hiY = Math.max(south, north);
+  const bboxGeo = west >= -540 && east <= 540 && loY >= -90 && hiY <= 90;
+  const aligned: MaskPart[] = [];
   for (const poly of polys) {
     if (!Array.isArray(poly) || poly.length === 0)
       throw new Error(INVALID_MASK);
-    let minX = Infinity;
-    let maxX = -Infinity;
+    let [px0, py0, px1, py1] = [Infinity, Infinity, -Infinity, -Infinity];
     for (const ring of poly) {
       if (!Array.isArray(ring) || ring.length < 4)
         throw new Error(
@@ -250,37 +269,31 @@ function prepareMask(
         for (let c = 0; c < pos.length; c++) {
           if (!Number.isFinite(pos[c])) throw new Error(INVALID_COORDS);
         }
-        if (pos[0] < minX) minX = pos[0];
-        if (pos[0] > maxX) maxX = pos[0];
+        if (pos[0] < px0) px0 = pos[0];
+        if (pos[0] > px1) px1 = pos[0];
+        if (pos[1] < py0) py0 = pos[1];
+        if (pos[1] > py1) py1 = pos[1];
       }
       const last = ring[ring.length - 1];
       if (ring[0][0] !== last[0] || ring[0][1] !== last[1])
         throw new Error("First and last Position are not equivalent.");
     }
-    if (inRange && minX >= -180 && maxX <= 180) {
-      if (maxX > west && minX < east) aligned.push(poly);
-      continue;
-    }
-    const kMin = Math.ceil((west - maxX) / 360);
-    const kMax = Math.floor((east - minX) / 360);
-    if (
-      !Number.isSafeInteger(kMin) ||
-      !Number.isSafeInteger(kMax) ||
-      kMax - kMin > 16
-    )
-      throw new Error("bbox longitude span is too large for mask alignment");
-    for (let k = kMin; k <= kMax; k++) {
+    if (py1 <= loY || py0 >= hiY) continue;
+    const geo = bboxGeo && px0 >= -540 && px1 <= 540 && py0 >= -90 && py1 <= 90;
+    const k0 = geo ? Math.ceil((west - px1) / 360) : 0;
+    const k1 = geo ? Math.floor((east - px0) / 360) : 0;
+    for (let k = k0; k <= k1; k++) {
       const shift = k * 360;
-      if (maxX + shift <= west || minX + shift >= east) continue;
-      aligned.push(
-        k === 0 ? poly : poly.map((r) => r.map((p) => [p[0] + shift, p[1]]))
-      );
+      const sx0 = px0 + shift;
+      const sx1 = px1 + shift;
+      if (sx1 <= west || sx0 >= east) continue;
+      const coordinates =
+        k === 0 ? poly : poly.map((r) => r.map((p) => [p[0] + shift, p[1]]));
+      const part = feature({ type: "Polygon", coordinates });
+      aligned.push([part, sx0, py0, sx1, py1]);
     }
   }
-  if (aligned.length === 0) return null;
-  return aligned.length === 1
-    ? feature({ type: "Polygon", coordinates: aligned[0] })
-    : feature({ type: "MultiPolygon", coordinates: aligned });
+  return aligned.length ? aligned : null;
 }
 
 /**
