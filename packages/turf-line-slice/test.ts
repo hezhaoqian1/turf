@@ -92,3 +92,272 @@ test("issue 2946 - lineSlice didn't introduce duplicate points", (t) => {
 
   t.end();
 });
+
+test("turf-line-slice -- interior vertex deduplication and degenerate slices", (t) => {
+  const line3 = lineString([
+    [0, 0],
+    [5, 0],
+    [10, 0],
+  ]);
+  t.deepEqual(lineSlice([0, 0], [5, 0], line3).geometry.coordinates, [
+    [0, 0],
+    [5, 0],
+  ]);
+  t.deepEqual(lineSlice([5, 0], [0, 0], line3).geometry.coordinates, [
+    [0, 0],
+    [5, 0],
+  ]);
+  const ring = lineString([
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+    [0, 0],
+  ]);
+  t.deepEqual(lineSlice([10, 0], [0, 10], ring).geometry.coordinates, [
+    [10, 0],
+    [10, 10],
+    [0, 10],
+  ]);
+  const trailingDup = lineString([
+    [0, 0],
+    [5, 0],
+    [10, 0],
+    [10, 0],
+  ]);
+  t.equal(
+    lineSlice([2, 0], [10, 0], trailingDup).geometry.coordinates.length,
+    3
+  );
+  const leadingDup = lineString([
+    [0, 0],
+    [0, 0],
+    [0, 0],
+    [5, 0],
+    [10, 0],
+  ]);
+  t.deepEqual(lineSlice([0, 0], [5, 0], leadingDup).geometry.coordinates, [
+    [0, 0],
+    [5, 0],
+  ]);
+  const sameVtx = lineSlice([5, 0], [5, 0], line3).geometry.coordinates;
+  t.deepEqual(sameVtx, [
+    [5, 0],
+    [5, 0],
+  ]);
+  t.notEqual(sameVtx[0], sameVtx[1], "degenerate slice uses distinct arrays");
+  t.end();
+});
+
+test("turf-line-slice -- consistent forward ordering on same-segment and final vertex", (t) => {
+  const seg = lineString([
+    [0, 0],
+    [10, 0],
+  ]);
+  const rev = lineSlice([8, 0], [2, 0], seg).geometry.coordinates;
+  t.ok(rev[0][0] < rev[1][0], "same-segment reversed normalizes forward");
+
+  const line3 = lineString([
+    [0, 0],
+    [5, 0],
+    [10, 0],
+  ]);
+  const fromEnd = lineSlice([10, 0], [8, 0], line3).geometry.coordinates;
+  t.ok(
+    Math.abs(fromEnd[0][0] - 8) < 1e-12 && fromEnd[1][0] === 10,
+    "final vertex to same segment normalizes forward"
+  );
+
+  const longPrefix = lineString([
+    [0, 0],
+    [100, 0],
+    [100 + 1e-13, 0],
+  ]);
+  const tiny = lineSlice([100 + 8e-14, 0], [100 + 2e-14, 0], longPrefix)
+    .geometry.coordinates;
+  t.ok(tiny[0][0] <= tiny[1][0], "tiny tail segment orders without saturation");
+
+  const bowtie = lineString([
+    [0, 0],
+    [10, 10],
+    [10, 0],
+    [0, 10],
+  ]);
+  const bow = lineSlice([2, 8], [8, 2], bowtie).geometry.coordinates;
+  t.ok(bow[0][0] > bow[1][0], "self-intersecting same-segment orders forward");
+  t.end();
+});
+
+test("turf-line-slice -- antimeridian unwrapped and wrapped branches", (t) => {
+  const unwrapped = lineString([
+    [178, 0],
+    [180.5, 0],
+    [182, 0],
+  ]);
+  const uCoords = lineSlice([179, 0], [181, 0], unwrapped).geometry.coordinates;
+  t.equal(uCoords.length, 3);
+  t.ok(Math.abs(uCoords[0][0] - 179) < 1e-12);
+  t.equal(uCoords[1][0], 180.5);
+  t.ok(Math.abs(uCoords[2][0] - 181) < 1e-12, "no 359.5 deg wrap jump");
+
+  const negUnwrapped = lineString([
+    [-170, 0],
+    [-190, 0],
+  ]);
+  const nCoords = lineSlice([-175, 0], [175, 0], negUnwrapped).geometry
+    .coordinates;
+  t.ok(Math.abs(nCoords[0][0] - -175) < 1e-12);
+  t.ok(Math.abs(nCoords[1][0] - -185) < 1e-12);
+
+  const wrappedE = lineString([
+    [170, 0],
+    [-170, 0],
+  ]);
+  const wECoords = lineSlice([-175, 0], [175, 0], wrappedE).geometry
+    .coordinates;
+  t.ok(Math.abs(wECoords[0][0] - 175) < 1e-12);
+  t.ok(Math.abs(wECoords[1][0] - -175) < 1e-12);
+
+  const wrappedW = lineString([
+    [-170, 0],
+    [170, 0],
+  ]);
+  const wWCoords = lineSlice([175, 0], [-175, 0], wrappedW).geometry
+    .coordinates;
+  t.ok(Math.abs(wWCoords[0][0] - -175) < 1e-12);
+  t.ok(Math.abs(wWCoords[1][0] - 175) < 1e-12);
+
+  const transPolar = lineString([
+    [170, 85],
+    [350, 85],
+  ]);
+  const tpCoords = lineSlice([170, 87], [-10, 87], transPolar).geometry
+    .coordinates;
+  t.ok(Math.abs(tpCoords[0][0] - 170) < 1e-9);
+  t.ok(Math.abs(tpCoords[1][0] - 350) < 1e-9, "trans-polar stays unwrapped");
+  t.end();
+});
+
+test("turf-line-slice -- antipodal segments do not wrap-tear", (t) => {
+  const antiPos = lineString([
+    [0, 0],
+    [180, 0],
+  ]);
+  t.deepEqual(lineSlice([-89, 0], [-91, 0], antiPos).geometry.coordinates, [
+    [-89, 0],
+    [-91, 0],
+  ]);
+  t.deepEqual(lineSlice([-120, 0], [-100, 0], antiPos).geometry.coordinates, [
+    [-100, 0],
+    [-120, 0],
+  ]);
+  const madridWellington = lineString([
+    [-3.7, 40.4],
+    [176.3, -40.4],
+  ]);
+  t.deepEqual(
+    lineSlice([-100, 0], [0, 0], madridWellington).geometry.coordinates,
+    [
+      [0, 0],
+      [-100, 0],
+    ]
+  );
+  const antiNeg = lineString([
+    [-180, 0],
+    [0, 0],
+  ]);
+  t.deepEqual(lineSlice([89, 0], [91, 0], antiNeg).geometry.coordinates, [
+    [91, 0],
+    [89, 0],
+  ]);
+  t.end();
+});
+
+test("turf-line-slice -- 3D elevation, non-aliasing, and input validation", (t) => {
+  const line3d = lineString([
+    [0, 0, 100],
+    [5, 0, 200],
+    [10, 0, 300],
+  ]);
+  const s3d = lineSlice([2, 0], [8, 0], line3d).geometry.coordinates;
+  t.deepEqual(
+    s3d.map((p) => p.length),
+    [3, 3, 3]
+  );
+  t.ok(Math.abs(s3d[0][2] - 140) < 1e-9);
+  t.equal(s3d[1][2], 200);
+  t.ok(Math.abs(s3d[2][2] - 260) < 1e-9);
+
+  const orig = lineString(
+    [
+      [0, 0],
+      [5, 0],
+      [10, 0],
+    ],
+    { tag: "orig" }
+  );
+  const sliced = lineSlice([2, 0], [8, 0], orig);
+  sliced.properties!.tag = "changed";
+  sliced.geometry.coordinates[1][0] = 999;
+  t.equal(orig.properties!.tag, "orig", "properties are cloned");
+  t.equal(orig.geometry.coordinates[1][0], 5, "coordinates are cloned");
+
+  const nullProps: Feature<LineString> = {
+    type: "Feature",
+    properties: null,
+    geometry: {
+      type: "LineString",
+      coordinates: [
+        [0, 0],
+        [10, 0],
+      ],
+    },
+  };
+  t.deepEqual(lineSlice([2, 0], [8, 0], nullProps).properties, {});
+
+  const assertDomainError = (fn: () => unknown, label: string) => {
+    try {
+      fn();
+      t.fail(`${label}: expected error`);
+    } catch (err) {
+      t.ok(err instanceof Error && err.name !== "TypeError", label);
+    }
+  };
+  assertDomainError(
+    () => lineSlice([0, 0], [1, 0], null as unknown as Feature<LineString>),
+    "null line"
+  );
+  assertDomainError(
+    () =>
+      lineSlice([0, 0], [1, 0], undefined as unknown as Feature<LineString>),
+    "undefined line"
+  );
+  assertDomainError(
+    () =>
+      lineSlice([0, 0], [1, 0], {
+        type: "Feature",
+        properties: {},
+      } as unknown as Feature<LineString>),
+    "missing geometry"
+  );
+  assertDomainError(
+    () =>
+      lineSlice(
+        { type: "Feature", properties: {} } as unknown as Feature<Point>,
+        [1, 0],
+        orig
+      ),
+    "missing point geometry"
+  );
+  assertDomainError(
+    () =>
+      lineSlice(
+        [0, 0],
+        { type: "Point", coordinates: null } as unknown as Point,
+        orig
+      ),
+    "null point coordinates"
+  );
+  assertDomainError(() => lineSlice([NaN, 0], [1, 0], orig), "NaN startPt");
+  t.end();
+});

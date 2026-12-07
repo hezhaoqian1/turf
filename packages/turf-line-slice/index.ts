@@ -1,7 +1,12 @@
 import { getCoords, getType } from "@turf/invariant";
-import { Coord, lineString as linestring } from "@turf/helpers";
+import {
+  Coord,
+  degreesToRadians as toRad,
+  isObject,
+  lineString as linestring,
+} from "@turf/helpers";
 import { nearestPointOnLine } from "@turf/nearest-point-on-line";
-import type { Feature, LineString, Point } from "geojson";
+import type { Feature, LineString, Point, Position } from "geojson";
 
 /**
  * Takes a {@link LineString|line}, a start {@link Point}, and a stop point
@@ -37,51 +42,112 @@ function lineSlice(
   stopPt: Coord,
   line: Feature<LineString> | LineString
 ): Feature<LineString> {
-  // Validation
-  const coords = getCoords(line);
-  if (getType(line) !== "LineString")
+  if (!line) throw new Error("line is required");
+  if (
+    !isObject(line) ||
+    (line.type === "Feature" && !isObject(line.geometry)) ||
+    getType(line) !== "LineString"
+  )
     throw new Error("line must be a LineString");
+  assertPointArg(startPt, "startPt");
+  assertPointArg(stopPt, "stopPt");
 
-  const startVertex = nearestPointOnLine(line, startPt);
-  const stopVertex = nearestPointOnLine(line, stopPt);
+  const startV = nearestPointOnLine(line, startPt);
+  const stopV = nearestPointOnLine(line, stopPt);
+  const coords: Position[] = getCoords(line);
 
-  // Workaround until we can fix backwards incompatible nearestPointOnLine bug
-  // #3016
-  fixSegmentIndexBounds(line, startVertex);
-  fixSegmentIndexBounds(line, stopVertex);
+  const s1 = startV.properties.segmentIndex;
+  const s2 = stopV.properties.segmentIndex;
+  const [first, second] =
+    s1 < s2 ||
+    (s1 === s2 && segOffset(startV, coords) <= segOffset(stopV, coords))
+      ? [startV, stopV]
+      : [stopV, startV];
 
-  const ends =
-    startVertex.properties.segmentIndex <= stopVertex.properties.segmentIndex
-      ? [startVertex, stopVertex]
-      : [stopVertex, startVertex];
-  const clipCoords = [ends[0].geometry.coordinates];
-  for (
-    let i = ends[0].properties.segmentIndex + 1;
-    i < ends[1].properties.segmentIndex + 1;
-    i++
-  ) {
-    clipCoords.push(coords[i]);
+  const firstPos = resolveEndpoint(first, coords);
+  const secondPos = resolveEndpoint(second, coords);
+  const clipCoords: Position[] = [firstPos];
+  const lastMid = Math.min(second.properties.segmentIndex, coords.length - 2);
+  for (let i = first.properties.segmentIndex + 1; i <= lastMid; i++) {
+    if (clipCoords.length === 1 && isDupVertex(coords[i], firstPos)) continue;
+    clipCoords.push(coords[i].slice());
   }
-  clipCoords.push(ends[1].geometry.coordinates);
-  return linestring(clipCoords, line.type === "Feature" ? line.properties : {});
+  const last = clipCoords[clipCoords.length - 1];
+  if (clipCoords.length < 2 || !isDupVertex(secondPos, last))
+    clipCoords.push(secondPos);
+  const props =
+    line.type === "Feature" && isObject(line.properties)
+      ? { ...line.properties }
+      : {};
+  return linestring(clipCoords, props);
 }
 
-function fixSegmentIndexBounds(
-  line: Feature<LineString> | LineString,
-  vertex: Feature<Point, { segmentIndex: number }>
-) {
-  // There is a bug in nearestPointOnLine where the returned segmentIndex can
-  // refer to a non-existent segment (overflows). Until we can fix that bug
-  // (see https://github.com/Turfjs/turf/issues/3016) we adjust the
-  // segmentIndex here to make sure it's in range.
+type SnapVertex = Feature<
+  Point,
+  { segmentIndex: number; segmentDistance: number }
+>;
 
-  let geometry: LineString = line.type === "Feature" ? line.geometry : line;
+function assertPointArg(pt: unknown, name: string): void {
+  if (!pt) throw new Error(`${name} is required`);
+  if (Array.isArray(pt)) return;
+  const rec = isObject(pt) ? (pt as Record<string, unknown>) : null;
+  const geom = rec?.type === "Feature" ? rec.geometry : rec;
+  const g = isObject(geom) ? (geom as Record<string, unknown>) : null;
+  if (!g || g.type !== "Point" || !Array.isArray(g.coordinates))
+    throw new Error(`${name} must be a Point or position`);
+}
 
-  if (vertex.properties.segmentIndex >= geometry.coordinates.length - 1) {
-    // segmentIndex refers to a non-existent segment beyond the end of the
-    // lineString. Override it.
-    vertex.properties.segmentIndex = geometry.coordinates.length - 2;
+function isDupVertex(a: Position, b: Position): boolean {
+  if (a[0] !== b[0] || a[1] !== b[1]) return false;
+  for (let d = 2, n = Math.min(a.length, b.length); d < n; d++)
+    if (a[d] !== b[d]) return false;
+  return true;
+}
+
+// Offset along segmentIndex; zero when nearestPointOnLine snapped to prev segment end (#3016).
+function segOffset(v: SnapVertex, coords: Position[]): number {
+  const i = v.properties.segmentIndex;
+  const c = v.geometry.coordinates;
+  if (i < coords.length - 1 && c[0] === coords[i][0] && c[1] === coords[i][1])
+    return 0;
+  return v.properties.segmentDistance;
+}
+
+// Keep snapped longitudes on the host segment's continuous branch and interpolate Z/M.
+function resolveEndpoint(v: SnapVertex, coords: Position[]): Position {
+  const pos = v.geometry.coordinates.slice();
+  const seg = Math.min(v.properties.segmentIndex, coords.length - 2);
+  const a = coords[seg];
+  const b = coords[seg + 1];
+  const half = (b[0] - a[0]) * 0.5;
+  if (Math.abs(half) <= 90) {
+    const mid = a[0] + half;
+    const delta = mid - pos[0];
+    if (Math.abs(delta) > 180) {
+      const c = pos[0] + Math.round(delta / 360) * 360;
+      if (Number.isFinite(c) && Math.abs(c - mid) <= Math.abs(half) + 1e-9)
+        pos[0] = c;
+    }
   }
+  const minDim = Math.min(a.length, b.length);
+  if (pos.length === 2 && minDim > 2) {
+    const segLen = arcRad(a, b);
+    const t = segLen > 0 ? Math.min(1, arcRad(a, pos) / segLen) : 0;
+    for (let d = 2; d < minDim; d++)
+      pos.push(t === 0 ? a[d] : t === 1 ? b[d] : a[d] + (b[d] - a[d]) * t);
+  }
+  return pos;
+}
+
+function arcRad(a: Position, b: Position): number {
+  let dLon = b[0] - a[0];
+  if (Math.abs(dLon) > 180 && Math.abs(a[0]) <= 180 && Math.abs(b[0]) <= 180)
+    dLon = dLon > 0 ? b[0] - 180 - (a[0] + 180) : b[0] + 180 - (a[0] - 180);
+  const sLat = Math.sin(toRad(b[1] - a[1]) * 0.5);
+  const sLon = Math.sin(toRad(dLon) * 0.5);
+  const h =
+    sLat * sLat + Math.cos(toRad(a[1])) * Math.cos(toRad(b[1])) * sLon * sLon;
+  return 2 * Math.asin(Math.min(1, Math.sqrt(Math.max(0, h))));
 }
 
 export { lineSlice };
