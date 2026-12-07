@@ -89,6 +89,7 @@ function lineOverlap<G1 extends InputGeom, G2 extends InputGeom>(
 
   const raw: Seg[] = [];
   const live = new Set<Seg>();
+  const rehit = new Set<Seg>();
   let overlap: Seg | undefined;
   let extra: Seg[] = [];
   const flush = () => {
@@ -100,13 +101,13 @@ function lineOverlap<G1 extends InputGeom, G2 extends InputGeom>(
   const append = (piece: Seg, disjointFlush: boolean) => {
     if (!overlap) overlap = piece;
     else if (
-      !concatSegment(overlap, piece, !(live.has(overlap) && live.has(piece)))
+      !concatSegment(overlap, piece, !(rehit.has(overlap) && rehit.has(piece)))
     ) {
       if (disjointFlush) {
         flush();
         overlap = piece;
       } else extra.push(piece);
-    }
+    } else if (!live.has(piece)) rehit.delete(overlap);
   };
   const withinTol = (line: Seg, pts: Position[]) =>
     nearestPointOnLine(line, pts[0]).properties.pointDistance <= tolerance &&
@@ -136,6 +137,7 @@ function lineOverlap<G1 extends InputGeom, G2 extends InputGeom>(
             rel = "sInM";
           else if (tolerance === 0) rel = classifySegs(cs, cm);
           else if (withinTol(segment, cm)) {
+            if (live.has(match)) rehit.add(match);
             live.add(match);
             append(match, false); // Held Bucket A2 (LOVL-5) for tolerance > 0
             continue;
@@ -291,7 +293,7 @@ function concatSegment(line: Seg, seg: Seg, noFold: boolean): boolean {
   const end = g.length - 1;
   if (g.length >= 3 && equal(g[0], g[end])) return false;
   const ok = (atEnd: boolean, pt: Position) =>
-    !noFold ||
+    (!noFold && g.length > 2) ||
     !(atEnd ? sameRay(g[end], g[end - 1], pt) : sameRay(g[0], g[1], pt));
   if (equal(c0, g[0]) && ok(false, c1)) g.unshift(c1);
   else if (equal(c0, g[end]) && ok(true, c1)) g.push(c1);
@@ -307,10 +309,15 @@ function sameRay(p: Position, u: Position, v: Position): boolean {
   if (crossesAm(p, u)) ux += ux > 0 ? -360 : 360;
   if (crossesAm(p, v)) vx += vx > 0 ? -360 : 360;
   const [uy, vy] = [u[1] - p[1], v[1] - p[1]];
-  const cross = Math.abs(ux * vy - uy * vx);
+  const { abs, hypot, max } = Math;
+  const [cross, prod] = [abs(ux * vy - uy * vx), hypot(ux, uy) * hypot(vx, vy)];
+  const mx = max(abs(p[0]), abs(u[0]), abs(v[0]));
+  const my = max(abs(p[1]), abs(u[1]), abs(v[1]));
+  const e = (abs(ux) + abs(vx)) * my + (abs(uy) + abs(vy)) * mx;
   return (
     ux * vx + uy * vy > 0 &&
-    cross <= 1e-12 * Math.hypot(ux, uy) * Math.hypot(vx, vy)
+    cross <= 1e-3 * prod &&
+    cross <= max(1e-12 * prod, 8 * Number.EPSILON * e)
   );
 }
 

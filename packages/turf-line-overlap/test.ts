@@ -1649,3 +1649,319 @@ test("turf-line-overlap - no 180-deg hairpins at tol>0 outside LOVL-5 (142-1)", 
 
   t.end();
 });
+
+test("turf-line-overlap - LOVL-A fresh live hits and revisited partial ext (149-A)", (t) => {
+  // Adjacent polygons fully inside longer line2 at tol = 0.001 km
+  const adjFull = lineOverlap(
+    multiPolygon([
+      [
+        [
+          [0, 0],
+          [1, 0],
+          [1, 2],
+          [0, 2],
+          [0, 0],
+        ],
+      ],
+      [
+        [
+          [1, 0],
+          [2, 0],
+          [2, 2],
+          [1, 2],
+          [1, 0],
+        ],
+      ],
+    ]),
+    lineString([
+      [1, -1],
+      [1, 3],
+    ]),
+    { tolerance: 0.001 }
+  );
+  t.equal(
+    adjFull.features.length,
+    2,
+    "LOVL-A adjacent polygons inside longer line2 emit 2 segments"
+  );
+  t.deepEqual(
+    adjFull.features.map((f) => f.geometry.coordinates),
+    [
+      [
+        [1, 0],
+        [1, 2],
+      ],
+      [
+        [1, 0],
+        [1, 2],
+      ],
+    ],
+    "LOVL-A adjacent polygons have no 180-deg hairpin"
+  );
+
+  // Shared-start fresh live hits on single line2 segment
+  const sharedFresh = lineOverlap(
+    multiLineString([
+      [
+        [0, 0],
+        [0.4, 0],
+      ],
+      [
+        [0, 0],
+        [0.6, 0],
+      ],
+    ]),
+    lineString([
+      [0, 0],
+      [1, 0],
+    ]),
+    { tolerance: 0.001 }
+  );
+  t.equal(
+    sharedFresh.features.length,
+    2,
+    "LOVL-A shared-start fresh live hits stay separate"
+  );
+  t.true(
+    sharedFresh.features.every((f) => f.geometry.coordinates.length === 2),
+    "LOVL-A shared-start fresh live hits have no 180-deg fold"
+  );
+
+  // Repeated exact line1 segments (normal & antimeridian)
+  const dupNorm = lineOverlap(
+    multiLineString([
+      [
+        [0, 0],
+        [0.5, 0],
+      ],
+      [
+        [0, 0],
+        [0.5, 0],
+      ],
+    ]),
+    lineString([
+      [-1, 0],
+      [2, 0],
+    ]),
+    { tolerance: 0.001 }
+  );
+  t.equal(
+    dupNorm.features.length,
+    2,
+    "LOVL-A repeated exact line1 segs emit 2 segments"
+  );
+  t.true(
+    dupNorm.features.every((f) => f.geometry.coordinates.length === 2),
+    "LOVL-A repeated exact line1 segs have no 180-deg fold"
+  );
+
+  const dupAm = lineOverlap(
+    multiLineString([
+      [
+        [179.8, 0],
+        [-179.8, 0],
+      ],
+      [
+        [179.8, 0],
+        [-179.8, 0],
+      ],
+    ]),
+    lineString([
+      [179.5, 0],
+      [-179.5, 0],
+    ]),
+    { tolerance: 0.001 }
+  );
+  t.equal(
+    dupAm.features.length,
+    2,
+    "LOVL-A repeated antimeridian line1 segs emit 2 segments"
+  );
+  t.true(
+    dupAm.features.every((f) => f.geometry.coordinates.length === 2),
+    "LOVL-A repeated antimeridian line1 segs have no 180-deg fold"
+  );
+
+  // Live partial-overlap continuation followed by fresh live hit
+  const livePartFresh = lineOverlap(
+    multiLineString([
+      [
+        [0, 0],
+        [0.5, 0],
+      ],
+      [
+        [0.5, 0],
+        [1.5, 0],
+      ],
+      [
+        [0.5, 0],
+        [1, 0],
+      ],
+    ]),
+    lineString([
+      [0, 0],
+      [1, 0],
+    ]),
+    { tolerance: 0.001 }
+  );
+  t.equal(
+    livePartFresh.features.length,
+    2,
+    "LOVL-A live + partial continuation + fresh live hit stays separate"
+  );
+  t.deepEqual(
+    livePartFresh.features.map((f) => f.geometry.coordinates.length),
+    [3, 2],
+    "LOVL-A live + partial continuation + fresh live hit has no fold"
+  );
+
+  // Revisited overlap extended by non-live partial overlap + revisited hit
+  const revPartialExt = lineOverlap(
+    multiLineString([
+      [
+        [0, 0],
+        [0.3, 0],
+      ],
+      [
+        [0.3, 0],
+        [1.5, 0],
+      ],
+      [
+        [0.6, 0],
+        [1, 0],
+      ],
+    ]),
+    multiLineString([
+      [
+        [-0.1, 0],
+        [0.3, 0],
+      ],
+      [
+        [0.5, 0],
+        [1.6, 0],
+      ],
+      [
+        [0, 0],
+        [1, 0],
+      ],
+    ]),
+    { tolerance: 0.001 }
+  );
+  t.true(
+    revPartialExt.features.every((f) => f.geometry.coordinates.length <= 3),
+    "LOVL-A revisited overlap + non-live partial ext + revisited hit has no fold"
+  );
+
+  t.end();
+});
+
+test("turf-line-overlap - LOVL-B scale-aware sameRay on WGS84/projected diagonals (149-B)", (t) => {
+  // Literal 4-decimal WGS84 diagonal at tol=0 and tol=0.001, normal & swapped
+  const a = [120.13, 45.07];
+  const b = [120.1303, 45.0709];
+  const c = [120.131, 45.073];
+  for (const tolerance of [0, 0.001]) {
+    for (const swapped of [false, true]) {
+      const l1 = swapped
+        ? lineString([a, c])
+        : multiLineString([
+            [a, b],
+            [a, c],
+          ]);
+      const l2 = swapped
+        ? multiLineString([
+            [a, b],
+            [a, c],
+          ])
+        : lineString([a, c]);
+      const res = lineOverlap(l1, l2, { tolerance });
+      t.equal(
+        res.features.length,
+        2,
+        `LOVL-B WGS84 diag tol=${tolerance} swapped=${swapped} emits 2 segments`
+      );
+      t.true(
+        res.features.every((f) => f.geometry.coordinates.length === 2),
+        `LOVL-B WGS84 diag tol=${tolerance} swapped=${swapped} has no hairpin`
+      );
+    }
+  }
+
+  // SF 130 m diagonal street at tol=0 and tol=0.001
+  const sfA = [-122.42, 37.77];
+  const sfB = [-122.4196, 37.7703];
+  const sfC = [-122.419, 37.77075];
+  for (const tolerance of [0, 0.001]) {
+    const sfRes = lineOverlap(
+      multiLineString([
+        [sfA, sfB],
+        [sfA, sfC],
+      ]),
+      lineString([sfA, sfC]),
+      { tolerance }
+    );
+    t.equal(
+      sfRes.features.length,
+      2,
+      `LOVL-B SF 130m diagonal tol=${tolerance} emits 2 segments`
+    );
+    t.true(
+      sfRes.features.every((f) => f.geometry.coordinates.length === 2),
+      `LOVL-B SF 130m diagonal tol=${tolerance} has no hairpin`
+    );
+  }
+
+  // Projected 1e6 10 cm diagonal at tol=0 and tol=0.001
+  const pA = [2e6, 3e6];
+  const pB = [2e6 + 0.03, 3e6 + 0.04];
+  const pC = [2e6 + 0.06, 3e6 + 0.08];
+  for (const tolerance of [0, 0.001]) {
+    const pRes = lineOverlap(
+      multiLineString([
+        [pA, pB],
+        [pA, pC],
+      ]),
+      lineString([pA, pC]),
+      { tolerance }
+    );
+    t.equal(
+      pRes.features.length,
+      2,
+      `LOVL-B projected 1e6 10cm diagonal tol=${tolerance} emits 2 segments`
+    );
+    t.true(
+      pRes.features.every((f) => f.geometry.coordinates.length === 2),
+      `LOVL-B projected 1e6 10cm diagonal tol=${tolerance} has no hairpin`
+    );
+  }
+
+  // Genuine sharp non-collinear V-turns must still join smoothly as 1 polyline
+  for (const [label, p, deg, len] of [
+    ["WGS84 1deg 100m", [120.13, 45.07], 1, 0.0009],
+    ["WGS84 0.1deg 100m", [120.13, 45.07], 0.1, 0.0009],
+    ["WGS84 0.01deg 10m", [120.13, 45.07], 0.01, 0.00009],
+    ["WGS84 0.1deg 1km", [120.13, 45.07], 0.1, 0.009],
+    ["Origin 0.05deg", [0, 0], 0.05, 1e-4],
+  ] as const) {
+    const base = 0.6;
+    const rad = (deg * Math.PI) / 180;
+    const u = [p[0] + Math.cos(base) * len, p[1] + Math.sin(base) * len];
+    const v = [
+      p[0] + Math.cos(base + rad) * len,
+      p[1] + Math.sin(base + rad) * len,
+    ];
+    const vTurn = lineOverlap(lineString([u, p, v]), lineString([u, p, v]));
+    t.equal(
+      vTurn.features.length,
+      1,
+      `LOVL-B sharp V-turn ${label} stays single polyline`
+    );
+    t.equal(
+      vTurn.features[0].geometry.coordinates.length,
+      3,
+      `LOVL-B sharp V-turn ${label} preserves all 3 vertices`
+    );
+  }
+
+  t.end();
+});
