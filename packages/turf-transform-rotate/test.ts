@@ -1881,3 +1881,312 @@ test("rotate -- consistent FC model, shifted polar area, pole degree eps, and re
   }
   t.end();
 });
+
+test("rotate -- per-part antimeridian bbox ownership prevents sibling PM inversion (ROT-134-1)", (t) => {
+  const shiftedArea = (ring: Position[]): number => {
+    const [x0, y0] = ring[0];
+    let sum = 0;
+    for (let i = 0; i < ring.length - 1; i++) {
+      sum +=
+        (ring[i][0] - x0) * (ring[i + 1][1] - y0) -
+        (ring[i + 1][0] - x0) * (ring[i][1] - y0);
+    }
+    return sum / 2;
+  };
+  const lonSpan = (ring: Position[]): number =>
+    Math.max(...ring.map((p) => p[0])) - Math.min(...ring.map((p) => p[0]));
+
+  const fijiCoords: Position[][] = [
+    [
+      [175, -20],
+      [-175, -20],
+      [-175, -10],
+      [175, -10],
+      [175, -20],
+    ],
+  ];
+  const widePMCoords: Position[][] = [
+    [
+      [-100, 0],
+      [100, 0],
+      [100, 10],
+      [-100, 10],
+      [-100, 0],
+    ],
+  ];
+  const fijiAM = polygon(fijiCoords, {}, { bbox: [175, -20, -175, -10] });
+  const fijiNoBbox = polygon(fijiCoords);
+  const widePM = polygon(widePMCoords, {}, { bbox: [-100, 0, 100, 10] });
+  const widePMNoBbox = polygon(widePMCoords);
+  const fijiGeomAM: Polygon = {
+    type: "Polygon",
+    bbox: [175, -20, -175, -10],
+    coordinates: fijiCoords,
+  };
+  const widePMGeom: Polygon = {
+    type: "Polygon",
+    bbox: [-100, 0, 100, 10],
+    coordinates: widePMCoords,
+  };
+
+  const pivots: Array<[string, { pivot: Position } | undefined]> = [
+    ["default", undefined],
+    ["pivot:[0,80]", { pivot: [0, 80] }],
+    ["pivot:[0,90]", { pivot: [0, 90] }],
+    ["pivot:[0,-90]", { pivot: [0, -90] }],
+  ];
+  for (const [label, opts] of pivots) {
+    const fcOut = rotate(featureCollection([fijiAM, widePM]), 15, opts);
+    const wideRing = fcOut.features[1].geometry.coordinates[0];
+    t.ok(
+      shiftedArea(wideRing) > 1500,
+      `FC([fijiAM, widePM]) keeps widePM CCW (${label})`
+    );
+    if (opts) {
+      t.deepEqual(
+        wideRing,
+        rotate(widePM, 15, opts).geometry.coordinates[0],
+        `FC([fijiAM, widePM]) widePM matches standalone (${label})`
+      );
+    }
+    const fcNoBbox = rotate(
+      featureCollection([fijiAM, widePMNoBbox]),
+      15,
+      opts
+    );
+    t.ok(
+      shiftedArea(fcNoBbox.features[1].geometry.coordinates[0]) > 1500,
+      `FC([fijiAM, widePMNoBbox]) keeps widePM CCW (${label})`
+    );
+    const gcOut = rotate(geometryCollection([fijiGeomAM, widePMGeom]), 15, opts)
+      .geometry.geometries[1] as Polygon;
+    t.ok(
+      shiftedArea(gcOut.coordinates[0]) > 1500,
+      `GC([fijiGeomAM, widePMGeom]) keeps widePM CCW (${label})`
+    );
+    const nestedOut = rotate(
+      featureCollection([geometryCollection([fijiGeomAM, widePMGeom])]),
+      15,
+      opts
+    ).features[0].geometry.geometries[1] as Polygon;
+    t.ok(
+      shiftedArea(nestedOut.coordinates[0]) > 1500,
+      `FC([GC([fijiGeomAM, widePMGeom])]) keeps widePM CCW (${label})`
+    );
+  }
+
+  // Null and empty geometries with AM bbox must not flip widePM
+  const nullAM = feature(null, {}, { bbox: [175, -20, -175, -10] });
+  const emptyPolyAM = feature(
+    {
+      type: "Polygon",
+      coordinates: [],
+      bbox: [175, -20, -175, -10],
+    } as Polygon,
+    {},
+    { bbox: [175, -20, -175, -10] }
+  );
+  const emptyRingAM = feature({
+    type: "Polygon",
+    coordinates: [[]],
+    bbox: [175, -20, -175, -10],
+  } as Polygon);
+  for (const [label, sib] of [
+    ["null geometry", nullAM],
+    ["empty Polygon", emptyPolyAM],
+    ["empty ring", emptyRingAM],
+  ] as const) {
+    const out = rotate(featureCollection([sib, widePM]), 15);
+    t.ok(
+      shiftedArea((out.features[1].geometry as Polygon).coordinates[0]) > 1500,
+      `AM-bbox ${label} sibling does not invert widePM`
+    );
+  }
+
+  // Root FC 4D & 6D AM bbox inheritance and innermost-valid override precedence
+  const fc4Out = rotate(
+    featureCollection([fijiNoBbox], { bbox: [175, -20, -175, -10] }),
+    30
+  ).features[0].geometry.coordinates[0];
+  const fc6Out = rotate(
+    featureCollection([fijiNoBbox], { bbox: [175, -20, 0, -175, -10, 100] }),
+    30
+  ).features[0].geometry.coordinates[0];
+  t.ok(
+    shiftedArea(fc4Out) > 90 && lonSpan(fc4Out) < 20,
+    "root FC 4D AM bbox is inherited by child without bbox"
+  );
+  t.ok(
+    shiftedArea(fc6Out) > 90 && lonSpan(fc6Out) < 20,
+    "root FC 6D AM bbox is inherited by child without bbox"
+  );
+
+  const widePM6D = polygon(
+    widePMCoords,
+    {},
+    { bbox: [-100, 0, 0, 100, 10, 50] }
+  );
+  t.ok(
+    shiftedArea(
+      rotate(
+        featureCollection([fijiNoBbox, widePM], {
+          bbox: [175, -20, -175, -10],
+        }),
+        15
+      ).features[1].geometry.coordinates[0]
+    ) > 1500,
+    "explicit 4D non-AM feature.bbox overrides parent FC AM bbox"
+  );
+  t.ok(
+    shiftedArea(
+      rotate(
+        featureCollection([fijiNoBbox, widePM6D], {
+          bbox: [175, -20, 0, -175, -10, 100],
+        }),
+        15
+      ).features[1].geometry.coordinates[0]
+    ) > 1500,
+    "explicit 6D non-AM feature.bbox overrides parent FC AM bbox"
+  );
+  t.ok(
+    shiftedArea(
+      rotate(
+        featureCollection([fijiNoBbox, feature(widePMGeom)], {
+          bbox: [175, -20, -175, -10],
+        }),
+        15
+      ).features[1].geometry.coordinates[0]
+    ) > 1500,
+    "explicit non-AM geom.bbox overrides parent FC AM bbox"
+  );
+  t.ok(
+    shiftedArea(
+      rotate(feature(widePMGeom, {}, { bbox: [175, -20, -175, -10] }), 15)
+        .geometry.coordinates[0]
+    ) > 1500,
+    "explicit non-AM geom.bbox overrides parent feature.bbox"
+  );
+  const nestedGcOverride: GeometryCollection = {
+    type: "GeometryCollection",
+    bbox: [175, -20, -175, -10],
+    geometries: [
+      { type: "Polygon", coordinates: fijiCoords },
+      {
+        type: "GeometryCollection",
+        bbox: [-100, 0, 100, 10],
+        geometries: [{ type: "Polygon", coordinates: widePMCoords }],
+      },
+    ],
+  };
+  t.ok(
+    shiftedArea(
+      (
+        (rotate(nestedGcOverride, 15).geometries[1] as GeometryCollection)
+          .geometries[0] as Polygon
+      ).coordinates[0]
+    ) > 1500,
+    "inner GC non-AM bbox overrides outer GC AM bbox"
+  );
+  const childAmRing = rotate(
+    featureCollection([fijiAM], { bbox: [-175, -20, 175, -10] }),
+    30
+  ).features[0].geometry.coordinates[0];
+  t.ok(
+    shiftedArea(childAmRing) > 90 && lonSpan(childAmRing) < 20,
+    "explicit child AM bbox overrides parent FC non-AM bbox"
+  );
+
+  // Invalid / out-of-range bboxes ignored (and invalid child falls back to valid parent)
+  for (const [label, badBbox] of [
+    ["w>180", [200, 0, -175, 10] as [number, number, number, number]],
+    ["e<-180", [175, 0, -200, 10] as [number, number, number, number]],
+    ["NaN", [Number.NaN, 0, -175, 10] as [number, number, number, number]],
+  ]) {
+    const out = rotate(polygon(widePMCoords, {}, { bbox: badBbox }), 15);
+    t.ok(
+      shiftedArea(out.geometry.coordinates[0]) > 1500,
+      `invalid AM bbox (${label}) does not invert widePM`
+    );
+  }
+  const fallbackRing = rotate(
+    featureCollection(
+      [polygon(fijiCoords, {}, { bbox: [Number.NaN, 0, 10, 10] })],
+      { bbox: [175, -20, -175, -10] }
+    ),
+    30
+  ).features[0].geometry.coordinates[0];
+  t.ok(
+    shiftedArea(fallbackRing) > 90 && lonSpan(fallbackRing) < 20,
+    "invalid child bbox inherits valid parent FC AM bbox"
+  );
+
+  // RFC 7946 split MultiPolygon + fijiAM stays unwrapped; + widePM preserves all CCW rings
+  const fijiSplitBbox = multiPolygon(
+    [
+      [
+        [
+          [179, -17],
+          [180, -17],
+          [180, -16],
+          [179, -16],
+          [179, -17],
+        ],
+      ],
+      [
+        [
+          [-180, -17],
+          [-179, -17],
+          [-179, -16],
+          [-180, -16],
+          [-180, -17],
+        ],
+      ],
+    ],
+    {},
+    { bbox: [179, -17, -179, -16] }
+  );
+  const pureAmOut = rotate(featureCollection([fijiSplitBbox, fijiAM]), 30);
+  t.ok(
+    shiftedArea(pureAmOut.features[0].geometry.coordinates[0][0]) > 0 &&
+      shiftedArea(pureAmOut.features[0].geometry.coordinates[1][0]) > 0 &&
+      shiftedArea(pureAmOut.features[1].geometry.coordinates[0]) > 90 &&
+      lonSpan(pureAmOut.features[1].geometry.coordinates[0]) < 20,
+    "FC([fijiSplitWithBbox, fijiAM]) stays unwrapped and tear-free"
+  );
+  const mixedSplitOut = rotate(featureCollection([fijiSplitBbox, widePM]), 15, {
+    pivot: [0, 80],
+  });
+  t.ok(
+    shiftedArea(mixedSplitOut.features[0].geometry.coordinates[0][0]) > 0 &&
+      shiftedArea(mixedSplitOut.features[0].geometry.coordinates[1][0]) > 0 &&
+      shiftedArea(mixedSplitOut.features[1].geometry.coordinates[0]) > 1500,
+    "FC([fijiSplitWithBbox, widePM]) keeps all polygon rings CCW"
+  );
+
+  // Mixed LineString: AM LineString sibling must not wrap PM-crossing LineString
+  const amLine = lineString(
+    [
+      [175, 0],
+      [-175, 0],
+    ],
+    {},
+    { bbox: [175, 0, -175, 0] }
+  );
+  const pmLine = lineString([
+    [-100, 5],
+    [100, 5],
+  ]);
+  const lineOut = rotate(featureCollection([amLine, pmLine]), 15, {
+    pivot: [0, 90],
+  }).features[1].geometry.coordinates;
+  t.deepEqual(
+    lineOut,
+    [
+      [-115, 5],
+      [85, 5],
+    ],
+    "AM-bbox LineString sibling does not shift PM-crossing LineString by +360"
+  );
+
+  t.end();
+});

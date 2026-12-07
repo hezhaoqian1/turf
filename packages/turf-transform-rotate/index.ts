@@ -32,6 +32,7 @@ interface PartInfo {
   unitId: number;
   allNeg: boolean;
   allNonNeg: boolean;
+  amBbox: boolean;
   entryIndices: number[];
   rings: number[][];
 }
@@ -150,7 +151,7 @@ function transformRotate<T extends GeoJSON | GeometryCollection>(
     return result;
   }
 
-  const antimeridianSplit = isAntimeridianSplit(result, scan);
+  const antimeridianSplit = isAntimeridianSplit(scan);
 
   // Resolve pivot coordinate (unwrap to [0, 360) cluster if antimeridian-split)
   let pivotLon: number;
@@ -1138,36 +1139,31 @@ function getWorkLon(entry: PositionEntry, antimeridianSplit: boolean): number {
   return entry.origLon < 0 ? entry.origLon + 360 : entry.origLon;
 }
 
-function hasAntimeridianBbox(geojson: GeoJSON): boolean {
-  const b = geojson.bbox;
-  if (Array.isArray(b)) {
-    if (b.length === 4 && b[0] > b[2]) {
-      return true;
-    }
-    if (b.length === 6 && b[0] > b[3]) {
-      return true;
-    }
+function parseAntimeridianBbox(rawBbox: unknown): boolean | null {
+  if (
+    !Array.isArray(rawBbox) ||
+    (rawBbox.length !== 4 && rawBbox.length !== 6)
+  ) {
+    return null;
   }
-  if (geojson.type === "Feature" && geojson.geometry != null) {
-    return hasAntimeridianBbox(geojson.geometry);
+  const w: unknown = rawBbox[0];
+  const e: unknown = rawBbox.length === 6 ? rawBbox[3] : rawBbox[2];
+  if (
+    typeof w !== "number" ||
+    !Number.isFinite(w) ||
+    typeof e !== "number" ||
+    !Number.isFinite(e) ||
+    w < -180 ||
+    w > 180 ||
+    e < -180 ||
+    e > 180
+  ) {
+    return null;
   }
-  if (geojson.type === "FeatureCollection") {
-    for (let i = 0; i < geojson.features.length; i++) {
-      if (geojson.features[i] && hasAntimeridianBbox(geojson.features[i])) {
-        return true;
-      }
-    }
-  } else if (geojson.type === "GeometryCollection") {
-    for (let i = 0; i < geojson.geometries.length; i++) {
-      if (geojson.geometries[i] && hasAntimeridianBbox(geojson.geometries[i])) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return w > e;
 }
 
-function isAntimeridianSplit(geojson: GeoJSON, scan: ScanResult): boolean {
+function isAntimeridianSplit(scan: ScanResult): boolean {
   if (!scan.allInStdRange) {
     return false;
   }
@@ -1175,9 +1171,6 @@ function isAntimeridianSplit(geojson: GeoJSON, scan: ScanResult): boolean {
   const span360 = scan.maxLon360 - scan.minLon360;
   if (span <= 180 || span360 >= 180) {
     return false;
-  }
-  if (hasAntimeridianBbox(geojson)) {
-    return true;
   }
   let hasPosPart = false;
   let hasNegPart = false;
@@ -1187,6 +1180,11 @@ function isAntimeridianSplit(geojson: GeoJSON, scan: ScanResult): boolean {
       continue;
     }
     if (!p.allNeg && !p.allNonNeg) {
+      if (p.amBbox) {
+        hasPosPart = true;
+        hasNegPart = true;
+        continue;
+      }
       // A single ring or line spans across 0 longitude — not an RFC 7946 split.
       return false;
     }
@@ -1237,13 +1235,18 @@ function scanGeoJSON(root: GeoJSON): ScanResult {
     return id;
   };
 
-  const startPart = (kind: PartKind, unitId: number): number => {
+  const startPart = (
+    kind: PartKind,
+    unitId: number,
+    amBbox: boolean
+  ): number => {
     const id = scan.parts.length;
     scan.parts.push({
       kind,
       unitId,
       allNeg: true,
       allNonNeg: true,
+      amBbox,
       entryIndices: [],
       rings: [],
     });
@@ -1311,17 +1314,25 @@ function scanGeoJSON(root: GeoJSON): ScanResult {
     scan.parts[partId].rings.push(vertIndices);
   };
 
-  const scanPolygonRings = (rings: Position[][], unitId: number): void => {
+  const scanPolygonRings = (
+    rings: Position[][],
+    unitId: number,
+    amBbox: boolean
+  ): void => {
     if (rings.length === 0) return;
-    const partId = startPart("polygon", unitId);
+    const partId = startPart("polygon", unitId, amBbox);
     for (let r = 0; r < rings.length; r++) {
       scanRing(rings[r], partId);
     }
   };
 
-  const scanLine = (coords: Position[], unitId: number): void => {
+  const scanLine = (
+    coords: Position[],
+    unitId: number,
+    amBbox: boolean
+  ): void => {
     if (coords.length === 0) return;
-    const partId = startPart("line", unitId);
+    const partId = startPart("line", unitId, amBbox);
     const vertIndices: number[] = new Array(coords.length);
     for (let i = 0; i < coords.length; i++) {
       vertIndices[i] = recordPosition(coords[i], partId, true);
@@ -1329,16 +1340,20 @@ function scanGeoJSON(root: GeoJSON): ScanResult {
     scan.parts[partId].rings.push(vertIndices);
   };
 
-  const scanGeometry = (rootGeom: Geometry): void => {
-    const stack: Geometry[] = [rootGeom];
+  const scanGeometry = (rootGeom: Geometry, inheritedAm: boolean): void => {
+    const stack: Array<{ geom: Geometry; am: boolean }> = [
+      { geom: rootGeom, am: inheritedAm },
+    ];
     while (stack.length > 0) {
-      const geom = stack.pop();
-      if (!geom) continue;
+      const frame = stack.pop();
+      if (!frame || !frame.geom) continue;
+      const geom = frame.geom;
+      const am = parseAntimeridianBbox(geom.bbox) ?? frame.am;
       switch (geom.type) {
         case "Point": {
           if (geom.coordinates.length > 0) {
             const unitId = startUnit();
-            const partId = startPart("point", unitId);
+            const partId = startPart("point", unitId, am);
             recordPosition(geom.coordinates, partId, true);
           }
           break;
@@ -1347,7 +1362,7 @@ function scanGeoJSON(root: GeoJSON): ScanResult {
           if (geom.coordinates.length > 0) {
             const unitId = startUnit();
             for (let i = 0; i < geom.coordinates.length; i++) {
-              const partId = startPart("point", unitId);
+              const partId = startPart("point", unitId, am);
               recordPosition(geom.coordinates[i], partId, true);
             }
           }
@@ -1356,7 +1371,7 @@ function scanGeoJSON(root: GeoJSON): ScanResult {
         case "LineString": {
           if (geom.coordinates.length > 0) {
             const unitId = startUnit();
-            scanLine(geom.coordinates, unitId);
+            scanLine(geom.coordinates, unitId, am);
           }
           break;
         }
@@ -1364,7 +1379,7 @@ function scanGeoJSON(root: GeoJSON): ScanResult {
           if (geom.coordinates.length > 0) {
             const unitId = startUnit();
             for (let i = 0; i < geom.coordinates.length; i++) {
-              scanLine(geom.coordinates[i], unitId);
+              scanLine(geom.coordinates[i], unitId, am);
             }
           }
           break;
@@ -1372,7 +1387,7 @@ function scanGeoJSON(root: GeoJSON): ScanResult {
         case "Polygon": {
           if (geom.coordinates.length > 0) {
             const unitId = startUnit();
-            scanPolygonRings(geom.coordinates, unitId);
+            scanPolygonRings(geom.coordinates, unitId, am);
           }
           break;
         }
@@ -1380,14 +1395,14 @@ function scanGeoJSON(root: GeoJSON): ScanResult {
           if (geom.coordinates.length > 0) {
             const unitId = startUnit();
             for (let i = 0; i < geom.coordinates.length; i++) {
-              scanPolygonRings(geom.coordinates[i], unitId);
+              scanPolygonRings(geom.coordinates[i], unitId, am);
             }
           }
           break;
         }
         case "GeometryCollection": {
           for (let i = geom.geometries.length - 1; i >= 0; i--) {
-            stack.push(geom.geometries[i]);
+            stack.push({ geom: geom.geometries[i], am });
           }
           break;
         }
@@ -1399,18 +1414,19 @@ function scanGeoJSON(root: GeoJSON): ScanResult {
   };
 
   if (root.type === "FeatureCollection") {
+    const rootAm = parseAntimeridianBbox(root.bbox) ?? false;
     for (let i = 0; i < root.features.length; i++) {
       const feat = root.features[i];
       if (feat && feat.geometry != null) {
-        scanGeometry(feat.geometry);
+        scanGeometry(feat.geometry, parseAntimeridianBbox(feat.bbox) ?? rootAm);
       }
     }
   } else if (root.type === "Feature") {
     if (root.geometry != null) {
-      scanGeometry(root.geometry);
+      scanGeometry(root.geometry, parseAntimeridianBbox(root.bbox) ?? false);
     }
   } else {
-    scanGeometry(root);
+    scanGeometry(root, false);
   }
 
   return scan;
