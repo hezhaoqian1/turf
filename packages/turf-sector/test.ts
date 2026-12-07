@@ -309,6 +309,98 @@ test("turf-sector -- polar centers, pole crossings, and >hemisphere radii", (t) 
   t.end();
 });
 
+function hasCollinearReversal(ring: Position[]): boolean {
+  const n = ring.length - 1;
+  for (let i = 0; i < n; i++) {
+    const a = ring[(i - 1 + n) % n];
+    const b = ring[i];
+    const c = ring[(i + 1) % n];
+    const [ux, uy] = [b[0] - a[0], b[1] - a[1]];
+    const [vx, vy] = [c[0] - b[0], c[1] - b[1]];
+    if (ux * vy - uy * vx === 0 && ux * vx + uy * vy < 0) return true;
+  }
+  return false;
+}
+
+test("turf-sector -- no collinear seam fold-backs near meridians", (t) => {
+  const ulp180 = 2.842170943040401e-14;
+  const cases: Array<
+    [string, Position, number, number, number, Record<string, unknown>?]
+  > = [
+    ["eq-17000-0.1-359.9", [0, 0], 17000, 0.1, 359.9],
+    ["ant-1025-0.1-359.9", [150, -89], 1025, 0.1, 359.9],
+    ["nyc-18000-0.1-359.9", [-74, 40.7], 18000, 0.1, 359.9],
+    ["syd-18000-0.4-359.6", [151.2, -33.9], 18000, 0.4, 359.6],
+    ["syd0-16150-30.1-329.9", [0, -33.9], 16150, 30.1, 329.9],
+    ["lat30-179deg-0.1-359.9", [0, 30], 179, 0.1, 359.9, { units: "degrees" }],
+    ["arc-1025-180.1-179.9", [150, 89], 1025, 180.1, 179.9],
+    ["dual-eq-17000-90.1-89.9", [0, 0], 17000, 90.1, 89.9],
+    ["dual-nyc-18000-270.1-269.9", [-74, 40.7], 18000, 270.1, 269.9],
+    [
+      "lat-30-179deg-180.1-179.9",
+      [0, -30],
+      179,
+      180.1,
+      179.9,
+      { units: "degrees" },
+    ],
+    ["rad-eq-180m-270", [0, 0], 17000, 180 - ulp180, 270],
+    ["rad-syd-180m-270", [151.2, -33.9], 18000, 180 - ulp180, 270],
+    ["rad-syd-90-180p", [151.2, -33.9], 18000, 90, 180 + ulp180],
+    ["tiny-start-0", [0, 0], 17000, 0, 1e-13],
+    ["tiny-start-180", [0, 0], 17000, 180, 180 + 1e-13],
+    ["tiny-end-180", [0, 0], 17000, 180 - 1e-13, 180],
+    ["tiny-end-0", [0, 0], 17000, 360 - 1e-13, 0],
+    ["wrap-270-1e-16", [0, 0], 17000, 270, 1e-16],
+    ["wrap-270-180p", [0, 0], 17000, 270, 180 + ulp180],
+    ["wrap-270-180m", [0, 0], 17000, 270, 180 - ulp180],
+    [
+      "near-anti-179.999999",
+      [0, 0],
+      179.999999,
+      0.1,
+      359.9,
+      { units: "degrees" },
+    ],
+  ];
+  for (const [name, c, r, b1, b2, opt] of cases) {
+    const ring = sector(c, r, b1, b2, opt).geometry.coordinates[0];
+    t.equal(hasCollinearReversal(ring), false, `${name}: no fold-back hairpin`);
+    t.ok(
+      ring.every(
+        (p, i) => i === 0 || p[0] !== ring[i - 1][0] || p[1] !== ring[i - 1][1]
+      ),
+      `${name}: no consecutive duplicate vertices`
+    );
+    t.ok(maxNonPoleDlon(ring) < 180, `${name}: no >=180 non-pole seam jump`);
+  }
+
+  // Exact-pole tiny span retains valid >=4-vertex ring without throwing
+  t.ok(
+    sector([150, 90], 500, 0, 1e-16).geometry.coordinates[0].length >= 4,
+    "exact-pole tiny span retains >=4 vertices"
+  );
+
+  // Symmetric 1-decimal sweep across default & odd/even step counts
+  let sweepBad = 0;
+  for (const [c, r] of [
+    [[-74, 40.7], 18000],
+    [[151.2, -33.9], 18000],
+  ] as Array<[Position, number]>) {
+    for (const steps of [4, 63, 64, 65]) {
+      for (let k = 1; k <= 100; k++) {
+        const d = k / 10;
+        const ring = sector(c, r, d, Number((360 - d).toFixed(1)), { steps })
+          .geometry.coordinates[0];
+        if (hasCollinearReversal(ring) || maxNonPoleDlon(ring) >= 180)
+          sweepBad++;
+      }
+    }
+  }
+  t.equal(sweepBad, 0, "800 NYC/Sydney 1-decimal sectors free of fold-backs");
+  t.end();
+});
+
 test("turf-sector -- input validation parity with circle", (t) => {
   const halfCircKm = (Math.PI * earthRadius) / 1000;
   t.throws(() => sector([0, 0], -5, 20, 60), "negative radius");

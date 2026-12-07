@@ -28,7 +28,13 @@ function poleSector(
   props: GeoJsonProperties
 ): Feature<Polygon> {
   const ring: Position[] = [];
+  let lon0 = NaN;
   const push = (lon: number, lat: number): void => {
+    while (ring.length >= 2 && (lon === lon0 + 180 || lon === lon0 - 180)) {
+      const [a, b] = [ring[ring.length - 2], ring[ring.length - 1]];
+      if (a[0] !== lon || b[0] !== lon || b[1] > a[1] === lat > b[1]) break;
+      ring.pop();
+    }
     const prev = ring[ring.length - 1];
     if (!prev || prev[0] !== lon || prev[1] !== lat)
       ring.push(c[2] !== undefined ? [lon, lat, c[2]] : [lon, lat]);
@@ -58,14 +64,14 @@ function poleSector(
     return polygon([ring], props);
   }
 
-  const lon0 = Math.abs(c[0]) <= 180 ? c[0] : normLon(c[0]);
+  lon0 = Math.abs(c[0]) <= 180 ? c[0] : normLon(c[0]);
   const [lat0, latRad] = [c[1], c[1] * RAD];
   const crossN = latRad + rRad > HPI + EPS;
   const crossS = rRad - latRad > HPI + EPS;
   const [colat, maxT] = [(90 - Math.abs(lat0)) * RAD, Math.min(0.2, rRad / 8)];
   const [c1, s1] = [Math.sin(colat), (lat0 < 0 ? -1 : 1) * Math.cos(colat)];
-  const phiN = clampLat(180 - lat0 - rDeg);
-  const phiS = clampLat(-180 - lat0 + rDeg);
+  const phiN = crossN ? clampLat(180 - lat0 - rDeg) : 90;
+  const phiS = crossS ? clampLat(-180 - lat0 + rDeg) : -90;
   const pushRel = (p: [number, number]): void => push(lon0 + p[0], p[1]);
   const dest = (d: number, brg: number): [number, number] => {
     const a = mod360(brg);
@@ -76,7 +82,9 @@ function poleSector(
     const [z, x] = [s1 * cd + c1 * sd * cb, c1 * cd - s1 * sd * cb];
     const y = sd * (a < 180 ? 1 : -1) * Math.sin(q * RAD);
     const col2 = Math.atan2(Math.hypot(x, y), Math.abs(z)) / RAD;
-    return [Math.atan2(y, x) / RAD, clampLat((z < 0 ? -1 : 1) * (90 - col2))];
+    const raw = clampLat((z < 0 ? -1 : 1) * (90 - col2));
+    const lat = d === rRad ? Math.min(phiN, Math.max(phiS, raw)) : raw;
+    return [Math.atan2(y, x) / RAD, lat];
   };
   const radial = (brg: number, rev: boolean): void => {
     if ((brg === 0 && crossN) || (brg === 180 && crossS)) {
@@ -108,9 +116,10 @@ function poleSector(
   const endCut = (a2 === 0 && crossN) || (a2 === 180 && crossS);
   for (let i = 1, prev = a1; i <= steps; i++) {
     const al = i === steps ? end : a1 + ((end - a1) * i) / steps;
+    if (al === prev) continue;
     let hit = false;
     let ev = Math.floor(prev / 180) * 180 + 180;
-    for (; ev <= al && ev < end; ev += 180) {
+    for (; ev <= al && (ev < end || a2 > (ev === 360 ? 0 : 180)); ev += 180) {
       const isN = ev === 360;
       if ((isN ? latRad + rRad : rRad - latRad) < HPI - EPS) continue;
       if (isN ? crossN : crossS) {
@@ -126,9 +135,9 @@ function poleSector(
     }
     if (!hit) {
       const p: [number, number] =
-        i === steps && endCut
+        al === end && endCut
           ? [a2 === 0 ? -180 : 180, a2 === 0 ? phiN : phiS]
-          : dest(rRad, al);
+          : dest(rRad, al === end ? a2 : al);
       if (Math.abs(lon0 + p[0] - ring[ring.length - 1][0]) >= 180)
         pushRel(dest(rRad, 0.5 * (prev + al)));
       pushRel(p);
