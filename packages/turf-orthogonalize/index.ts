@@ -8,7 +8,6 @@ import type {
   Polygon,
   Position,
 } from "geojson";
-import { bbox } from "@turf/bbox";
 import { booleanPointInPolygon } from "@turf/boolean-point-in-polygon";
 import { clone } from "@turf/clone";
 import {
@@ -500,8 +499,20 @@ function hasNewOverlaps(
   partIndices?: number[]
 ) {
   if (rings.length < 2) return false;
-  const toBox = (ring: Position[]) =>
-    bbox({ type: "LineString", coordinates: ring });
+  const toBox = (ring: Position[]) => {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const [x, y] of ring) {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+    return ring.length > 0 ? [minX, minY, maxX, maxY] : null;
+  };
   const isBoxOverlap = (a: number[], b: number[]) =>
     a[2] >= b[0] && b[2] >= a[0] && a[3] >= b[1] && b[3] >= a[1];
   // Classify ring a against b via vertices and sub-edges split at b's collinear vertices. Without
@@ -576,14 +587,17 @@ function hasNewOverlaps(
       ) {
         continue;
       }
-      // Rings whose boxes don't overlap before or after can't cross or hold each other, which
-      // skips most pairs of parts in a MultiPolygon with many of them
-      if (
-        !isBoxOverlap(squaredBoxes[a], squaredBoxes[b]) &&
-        !isBoxOverlap(boxes[a], boxes[b])
-      ) {
+      const sqBoxA = squaredBoxes[a];
+      const sqBoxB = squaredBoxes[b];
+      const boxA = boxes[a];
+      const boxB = boxes[b];
+      if (!sqBoxA || !sqBoxB || !boxA || !boxB) {
+        if (!sqBoxA !== !boxA || !sqBoxB !== !boxB) return true;
         continue;
       }
+      // Rings whose boxes don't overlap before or after can't cross or hold each other, which
+      // skips most pairs of parts in a MultiPolygon with many of them
+      if (!isBoxOverlap(sqBoxA, sqBoxB) && !isBoxOverlap(boxA, boxB)) continue;
       const sqCrossed = ringsCross(squaredRings[a], squaredRings[b]);
       const origCrossed = ringsCross(rings[a], rings[b]);
       if (sqCrossed && !origCrossed) return true;

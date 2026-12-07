@@ -1055,3 +1055,111 @@ test("orthogonalize -- allows clean separation and diagonal 7-decimal OSM touche
   );
   t.end();
 });
+
+test("orthogonalize -- handles 3D z=NaN and non-finite sibling rings without crashing", (t) => {
+  // 1. Valid 3D building with courtyard hole and missing elevation (z = NaN)
+  const outer3D: Position[] = [
+    [0, 0, 10],
+    [0.002, 0.0001, NaN],
+    [0.0019, 0.002, 10],
+    [-0.0001, 0.0019, 10],
+    [0, 0, 10],
+  ];
+  const hole3D: Position[] = [
+    [0.0005, 0.0005, 10],
+    [0.0005, 0.0015, 10],
+    [0.0015, 0.0015, 10],
+    [0.0015, 0.0005, 10],
+    [0.0005, 0.0005, 10],
+  ];
+  const [sqOuter3D, sqHole3D] = orthogonalize(polygon([outer3D, hole3D]))
+    .geometry.coordinates;
+  assertSquare(t, toMercator(polygon([sqOuter3D])).geometry.coordinates[0]);
+  t.ok(
+    sqOuter3D.every(([, , z], i) => (i === 1 ? Number.isNaN(z) : z === 10)),
+    "preserves z = NaN and finite z on holed 3D building"
+  );
+  t.deepEqual(sqHole3D, hole3D, "keeps square 3D courtyard hole intact");
+
+  // 2 & 3. Holed polygons with 2D NaN hole (at vertex 1 and vertex 0)
+  const validOuter: Position[] = [
+    [0, 0],
+    [0.002, 0.0001],
+    [0.0019, 0.002],
+    [-0.0001, 0.0019],
+    [0, 0],
+  ];
+  const expectedOuter = orthogonalize(polygon([validOuter])).geometry
+    .coordinates[0];
+  const nanHoleV1: Position[] = [
+    [0.0005, 0.0005],
+    [NaN, 0.0015],
+    [0.0015, 0.0015],
+    [0.0005, 0.0005],
+  ];
+  const nanHoleV0: Position[] = [
+    [NaN, 0.0005],
+    [0.0005, 0.0015],
+    [0.0015, 0.0015],
+    [NaN, 0.0005],
+  ];
+  const outHoleV1 = orthogonalize({
+    type: "Polygon",
+    coordinates: [validOuter, nanHoleV1],
+  }).coordinates;
+  t.deepEqual(outHoleV1[0], expectedOuter, "squares outer with v1 NaN hole");
+  t.ok(Number.isNaN(outHoleV1[1][1][0]), "keeps v1 NaN hole unchanged");
+
+  const outHoleV0 = orthogonalize({
+    type: "Polygon",
+    coordinates: [validOuter, nanHoleV0],
+  }).coordinates;
+  t.deepEqual(outHoleV0[0], expectedOuter, "squares outer with v0 NaN hole");
+  t.ok(
+    Number.isNaN(outHoleV0[1][0][0]) && Number.isNaN(outHoleV0[1][3][0]),
+    "keeps v0 NaN hole unchanged"
+  );
+
+  // 4 & 5. MultiPolygons with a 2D NaN or Infinity part alongside a valid building
+  const expectedShifted = orthogonalize(polygon([nearSquareShifted])).geometry
+    .coordinates[0];
+  const nanPart: Position[] = [
+    [0, 0],
+    [NaN, 0.001],
+    [0.001, 0.001],
+    [0, 0],
+  ];
+  const [mpNanDeg, mpNanSq] = orthogonalize(
+    multiPolygon([[nanPart], [nearSquareShifted]])
+  ).geometry.coordinates;
+  t.ok(
+    Number.isNaN(mpNanDeg[0][1][0]),
+    "keeps MultiPolygon NaN part unchanged"
+  );
+  t.deepEqual(
+    mpNanSq[0],
+    expectedShifted,
+    "squares valid sibling next to MultiPolygon NaN part"
+  );
+
+  const infPart: Position[] = [
+    [0, 0],
+    [Infinity, 0.001],
+    [0.001, 0.001],
+    [0, 0],
+  ];
+  const [mpInfDeg, mpInfSq] = orthogonalize(
+    multiPolygon([[infPart], [nearSquareShifted]])
+  ).geometry.coordinates;
+  t.deepEqual(
+    mpInfDeg[0],
+    infPart,
+    "keeps MultiPolygon Infinity part unchanged"
+  );
+  t.deepEqual(
+    mpInfSq[0],
+    expectedShifted,
+    "squares valid sibling next to MultiPolygon Infinity part"
+  );
+  t.end();
+});
