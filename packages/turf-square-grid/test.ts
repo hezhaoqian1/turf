@@ -737,3 +737,215 @@ test("square-grid -- emitted float64 cell bounds for exact holes and disjoint pa
   );
   t.end();
 });
+
+test("square-grid -- multiplicative steps eliminate mask drift leaks (SQR-148-1)", (t) => {
+  const rect = (x0: number, y0: number, x1: number, y1: number): Polygon => ({
+    type: "Polygon",
+    coordinates: [
+      [
+        [x0, y0],
+        [x1, y0],
+        [x1, y1],
+        [x0, y1],
+        [x0, y0],
+      ],
+    ],
+  });
+  const holed = (
+    ox0: number,
+    oy0: number,
+    ox1: number,
+    oy1: number,
+    hx0: number,
+    hy0: number,
+    hx1: number,
+    hy1: number
+  ): Polygon => ({
+    type: "Polygon",
+    coordinates: [
+      rect(ox0, oy0, ox1, oy1).coordinates[0],
+      [
+        [hx0, hy0],
+        [hx0, hy1],
+        [hx1, hy1],
+        [hx1, hy0],
+        [hx0, hy0],
+      ],
+    ],
+  });
+  const cases: Array<[string, BBox, number, Polygon, number]> = [
+    [
+      "SF 10x10 @ 0.01 deg",
+      [-122.1, 37.0, -122.0, 37.1],
+      0.01,
+      rect(-122.07, 37.03, -122.03, 37.07),
+      16,
+    ],
+    [
+      "Sydney 10x10 @ 0.01 deg",
+      [151.0, -34.0, 151.1, -33.9],
+      0.01,
+      rect(151.03, -33.97, 151.07, -33.93),
+      16,
+    ],
+    [
+      "Fiji 10x10 @ 0.001 deg",
+      [178.0, -18.0, 178.01, -17.99],
+      0.001,
+      rect(178.003, -17.997, 178.007, -17.993),
+      16,
+    ],
+    [
+      "Fiji offset 10x10 @ 0.0001 deg",
+      [178.4, -18.1, 178.401, -18.099],
+      0.0001,
+      rect(178.4003, -18.0997, 178.4007, -18.0993),
+      16,
+    ],
+    [
+      "Sydney 100x100 holed @ 0.01 deg",
+      [151, -34, 152, -33],
+      0.01,
+      holed(151.1, -33.9, 151.9, -33.1, 151.3, -33.7, 151.7, -33.3),
+      4800,
+    ],
+    [
+      "SF offset 100x100 holed @ 0.001 deg",
+      [-122.4, 37.7, -122.3, 37.8],
+      0.001,
+      holed(-122.39, 37.71, -122.31, 37.79, -122.37, 37.73, -122.33, 37.77),
+      4800,
+    ],
+    [
+      "US [-125,25,-65,50] @ 0.1 deg",
+      [-125, 25, -65, 50],
+      0.1,
+      rect(-100, 30, -90, 40),
+      10000,
+    ],
+    [
+      "Japan [130,30,145,45] @ 0.05 deg",
+      [130, 30, 145, 45],
+      0.05,
+      rect(135, 35, 140, 40),
+      10000,
+    ],
+    [
+      "Origin [0,0,5,5] @ 0.01 deg",
+      [0, 0, 5, 5],
+      0.01,
+      rect(1, 1, 4, 4),
+      90000,
+    ],
+  ];
+  for (const [label, box, side, mask, expected] of cases) {
+    t.equal(
+      squareGrid(box, side, { units: "degrees", mask }).features.length,
+      expected,
+      label
+    );
+  }
+  // Adjacent cells share bit-exact vertical and horizontal edges
+  const adj = squareGrid([151.0, -34.0, 151.02, -33.98], 0.001, {
+    units: "degrees",
+  });
+  let edgeMismatches = 0;
+  for (let c = 0; c < 20; c++) {
+    for (let r = 0; r < 20; r++) {
+      const ring = adj.features[c * 20 + r].geometry.coordinates[0];
+      if (
+        c + 1 < 20 &&
+        ring[2][0] !==
+          adj.features[(c + 1) * 20 + r].geometry.coordinates[0][0][0]
+      )
+        edgeMismatches++;
+      if (
+        r + 1 < 20 &&
+        ring[1][1] !==
+          adj.features[c * 20 + r + 1].geometry.coordinates[0][0][1]
+      )
+        edgeMismatches++;
+    }
+  }
+  t.equal(edgeMismatches, 0, "adjacent cells share bit-exact coordinates");
+  t.end();
+});
+
+test("square-grid -- magnitude-scaled step tolerance and extreme bounds (SQR-148-2)", (t) => {
+  t.equal(
+    squareGrid([151, 0, 151.003, 0.003], 0.001, { units: "degrees" }).features
+      .length,
+    9,
+    "[151,0,151.003,0.003] @ 0.001 deg -> 3x3"
+  );
+  const invExact = squareGrid([151.003, 0, 151, 0.003], 0.001, {
+    units: "degrees",
+  });
+  t.equal(invExact.features.length, 9, "inverted lon exact 3x3 -> 9");
+  t.equal(
+    invExact.features[0].geometry.coordinates[0][0][0],
+    151,
+    "inverted lon exact 3x3 starts at east without overshoot"
+  );
+
+  let under = 0;
+  let over = 0;
+  for (const [s, dec] of [
+    [0.001, 3],
+    [0.0001, 4],
+    [0.00001, 5],
+  ] as const) {
+    for (let off = 0; off < 10; off++) {
+      const west = Number((151 + off * s * 7).toFixed(dec));
+      for (let n = 1; n <= 25; n++) {
+        const east = Number((west + n * s).toFixed(dec));
+        const north = Number((n * s).toFixed(dec));
+        const got = squareGrid([west, 0, east, north], s, {
+          units: "degrees",
+        }).features.length;
+        if (got < n * n) under++;
+        if (got > n * n) over++;
+      }
+    }
+  }
+  t.equal(under, 0, "0/750 under-counts near lon=151 at 1e-3..1e-5 deg");
+  t.equal(over, 0, "0/750 over-counts near lon=151 at 1e-3..1e-5 deg");
+
+  t.equal(
+    squareGrid([151, 0, 151.002999, 0.003], 0.001, { units: "degrees" })
+      .features.length,
+    6,
+    "genuinely smaller bbox at lon=151 not over-counted (0.001 deg)"
+  );
+  t.equal(
+    squareGrid([151, 0, 151.0002999, 0.0003], 0.0001, { units: "degrees" })
+      .features.length,
+    6,
+    "genuinely smaller bbox at lon=151 not over-counted (0.0001 deg)"
+  );
+  t.equal(
+    squareGrid([1e15, 0, 1e15 + 1, 1], 0.01, { units: "degrees" }).features
+      .length,
+    10000,
+    "1e15 bbox step tolerance capped (100x100, not 188x100)"
+  );
+  t.equal(
+    squareGrid([1e15, 0, 1e15 + 0.25, 1], 1, { units: "degrees" }).features
+      .length,
+    0,
+    "1e15 sub-cell bbox stays 0 cols"
+  );
+  t.equal(
+    squareGrid([1e16, 0, 1e16 + 2, 1], 1, { units: "degrees" }).features.length,
+    2,
+    "1e16 bbox step tolerance capped (2x1, not 10x1)"
+  );
+  t.equal(
+    squareGrid([0, 0, 1.797693134862315e308, 1], 1.797693134862315e308, {
+      units: "degrees",
+    }).features.length,
+    0,
+    "near-MAX_VALUE bbox does not overflow cols to Infinity"
+  );
+  t.end();
+});

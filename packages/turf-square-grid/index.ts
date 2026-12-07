@@ -61,29 +61,30 @@ function squareGrid<P extends G.GeoJsonProperties = G.GeoJsonProperties>(
   const mask = prepareMask(options.mask, west, east);
   const res: G.Feature<G.Polygon, P>[] = [];
   if (!absW || !bboxH || !Number.isFinite(s)) return featureCollection(res);
-  const cols = Math.floor((absW / s) * (1 + 1e-12));
-  const rows = Math.floor((bboxH / s) * (1 + 1e-12));
+  const steps = (span: number, a: number, b: number) => {
+    const q = span / s;
+    const u = (4 * Number.EPSILON * Math.max(Math.abs(a), Math.abs(b))) / s;
+    return Math.floor(q + Math.max(q * 1e-12, Math.min(u, 1e-6)));
+  };
+  const [cols, rows] = [steps(absW, west, east), steps(bboxH, south, north)];
   if (!Number.isFinite(cols * rows) || cols * rows > MAX_CELLS)
     throw new Error(`grid size exceeds maximum allowed cells (${MAX_CELLS})`);
   if (!cols || !rows || mask === null) return featureCollection(res);
   const dx = cols * s > absW ? (bboxW < 0 ? bboxW : 0) : (bboxW - cols * s) / 2;
   const dy = rows * s > bboxH ? 0 : (bboxH - rows * s) / 2;
   const props = options.properties;
-  let x = west + dx;
+  const [x0, y0] = [west + dx, south + dy];
   for (let col = 0; col < cols; col++) {
-    let y = south + dy;
-    const x1 = x + s;
+    const [x, x1] = [x0 + col * s, x0 + (col + 1) * s];
     const xs = [x, x, x1, x1, x];
     for (let row = 0; row < rows; row++) {
-      const y1 = y + s;
-      if (!mask || inMask(mask, x, y, x1, y1)) {
+      const [y, y1] = [y0 + row * s, y0 + (row + 1) * s];
+      if (!mask || (x + s > x && y + s > y && inMask(mask, x, y, x1, y1))) {
         const ys = [y, y1, y1, y, y];
         const p = props ? structuredClone(props) : undefined;
         res.push(polygon<P>([xs.map((cx, i) => [cx, ys[i]])], p));
       }
-      y += s;
     }
-    x += s;
   }
   return featureCollection(res);
 }
@@ -138,12 +139,15 @@ function prepareMask(raw: unknown, west: number, east: number) {
 function inMask(m: MaskPoly[], x: number, y: number, x1: number, y1: number) {
   const [w, h] = [x1 - x, y1 - y];
   if (w <= 0 || h <= 0) return false;
+  const ux = Math.max(Math.abs(x), Math.abs(x1)) / w;
+  const uy = Math.max(Math.abs(y), Math.abs(y1)) / h;
+  const tol = Math.max(1e-12, Math.min(2 * Number.EPSILON * (ux + uy), 1e-6));
   for (const [rings, bx0, by0, bx1, by1] of m) {
     if (bx1 <= x || bx0 >= x1 || by1 <= y || by0 >= y1) continue;
     let frac = clipRing(rings[0], x, y, w, h);
-    for (let r = 1; r < rings.length && frac > 1e-12; r++)
+    for (let r = 1; r < rings.length && frac > tol; r++)
       frac -= clipRing(rings[r], x, y, w, h);
-    if (frac > 1e-12) return true;
+    if (frac > tol) return true;
   }
   return false;
 }
