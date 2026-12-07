@@ -3357,3 +3357,532 @@ test("turf-buffer -- Audit #131 inter-hole polar repair, symmetric outer/hole in
 
   t.end();
 });
+
+test("turf-buffer -- Audit #135-1 symmetric sibling hole mirroring inside >180 deg polar outer rings", (t) => {
+  const rad = Math.PI / 180;
+  const R = 6371008.8;
+  const ringArea2d = (ring: GeoJSON.Position[]): number => {
+    const [x0, y0] = ring[0];
+    let s = 0;
+    for (let i = 0; i < ring.length - 1; i++) {
+      s +=
+        (ring[i][0] - x0) * (ring[i + 1][1] - y0) -
+        (ring[i + 1][0] - x0) * (ring[i][1] - y0);
+    }
+    return 0.5 * s;
+  };
+  const maxLonJump = (ring: GeoJSON.Position[]): number => {
+    let m = 0;
+    for (let i = 0; i < ring.length - 1; i++) {
+      const d = Math.abs(ring[i + 1][0] - ring[i][0]);
+      if (d > m) m = d;
+    }
+    return m;
+  };
+  const pointInRing = (
+    px: number,
+    py: number,
+    ring: GeoJSON.Position[]
+  ): boolean => {
+    let inside = false;
+    for (let i = 0, j = ring.length - 2; i < ring.length - 1; j = i++) {
+      const [xi, yi] = ring[i];
+      const [xj, yj] = ring[j];
+      if (
+        yi > py !== yj > py &&
+        px < ((xj - xi) * (py - yi)) / (yj - yi) + xi
+      ) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  };
+  const segsCrossProper = (
+    a: GeoJSON.Position,
+    b: GeoJSON.Position,
+    c: GeoJSON.Position,
+    d: GeoJSON.Position
+  ): boolean => {
+    const cr = (
+      p: GeoJSON.Position,
+      q: GeoJSON.Position,
+      r: GeoJSON.Position
+    ) => (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+    const o1 = cr(a, b, c);
+    const o2 = cr(a, b, d);
+    const o3 = cr(c, d, a);
+    const o4 = cr(c, d, b);
+    return (
+      ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) &&
+      ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))
+    );
+  };
+  const countHoleCrossings = (elig: GeoJSON.Position[][]): number => {
+    let n = 0;
+    for (let a = 0; a < elig.length; a++) {
+      for (let b = a + 1; b < elig.length; b++) {
+        for (let i = 0; i < elig[a].length - 1; i++) {
+          for (let j = 0; j < elig[b].length - 1; j++) {
+            if (
+              segsCrossProper(
+                elig[a][i],
+                elig[a][i + 1],
+                elig[b][j],
+                elig[b][j + 1]
+              )
+            ) {
+              n++;
+            }
+          }
+        }
+      }
+    }
+    return n;
+  };
+  const ysAtLon = (ring: GeoJSON.Position[], lon: number): number[] => {
+    const ys: number[] = [];
+    for (let i = 0; i < ring.length - 1; i++) {
+      const [x1, y1] = ring[i];
+      const [x2, y2] = ring[i + 1];
+      if (x1 !== x2 && ((x1 <= lon && lon <= x2) || (x2 <= lon && lon <= x1))) {
+        ys.push(y1 + ((lon - x1) / (x2 - x1)) * (y2 - y1));
+      }
+    }
+    return ys;
+  };
+  const maxGapDeg = (
+    ra: GeoJSON.Position[],
+    rb: GeoJSON.Position[],
+    lo: number,
+    hi: number
+  ): number => {
+    let best = 0;
+    for (let k = 1; k < 100; k++) {
+      const lon = lo + ((hi - lo) * k) / 100;
+      const ya = ysAtLon(ra, lon);
+      const yb = ysAtLon(rb, lon);
+      if (ya.length === 0 || yb.length === 0) continue;
+      let d = Infinity;
+      for (const a of ya) {
+        for (const b of yb) d = Math.min(d, Math.abs(a - b));
+      }
+      if (d > best) best = d;
+    }
+    return best;
+  };
+  const slitAreaKm2 = (
+    ra: GeoJSON.Position[],
+    rb: GeoJSON.Position[]
+  ): number => {
+    const xs = Array.from(
+      new Set([...ra, ...rb].map((p) => Math.round(p[0] * 1e6) / 1e6))
+    ).sort((a, b) => a - b);
+    let area = 0;
+    for (let k = 0; k < xs.length - 1; k++) {
+      const xm = 0.5 * (xs[k] + xs[k + 1]);
+      const ya = ysAtLon(ra, xm);
+      const yb = ysAtLon(rb, xm);
+      if (ya.length === 0 || yb.length === 0) continue;
+      let best = Infinity;
+      let yLo = 0;
+      let yHi = 0;
+      for (const a of ya) {
+        for (const b of yb) {
+          const d = Math.abs(a - b);
+          if (d < best) {
+            best = d;
+            yLo = Math.min(a, b);
+            yHi = Math.max(a, b);
+          }
+        }
+      }
+      area +=
+        ((xs[k + 1] - xs[k]) *
+          rad *
+          (Math.sin(yHi * rad) - Math.sin(yLo * rad)) *
+          R *
+          R) /
+        1e6;
+    }
+    return area;
+  };
+  const mirrorS = (mls: GeoJSON.MultiLineString): GeoJSON.MultiLineString => ({
+    type: "MultiLineString",
+    coordinates: mls.coordinates.map((l) => l.map(([x, y]) => [x, -y])),
+  });
+  const shiftLon = (
+    mls: GeoJSON.MultiLineString,
+    delta: number
+  ): GeoJSON.MultiLineString => ({
+    type: "MultiLineString",
+    coordinates: mls.coordinates.map((l) =>
+      l.map(([x, y]) => {
+        let v = ((((x + delta + 180) % 360) + 360) % 360) - 180;
+        if (v === -180 && x + delta > 0) v = 180;
+        return [v, y];
+      })
+    ),
+  });
+
+  const polarClean: GeoJSON.MultiLineString = {
+    type: "MultiLineString",
+    coordinates: [
+      [
+        [-120, 60],
+        [0, 60],
+        [120, 60],
+        [-120, 60],
+      ],
+      [
+        [-70, 78],
+        [70, 78],
+        [0, 85],
+        [-70, 78],
+      ],
+      [
+        [-70, 78],
+        [70, 78],
+        [0, 74],
+        [-70, 78],
+      ],
+      [
+        [0, 60],
+        [0, 74],
+      ],
+    ],
+  };
+  const polar78: GeoJSON.MultiLineString = {
+    type: "MultiLineString",
+    coordinates: [
+      [
+        [-120, 70],
+        [0, 70],
+        [120, 70],
+        [-120, 70],
+      ],
+      [
+        [-70, 78],
+        [70, 78],
+        [0, 86],
+        [-70, 78],
+      ],
+      [
+        [-70, 78],
+        [70, 78],
+        [0, 74],
+        [-70, 78],
+      ],
+      [
+        [0, 70],
+        [0, 74],
+      ],
+    ],
+  };
+
+  // 1. polarClean (North & South, r=10m): eliminates 291.8 km / ~407k km2 false-filled gap
+  for (const [label, geom, probe, lo, hi] of [
+    ["polarClean North", polarClean, [35, 83], -69, 69],
+    ["polarClean South", mirrorS(polarClean), [35, -83], -69, 69],
+    [
+      "polarClean +105 deg near-AM",
+      shiftLon(polarClean, 105),
+      [140, 83],
+      36,
+      174,
+    ],
+    [
+      "polarClean -90 rotated +180 deg",
+      shiftLon(shiftLon(polarClean, -90), 180),
+      [125, 83],
+      21,
+      159,
+    ],
+  ] as const) {
+    const out = buffer(geom, 10, { units: "meters" });
+    t.equal(out?.geometry.type, "Polygon", `135-1 ${label} returns Polygon`);
+    if (out && out.geometry.type === "Polygon") {
+      const elig = out.geometry.coordinates
+        .slice(1)
+        .filter((r) => maxLonJump(r) <= 180);
+      t.equal(elig.length, 2, `135-1 ${label} preserves 2 <=180 deg holes`);
+      t.true(
+        elig.every((r) => ringArea2d(r) < 0),
+        `135-1 ${label} keeps CW winding on all <=180 deg holes`
+      );
+      t.equal(
+        countHoleCrossings(elig),
+        0,
+        `135-1 ${label} has 0 inter-hole crossings`
+      );
+      const gap = maxGapDeg(elig[0], elig[1], lo, hi);
+      t.true(
+        gap < 0.005,
+        `135-1 ${label} max gap (${gap.toFixed(4)} deg) stays tight (< 0.005 deg)`
+      );
+      const slit = slitAreaKm2(elig[0], elig[1]);
+      t.true(
+        slit < 100,
+        `135-1 ${label} shared-ribbon slit area (${slit.toFixed(1)} km2) stays tight (< 100 km2)`
+      );
+      t.true(
+        elig.some((r) => pointInRing(probe[0], probe[1], r)),
+        `135-1 ${label} probe [${probe.join(", ")}] sits strictly inside a hole`
+      );
+    }
+  }
+
+  // +180 deg wrapped polarClean (all holes cross antimeridian >180 deg) remains safe
+  const pcAm = buffer(shiftLon(polarClean, 180), 10, { units: "meters" });
+  t.equal(
+    pcAm?.geometry.type === "Polygon" ? pcAm.geometry.coordinates.length : 0,
+    4,
+    "135-1 polarClean +180 deg wrapped across antimeridian preserves all 4 rings"
+  );
+
+  // 2. polar78 (North & South, r=10m): eliminates 5.9837 deg / 668 km false-filled crescent
+  for (const [label, geom, probe] of [
+    ["polar78 North", polar78, [0, 82]],
+    ["polar78 South", mirrorS(polar78), [0, -82]],
+  ] as const) {
+    const out = buffer(geom, 10, { units: "meters" });
+    t.equal(out?.geometry.type, "Polygon", `135-1 ${label} returns Polygon`);
+    if (out && out.geometry.type === "Polygon") {
+      const elig = out.geometry.coordinates
+        .slice(1)
+        .filter((r) => maxLonJump(r) <= 180);
+      t.true(
+        elig.every((r) => ringArea2d(r) < 0),
+        `135-1 ${label} keeps CW winding on all <=180 deg holes`
+      );
+      t.equal(
+        countHoleCrossings(elig),
+        0,
+        `135-1 ${label} has 0 inter-hole crossings`
+      );
+      const wide = elig.filter(
+        (r) =>
+          Math.max(...r.map((p) => p[0])) - Math.min(...r.map((p) => p[0])) >
+          100
+      );
+      t.equal(wide.length, 2, `135-1 ${label} has 2 wide sibling holes`);
+      const gap = maxGapDeg(wide[0], wide[1], -65, 65);
+      t.true(
+        gap < 0.005,
+        `135-1 ${label} wide sibling gap (${gap.toFixed(4)} deg) stays tight (< 0.005 deg)`
+      );
+      t.true(
+        elig.some((r) => pointInRing(probe[0], probe[1], r)),
+        `135-1 ${label} probe [${probe.join(", ")}] sits strictly inside a hole`
+      );
+    }
+  }
+
+  // 3. 3-hole sibling chain (North & South, r=10m) and >4x-ratio diagonal fan
+  const polar3HoleChain: GeoJSON.MultiLineString = {
+    type: "MultiLineString",
+    coordinates: [
+      [
+        [-120, 60],
+        [0, 60],
+        [120, 60],
+        [-120, 60],
+      ],
+      [
+        [-70, 78],
+        [70, 78],
+        [0, 85],
+        [-70, 78],
+      ],
+      [
+        [-70, 78],
+        [70, 78],
+        [70, 76],
+        [-70, 76],
+        [-70, 78],
+      ],
+      [
+        [-70, 76],
+        [70, 76],
+        [0, 72],
+        [-70, 76],
+      ],
+      [
+        [0, 60],
+        [0, 72],
+      ],
+    ],
+  };
+  for (const [label, geom, rM, probe] of [
+    ["3-hole chain North r=10m", polar3HoleChain, 10, [35, 83]],
+    ["3-hole chain North r=0.1m", polar3HoleChain, 0.1, [35, 83]],
+    ["3-hole chain North r=0.01m", polar3HoleChain, 0.01, [35, 83]],
+    ["3-hole chain South r=10m", mirrorS(polar3HoleChain), 10, [35, -83]],
+    ["3-hole chain South r=0.01m", mirrorS(polar3HoleChain), 0.01, [35, -83]],
+  ] as const) {
+    const out = buffer(geom, rM, { units: "meters" });
+    t.equal(out?.geometry.type, "Polygon", `135-1 ${label} returns Polygon`);
+    if (out && out.geometry.type === "Polygon") {
+      const totalVerts = out.geometry.coordinates.reduce(
+        (acc, r) => acc + r.length,
+        0
+      );
+      t.true(
+        totalVerts < 500,
+        `135-1 ${label} total vertices (${totalVerts}) stays compact (< 500, no non-adjacent cascade)`
+      );
+      const elig = out.geometry.coordinates
+        .slice(1)
+        .filter((r) => maxLonJump(r) <= 180);
+      t.equal(elig.length, 3, `135-1 ${label} preserves 3 <=180 deg holes`);
+      t.true(
+        elig.every((r) => ringArea2d(r) < 0),
+        `135-1 ${label} keeps CW winding on all 3 holes`
+      );
+      t.equal(
+        countHoleCrossings(elig),
+        0,
+        `135-1 ${label} has 0 inter-hole crossings`
+      );
+      t.true(
+        elig.some((r) => pointInRing(probe[0], probe[1], r)),
+        `135-1 ${label} probe [${probe.join(", ")}] sits strictly inside a hole`
+      );
+    }
+  }
+
+  // Tight >4x edge-ratio sliver (apex 85.5 just below 85.67 great circle): Option B tight-dp mirroring
+  const ultraSliver855: GeoJSON.MultiLineString = {
+    type: "MultiLineString",
+    coordinates: [
+      polarClean.coordinates[0],
+      [
+        [-70, 78],
+        [70, 78],
+        [0, 85.5],
+        [-70, 78],
+      ],
+      polarClean.coordinates[2],
+      polarClean.coordinates[3],
+    ],
+  };
+  for (const [label, geom, probe] of [
+    ["ultraSliver855 North", ultraSliver855, [35, 83.5]],
+    ["ultraSliver855 South", mirrorS(ultraSliver855), [35, -83.5]],
+  ] as const) {
+    const out = buffer(geom, 10, { units: "meters" });
+    t.equal(out?.geometry.type, "Polygon", `135-1 ${label} returns Polygon`);
+    if (out && out.geometry.type === "Polygon") {
+      const elig = out.geometry.coordinates
+        .slice(1)
+        .filter((r) => maxLonJump(r) <= 180);
+      t.equal(elig.length, 2, `135-1 ${label} preserves 2 <=180 deg holes`);
+      t.true(
+        elig.every((r) => ringArea2d(r) < 0),
+        `135-1 ${label} keeps CW winding on both holes`
+      );
+      t.equal(
+        countHoleCrossings(elig),
+        0,
+        `135-1 ${label} has 0 inter-hole crossings`
+      );
+      const gap = maxGapDeg(elig[0], elig[1], -69, 69);
+      t.true(
+        gap < 0.005,
+        `135-1 ${label} >4x-ratio sibling gap (${gap.toFixed(4)} deg) stays tight (< 0.005 deg)`
+      );
+      t.true(
+        elig.some((r) => pointInRing(probe[0], probe[1], r)),
+        `135-1 ${label} probe [${probe.join(", ")}] sits strictly inside a hole`
+      );
+    }
+  }
+
+  // 4. Joint-repair crossing variant inside >180 deg polar outer ring (r=10m)
+  const polarCrossTight: GeoJSON.MultiLineString = {
+    type: "MultiLineString",
+    coordinates: [
+      [
+        [-120, 70],
+        [0, 70],
+        [120, 70],
+        [-120, 70],
+      ],
+      [
+        [-80, 78],
+        [80, 78],
+        [0, 82],
+        [-80, 78],
+      ],
+      [
+        [-80, 78],
+        [80, 78],
+        [0, 77],
+        [-80, 78],
+      ],
+      [
+        [0, 70],
+        [0, 77],
+      ],
+    ],
+  };
+  const pctOut = buffer(polarCrossTight, 10, { units: "meters" });
+  t.equal(
+    pctOut?.geometry.type,
+    "Polygon",
+    "135-1 joint-repair crossing variant returns Polygon"
+  );
+  if (pctOut && pctOut.geometry.type === "Polygon") {
+    const elig = pctOut.geometry.coordinates
+      .slice(1)
+      .filter((r) => maxLonJump(r) <= 180);
+    t.true(
+      elig.every((r) => ringArea2d(r) < 0),
+      "135-1 joint-repair crossing variant keeps CW winding on all holes"
+    );
+    t.equal(
+      countHoleCrossings(elig),
+      0,
+      "135-1 joint-repair crossing variant has 0 inter-hole crossings"
+    );
+    const wide = elig.filter(
+      (r) =>
+        Math.max(...r.map((p) => p[0])) - Math.min(...r.map((p) => p[0])) > 120
+    );
+    t.equal(
+      wide.length,
+      2,
+      "135-1 joint-repair crossing variant has 2 wide sibling holes"
+    );
+    const gap = maxGapDeg(wide[0], wide[1], -72, 72);
+    t.true(
+      gap < 0.005,
+      `135-1 joint-repair crossing gap (${gap.toFixed(4)} deg) stays tight (< 0.005 deg)`
+    );
+  }
+
+  // 5. Micro-radius budget overflow inside >180 deg polar outer ring never drops or flips holes
+  const ovfPolar = buffer(polarClean, 1e-8, { units: "meters" });
+  t.equal(
+    ovfPolar?.geometry.type === "Polygon"
+      ? ovfPolar.geometry.coordinates.length
+      : 0,
+    4,
+    "135-1 polarClean r=1e-8m budget-overflow keeps all 4 rings without dropping holes"
+  );
+  if (ovfPolar && ovfPolar.geometry.type === "Polygon") {
+    const elig = ovfPolar.geometry.coordinates
+      .slice(1)
+      .filter((r) => maxLonJump(r) <= 180);
+    t.equal(
+      elig.length,
+      2,
+      "135-1 polarClean r=1e-8m preserves both <=180 deg holes"
+    );
+    t.true(
+      elig.every((r) => ringArea2d(r) < 0),
+      "135-1 polarClean r=1e-8m keeps CW winding on both <=180 deg holes"
+    );
+  }
+
+  t.end();
+});
