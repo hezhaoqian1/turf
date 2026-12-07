@@ -4806,5 +4806,182 @@ test("turf-line-to-polygon -- spherical geodesic bulges, pole-cut solid angles, 
     );
   }
 
+  // #155-A: Seam-wall partitioning keeps sloped, jittered, cliff, and cove pole-cut coastlines consistent
+  const outerSlope155: Position[] = [
+    [-180, -90],
+    [180, -90],
+    [180, -60],
+    [90, -60],
+    [0, -60.5],
+    [-180, -60],
+    [-180, -90],
+  ];
+  assertOuterBothOrdersAndOrientations(
+    outerSlope155,
+    makePolarCircle36(-62),
+    "L2P-155-A sloped pole-cut South coastline stays outer over polarCircle36(-62)"
+  );
+  assertOuterBothOrdersAndOrientations(
+    mirrorLat(outerSlope155),
+    makePolarCircle36(62),
+    "L2P-155-A sloped pole-cut North coastline stays outer over polarCircle36(62)"
+  );
+  assertOuterBothOrdersAndOrientations(
+    outerSlope155.map(([x, y]) => [x + 180, y]),
+    makePolarCircle36(-62).map(([x, y]) => [x + 180, y]),
+    "L2P-155-A [0, 360] sloped pole-cut South coastline stays outer"
+  );
+  const outerJitter155: Position[] = [
+    [-180, -90],
+    [180, -90],
+    [180, -65],
+    [170, -65],
+    [0, -65.00000001],
+    [-180, -65],
+    [-180, -90],
+  ];
+  assertOuterBothOrdersAndOrientations(
+    outerJitter155,
+    makePolarCircle36(-70),
+    "L2P-155-A 1e-8 jittered pole-cut South coastline stays outer over polarCircle36(-70)"
+  );
+  assertOuterBothOrdersAndOrientations(
+    mirrorLat(outerJitter155),
+    makePolarCircle36(70),
+    "L2P-155-A 1e-8 jittered pole-cut North coastline stays outer over polarCircle36(70)"
+  );
+  const outerGuard155: Position[] = [
+    [0, -90],
+    [360, -90],
+    [360, -85],
+    [179.99999, -85.00000001],
+    [0, -85],
+    [0, -90],
+  ];
+  assertOuterBothOrdersAndOrientations(
+    outerGuard155,
+    makePolarCircle36(-86),
+    "L2P-155-A mixed-frame [0, 360] 1e-8 jittered South guard stays outer"
+  );
+  assertOuterBothOrdersAndOrientations(
+    mirrorLat(outerGuard155),
+    makePolarCircle36(86),
+    "L2P-155-A mixed-frame [0, 360] 1e-8 jittered North guard stays outer"
+  );
+  // Mid-coastline meridian cliff (non-seam vertical edge at lon=0) and cove zigzag
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-180, -90],
+      [180, -90],
+      [180, -60],
+      [0, -60],
+      [0, -64],
+      [-10, -64],
+      [-180, -64],
+      [-180, -90],
+    ],
+    makePolarCircle36(-66),
+    "L2P-155-A non-seam meridian cliff mid-coastline stays cylindrical outer"
+  );
+  const coveWide155: Position[] = [
+    [-180, -90],
+    [180, -90],
+    [180, -60],
+    [0, -60.5],
+    [10, -66],
+    [-15, -67],
+    [-180, -60],
+    [-180, -90],
+  ];
+  assertOuterBothOrdersAndOrientations(
+    coveWide155,
+    makePolarCircle36(-68),
+    "L2P-155-A re-entrant cove zigzag wide-edge South coastline stays outer"
+  );
+  assertOuterBothOrdersAndOrientations(
+    mirrorLat(coveWide155).map(([x, y]) => [x + 180, y]),
+    makePolarCircle36(68).map(([x, y]) => [x + 180, y]),
+    "L2P-155-A [0, 360] re-entrant cove zigzag wide-edge North coastline stays outer"
+  );
+  // Collinear seam-wall vertices, duplicate seam-wall vertices, and tiny wall jitter
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-180, -90],
+      [180, -90],
+      [180, -80],
+      [180, -70],
+      [180, -60],
+      [90, -60],
+      [0, -60.5],
+      [-180, -60],
+      [-180, -75],
+      [-180, -90],
+    ],
+    makePolarCircle36(-62),
+    "L2P-155-A collinear seam-wall vertices on sloped coastline stay outer"
+  );
+  assertOuterBothOrdersAndOrientations(
+    l2p133Cap60,
+    [
+      [-180, 89.9],
+      [0, 89.9],
+      [180, 89.9],
+      [180, 89.9],
+      [180, 75],
+      [180, 60.5],
+      [60, 60.5],
+      [0, 89.9999999999],
+      [0, 89.9999999999],
+      [-60, 60.5],
+      [-180, 60.5],
+      [-180, 75],
+      [-180, 89.9],
+    ],
+    "L2P-155-A collinear/duplicate seam walls and pole duplicate keep geodesic collar inner"
+  );
+  assertOuterBothOrdersAndOrientations(
+    [
+      [-180, -90],
+      [180, -90],
+      [180 - 5e-10, -60],
+      [90, -60],
+      [0, -60.5],
+      [-180 + 5e-10, -60],
+      [-180, -90],
+    ],
+    makePolarCircle36(-62),
+    "L2P-155-A 5e-10 seam-wall longitude jitter preserves sloped coastline outer"
+  );
+  // Micro-wall and no-seam-wall triangle collars (N and S)
+  const microTriN: Position[] = [
+    [-180, 89.9],
+    [180, 89.9],
+    [180, 89.899999],
+    [0, 60],
+    [-180, 89.899999],
+    [-180, 89.9],
+  ];
+  assertOuterBothOrdersAndOrientations(
+    microTriN,
+    makePolarCircle36(82),
+    "L2P-155-A micro-wall triangle collar stays outer over polarCircle36(82)"
+  );
+  const noWallTriN: Position[] = [
+    [-180, 89.9],
+    [180, 89.9],
+    [0, 60],
+    [-180, 89.9],
+  ];
+  assertOuterBothOrdersAndOrientations(
+    makePolarCircle36(60),
+    noWallTriN,
+    "L2P-155-A no-seam-wall North triangle collar stays inner inside polarCircle36(60)"
+  );
+  assertOuterBothOrdersAndOrientations(
+    makePolarCircle36(-60),
+    mirrorLat(noWallTriN),
+    "L2P-155-A no-seam-wall South triangle collar stays inner inside polarCircle36(-60)"
+  );
+
   t.end();
 });

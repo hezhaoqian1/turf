@@ -755,12 +755,17 @@ function erikssonTotal(coords: Position[], n: number, flip: 1 | -1): number {
 }
 
 // Exact spherical solid angle in [0, 4*pi] steradians for a full-longitude cylindrical or pole-cut ring.
-function fullLonWorldSolidAngle(coords: Position[], n: number): number {
+function fullLonWorldSolidAngle(meta: RingMeta): number {
+  const { coords, n, bbox } = meta;
   const flip = ringFlip(coords, n);
+  const isSeamWall = (a: Position, b: Position): boolean =>
+    Math.abs(b[0] - a[0]) <= GEO_BOUNDARY_TOL &&
+    a[1] !== b[1] &&
+    (Math.min(a[0], b[0]) <= bbox[0] + GEO_BOUNDARY_TOL ||
+      Math.max(a[0], b[0]) >= bbox[2] - GEO_BOUNDARY_TOL);
   let start = 0;
   for (let k = 0; k < n; k++) {
-    const prev = coords[k === 0 ? n - 1 : k - 1];
-    if (Math.abs(coords[k][1] - prev[1]) > GEO_BOUNDARY_TOL) {
+    if (isSeamWall(coords[k === 0 ? n - 1 : k - 1], coords[k])) {
       start = k;
       break;
     }
@@ -771,10 +776,16 @@ function fullLonWorldSolidAngle(coords: Position[], n: number): number {
     let cylRun = 0;
     let erikRun = 0;
     let useCyl = false;
-    let inRun = true;
-    while (off < n && inRun) {
+    while (off < n) {
       const p1 = coords[(start + off) % n];
       const p2 = coords[(start + off + 1) % n];
+      off++;
+      if (isSeamWall(p1, p2)) {
+        if (p1[0] !== p2[0]) {
+          total += erikssonEdge(p1[1], p2[1], p2[0] - p1[0], flip);
+        }
+        break;
+      }
       const rawDelta = p2[0] - p1[0];
       const dLon = rawDelta * PI_OVER_180;
       const phi1 = p1[1] * PI_OVER_180;
@@ -782,21 +793,12 @@ function fullLonWorldSolidAngle(coords: Position[], n: number): number {
       const halfDPhi = 0.5 * (phi2 - phi1);
       const sinc =
         Math.abs(halfDPhi) <= 1e-12 ? 1 : Math.sin(halfDPhi) / halfDPhi;
-      const onSamePole =
-        Math.abs(p1[1]) >= 90 - GEO_BOUNDARY_TOL &&
-        Math.abs(p2[1]) >= 90 - GEO_BOUNDARY_TOL &&
-        p1[1] * p2[1] > 0;
       cylRun += dLon * (1 - flip * Math.sin(0.5 * (phi1 + phi2)) * sinc);
-      if (onSamePole || Math.abs(rawDelta) >= 180 - GEO_BOUNDARY_TOL) {
+      if (Math.abs(rawDelta) >= 180 - GEO_BOUNDARY_TOL) {
         useCyl = true;
       } else if (!useCyl) {
         erikRun += erikssonEdge(p1[1], p2[1], rawDelta, flip);
       }
-      off++;
-      inRun =
-        Math.abs(p2[1] - p1[1]) <= GEO_BOUNDARY_TOL &&
-        off < n &&
-        Math.abs(coords[(start + off + 1) % n][1] - p2[1]) <= GEO_BOUNDARY_TOL;
     }
     total += useCyl ? cylRun : erikRun;
   }
@@ -1528,7 +1530,7 @@ function computeRingOrderArea(meta: RingMeta, regime: AreaRegime): number {
       return 0;
     }
     if (meta.isFullLonWorldRing) {
-      return fullLonWorldSolidAngle(meta.coords, meta.n);
+      return fullLonWorldSolidAngle(meta);
     }
     return meta.isPolar
       ? meta.polarCapArea
