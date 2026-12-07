@@ -1041,6 +1041,47 @@ test("isobands -- hole/outer area inversions, multi-visit pinch stack, and narro
     }
   }
 
+  // #159-A: strip folded zero-area remainder slit on CCW exterior ring across all 4 rotations
+  for (const [label, nd] of [
+    ["GDAL -3.4e38", -3.4028235e38],
+    ["-Infinity", -Infinity],
+  ] as const) {
+    let cur = [
+      [9, nd, 2],
+      [2, 8, 1],
+      [nd, 8, nd],
+    ];
+    for (let r = 0; r < 4; r++) {
+      const b58 = isobands(makePointGrid(cur), [0, 2, 5, 8]).features[2]
+        .geometry.coordinates;
+      const ring = b58[0][0];
+      t.ok(
+        ring.length === 5 &&
+          isSimple(ring) &&
+          Math.abs(trapArea(ring) - 13 / 28) < 1e-12,
+        `#159-A ${label} rot ${r * 90}deg strips folded slit on CCW outer ring`
+      );
+      cur = rot90(cur);
+    }
+  }
+
+  // CW hole with internal zero-area spike plus duplicate closing vertex
+  const dupClosedHole = isobands(
+    makePointGrid([
+      [1, 2, 3, 5, 8],
+      [-2, -2, 8, 0, 9],
+      [5, 5, 5, 1, 3],
+      [2, 1, 2, 9.2, 1],
+    ]),
+    [0, 2, 5, 8]
+  ).features[1].geometry.coordinates[0][1];
+  t.ok(
+    dupClosedHole.length === 6 &&
+      isSimple(dupClosedHole) &&
+      trapArea(dupClosedHole) < 0,
+    "#159-A strips internal spike on CW hole with duplicate closing vertex"
+  );
+
   // ISOB-3: narrow meandering sine and straight diagonal bands on large grids
   for (const [n, w] of [
     [50, 1.5e-10],

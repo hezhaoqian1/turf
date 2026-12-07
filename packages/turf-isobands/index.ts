@@ -798,11 +798,11 @@ function splitPinchedRing(ring: Position[], dropZero = false): Position[][] {
   if (!out.length) return dropZero || ringArea2(ring) < 0 ? [] : [ring];
   if (out.length > 1 || dropZero) return out;
   const [qx, qy] = out[0][0];
-  const sp =
-    remA < 0
-      ? out[0].length < ring.length
-      : stack.some((p) => p[0] !== qx || p[1] !== qy);
-  return sp && ringArea2(out[0]) < 0 ? out : [ring];
+  const sp = remA
+    ? out[0].length < ring.length
+    : out[0].length + stack.length - 1 < ring.length ||
+      stack.some((p) => p[0] !== qx || p[1] !== qy);
+  return sp ? out : [ring];
 }
 
 // Twice the planar signed shoelace area of a closed ring (positive = CCW; 0 under roundoff)
