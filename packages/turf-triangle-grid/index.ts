@@ -1,13 +1,27 @@
 import {
   BBox,
   Feature,
-  Polygon,
   FeatureCollection,
   GeoJsonProperties,
+  MultiPolygon,
+  Polygon,
+  Position,
 } from "geojson";
 import { distance } from "@turf/distance";
 import { intersect } from "@turf/intersect";
-import { polygon, featureCollection, Units } from "@turf/helpers";
+import {
+  feature,
+  featureCollection,
+  polygon,
+  radiansToLength,
+  Units,
+} from "@turf/helpers";
+
+const MAX_CELLS = 1_000_000;
+const INVALID_MASK =
+  "options.mask must be a Polygon or MultiPolygon Feature or Geometry";
+const INVALID_COORDS =
+  "Coordinates must contain arrays of at least two finite numbers";
 
 /**
  * Creates a grid of triangular polygons.
@@ -36,148 +50,253 @@ function triangleGrid<P extends GeoJsonProperties = GeoJsonProperties>(
   options: {
     units?: Units;
     properties?: P;
-    mask?: Feature<Polygon>;
+    mask?: Feature<Polygon | MultiPolygon | null> | Polygon | MultiPolygon;
   } = {}
 ): FeatureCollection<Polygon, P> {
-  // Containers
-  var results: Feature<Polygon, P>[] = [];
+  if (!isRecord(options)) throw new Error("options must be an object");
+  if (options.properties != null && !isRecord(options.properties))
+    throw new Error("options.properties must be an object");
+  const [west, south, east, north] = parseBBox(bbox);
+  if (!Number.isFinite(cellSide) || cellSide <= 0)
+    throw new Error("cellSide must be a finite positive number");
+  radiansToLength(0, options.units);
+  const maskFeature =
+    options.mask !== undefined
+      ? prepareMask(options.mask, west, east)
+      : undefined;
+  const baseProperties = options.properties ?? null;
+  const empty = () => featureCollection([]) as FeatureCollection<Polygon, P>;
 
-  // Input Validation is being handled by Typescript
+  const boxWidth = east - west;
+  const boxHeight = north - south;
+  if (boxWidth === 0 || boxHeight === 0) return empty();
 
-  // if (cellSide === null || cellSide === undefined) throw new Error('cellSide is required');
-  // if (!isNumber(cellSide)) throw new Error('cellSide is invalid');
-  // if (!bbox) throw new Error('bbox is required');
-  // if (!Array.isArray(bbox)) throw new Error('bbox must be array');
-  // if (bbox.length !== 4) throw new Error('bbox must contain 4 numbers');
-  // if (mask && ['Polygon', 'MultiPolygon'].indexOf(getType(mask)) === -1) throw new Error('options.mask must be a (Multi)Polygon');
+  const distOpts = { units: options.units };
+  // Avoid degenerate zero-radius parallel at +/-90 deg latitude
+  const refLat =
+    Math.abs(Math.cos((south * Math.PI) / 180)) < 1e-12
+      ? (south + north) / 2
+      : south;
+  const cosRefLat = Math.abs(Math.cos((refLat * Math.PI) / 180));
+  if (cosRefLat < 1e-12) return empty();
 
-  // Main
-  var xFraction =
-    cellSide / distance([bbox[0], bbox[1]], [bbox[2], bbox[1]], options);
-  var cellWidth = xFraction * (bbox[2] - bbox[0]);
-  var yFraction =
-    cellSide / distance([bbox[0], bbox[1]], [bbox[0], bbox[3]], options);
-  var cellHeight = yFraction * (bbox[3] - bbox[1]);
+  // Parallel arc length for >= 360 deg spans where distance() wraps modulo 360 to 0
+  const xDist =
+    boxWidth >= 360
+      ? radiansToLength(boxWidth * (Math.PI / 180) * cosRefLat, options.units)
+      : distance([west, refLat], [east, refLat], distOpts);
+  const yDist = distance([west, south], [west, north], distOpts);
+  if (!Number.isFinite(xDist) || !Number.isFinite(yDist))
+    throw new Error(`grid size exceeds maximum allowed cells (${MAX_CELLS})`);
+  if (xDist === 0 || yDist === 0) return empty();
 
-  var xi = 0;
-  var currentX = bbox[0];
-  while (currentX <= bbox[2]) {
-    var yi = 0;
-    var currentY = bbox[1];
-    while (currentY <= bbox[3]) {
-      var cellTriangle1 = null;
-      var cellTriangle2 = null;
+  const cellWidth = (cellSide / xDist) * boxWidth;
+  const cellHeight = (cellSide / yDist) * boxHeight;
+  if (
+    !Number.isFinite(cellWidth) ||
+    !Number.isFinite(cellHeight) ||
+    !Number.isFinite(east + cellWidth) ||
+    !Number.isFinite(north + cellHeight)
+  )
+    return empty();
+  const stalls = (v: number, s: number) => {
+    const n = v + s;
+    return n <= v || n + s <= n;
+  };
+  if (
+    cellWidth <= 0 ||
+    cellHeight <= 0 ||
+    stalls(west, cellWidth) ||
+    stalls(east, cellWidth) ||
+    stalls(south, cellHeight) ||
+    stalls(north, cellHeight)
+  )
+    throw new Error("cellSide is too small for the given bbox");
 
-      if (xi % 2 === 0 && yi % 2 === 0) {
-        cellTriangle1 = polygon(
-          [
-            [
-              [currentX, currentY],
-              [currentX, currentY + cellHeight],
-              [currentX + cellWidth, currentY],
-              [currentX, currentY],
-            ],
-          ],
-          options.properties
-        );
-        cellTriangle2 = polygon(
-          [
-            [
-              [currentX, currentY + cellHeight],
-              [currentX + cellWidth, currentY + cellHeight],
-              [currentX + cellWidth, currentY],
-              [currentX, currentY + cellHeight],
-            ],
-          ],
-          options.properties
-        );
-      } else if (xi % 2 === 0 && yi % 2 === 1) {
-        cellTriangle1 = polygon(
-          [
-            [
-              [currentX, currentY],
-              [currentX + cellWidth, currentY + cellHeight],
-              [currentX + cellWidth, currentY],
-              [currentX, currentY],
-            ],
-          ],
-          options.properties
-        );
-        cellTriangle2 = polygon(
-          [
-            [
-              [currentX, currentY],
-              [currentX, currentY + cellHeight],
-              [currentX + cellWidth, currentY + cellHeight],
-              [currentX, currentY],
-            ],
-          ],
-          options.properties
-        );
-      } else if (yi % 2 === 0 && xi % 2 === 1) {
-        cellTriangle1 = polygon(
-          [
-            [
-              [currentX, currentY],
-              [currentX, currentY + cellHeight],
-              [currentX + cellWidth, currentY + cellHeight],
-              [currentX, currentY],
-            ],
-          ],
-          options.properties
-        );
-        cellTriangle2 = polygon(
-          [
-            [
-              [currentX, currentY],
-              [currentX + cellWidth, currentY + cellHeight],
-              [currentX + cellWidth, currentY],
-              [currentX, currentY],
-            ],
-          ],
-          options.properties
-        );
-      } else if (yi % 2 === 1 && xi % 2 === 1) {
-        cellTriangle1 = polygon(
-          [
-            [
-              [currentX, currentY],
-              [currentX, currentY + cellHeight],
-              [currentX + cellWidth, currentY],
-              [currentX, currentY],
-            ],
-          ],
-          options.properties
-        );
-        cellTriangle2 = polygon(
-          [
-            [
-              [currentX, currentY + cellHeight],
-              [currentX + cellWidth, currentY + cellHeight],
-              [currentX + cellWidth, currentY],
-              [currentX, currentY + cellHeight],
-            ],
-          ],
-          options.properties
-        );
+  const maxY = north <= 90 ? 90 : Infinity;
+  const polarEps =
+    north <= 90
+      ? Math.min(1e-12 * Math.max(1, boxHeight), cellHeight * 1e-6)
+      : 0;
+  const yLimit = Math.min(north, maxY - cellHeight + polarEps);
+  if (yLimit < south) return empty();
+
+  const cols = Math.floor(boxWidth / cellWidth) + 1;
+  const rows = Math.floor((yLimit - south) / cellHeight) + 1;
+  const cellCount = cols * rows * 2;
+  if (!Number.isFinite(cellCount) || cellCount > MAX_CELLS)
+    throw new Error(`grid size exceeds maximum allowed cells (${MAX_CELLS})`);
+  if (maskFeature === null) return empty();
+
+  const results: Feature<Polygon>[] = [];
+  const pushCell = (ring: Position[]) => {
+    const cell = polygon([ring]);
+    if (!maskFeature || intersect(featureCollection([maskFeature, cell]))) {
+      if (baseProperties !== null) {
+        cell.properties = structuredClone(baseProperties);
       }
-      if (options.mask) {
-        if (intersect(featureCollection([options.mask, cellTriangle1!])))
-          results.push(cellTriangle1!);
-        if (intersect(featureCollection([options.mask, cellTriangle2!])))
-          results.push(cellTriangle2!);
+      results.push(cell);
+    }
+  };
+
+  let xi = 0;
+  let currentX = west;
+  while (currentX <= east) {
+    let yi = 0;
+    let currentY = south;
+    const x1 = currentX + cellWidth;
+    while (
+      currentY <= north &&
+      (maxY === Infinity || south + (yi + 1) * cellHeight <= maxY + polarEps)
+    ) {
+      const rawY1 = currentY + cellHeight;
+      const y1 = rawY1 > maxY ? maxY : rawY1;
+      if (y1 <= currentY) break;
+      if (xi % 2 === yi % 2) {
+        pushCell([
+          [currentX, currentY],
+          [currentX, y1],
+          [x1, currentY],
+          [currentX, currentY],
+        ]);
+        pushCell([
+          [currentX, y1],
+          [x1, y1],
+          [x1, currentY],
+          [currentX, y1],
+        ]);
+      } else if (xi % 2 === 0) {
+        pushCell([
+          [currentX, currentY],
+          [x1, y1],
+          [x1, currentY],
+          [currentX, currentY],
+        ]);
+        pushCell([
+          [currentX, currentY],
+          [currentX, y1],
+          [x1, y1],
+          [currentX, currentY],
+        ]);
       } else {
-        results.push(cellTriangle1!);
-        results.push(cellTriangle2!);
+        pushCell([
+          [currentX, currentY],
+          [currentX, y1],
+          [x1, y1],
+          [currentX, currentY],
+        ]);
+        pushCell([
+          [currentX, currentY],
+          [x1, y1],
+          [x1, currentY],
+          [currentX, currentY],
+        ]);
       }
-
       currentY += cellHeight;
       yi++;
     }
     xi++;
     currentX += cellWidth;
   }
-  return featureCollection(results);
+  return featureCollection(results) as FeatureCollection<Polygon, P>;
+}
+
+function isRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+// Parse 4D/6D RFC 7946 bbox and unwrap antimeridian spans (west > east)
+function parseBBox(bbox: unknown): [number, number, number, number] {
+  if (!Array.isArray(bbox) || (bbox.length !== 4 && bbox.length !== 6))
+    throw new Error("bbox must be an array of 4 or 6 finite numbers");
+  for (let i = 0; i < bbox.length; i++) {
+    if (!Number.isFinite(bbox[i]))
+      throw new Error("bbox must contain only finite numbers");
+  }
+  const nums = bbox as number[];
+  const west = nums[0];
+  const south = nums[1];
+  let east = nums.length === 6 ? nums[3] : nums[2];
+  const north = nums.length === 6 ? nums[4] : nums[3];
+  if (south > north)
+    throw new Error("bbox south must be less than or equal to north");
+  if (west > east) east += 360;
+  if (west > east)
+    throw new Error("bbox west must be less than or equal to east");
+  if (!Number.isFinite(east - west) || !Number.isFinite(north - south))
+    throw new Error("bbox span must be finite");
+  return [west, south, east, north];
+}
+
+// Validate Polygon/MultiPolygon mask and shift parts by 360 deg into [west, east] across +/-180
+function prepareMask(
+  rawMask: unknown,
+  west: number,
+  east: number
+): Feature<Polygon | MultiPolygon> | null {
+  if (!isRecord(rawMask)) throw new Error(INVALID_MASK);
+  const geom = rawMask.type === "Feature" ? rawMask.geometry : rawMask;
+  if (rawMask.type === "Feature" && geom === null) return null;
+  if (
+    !isRecord(geom) ||
+    (geom.type !== "Polygon" && geom.type !== "MultiPolygon") ||
+    !Array.isArray(geom.coordinates)
+  )
+    throw new Error(INVALID_MASK);
+  if (geom.coordinates.length === 0) return null;
+
+  const polys = (
+    geom.type === "MultiPolygon" ? geom.coordinates : [geom.coordinates]
+  ) as Position[][][];
+  const inRange = west >= -180 && east <= 180;
+  const aligned: Position[][][] = [];
+  for (const poly of polys) {
+    if (!Array.isArray(poly) || poly.length === 0)
+      throw new Error(INVALID_MASK);
+    let minX = Infinity;
+    let maxX = -Infinity;
+    for (const ring of poly) {
+      if (!Array.isArray(ring) || ring.length < 4)
+        throw new Error(
+          "Each LinearRing of a Polygon must have 4 or more Positions."
+        );
+      for (const pos of ring) {
+        if (!Array.isArray(pos) || pos.length < 2)
+          throw new Error(INVALID_COORDS);
+        for (let c = 0; c < pos.length; c++) {
+          if (!Number.isFinite(pos[c])) throw new Error(INVALID_COORDS);
+        }
+        if (pos[0] < minX) minX = pos[0];
+        if (pos[0] > maxX) maxX = pos[0];
+      }
+      const last = ring[ring.length - 1];
+      if (ring[0][0] !== last[0] || ring[0][1] !== last[1])
+        throw new Error("First and last Position are not equivalent.");
+    }
+    if (inRange && minX >= -180 && maxX <= 180) {
+      aligned.push(poly);
+      continue;
+    }
+    const kMin = Math.ceil((west - maxX) / 360);
+    const kMax = Math.floor((east - minX) / 360);
+    if (
+      !Number.isSafeInteger(kMin) ||
+      !Number.isSafeInteger(kMax) ||
+      kMax - kMin > 16
+    )
+      throw new Error("bbox longitude span is too large for mask alignment");
+    for (let k = kMin; k <= kMax; k++) {
+      const shift = k * 360;
+      if (maxX + shift <= west || minX + shift >= east) continue;
+      aligned.push(
+        k === 0 ? poly : poly.map((r) => r.map((p) => [p[0] + shift, p[1]]))
+      );
+    }
+  }
+  if (aligned.length === 0) return null;
+  return aligned.length === 1
+    ? feature({ type: "Polygon", coordinates: aligned[0] })
+    : feature({ type: "MultiPolygon", coordinates: aligned });
 }
 
 export { triangleGrid };
