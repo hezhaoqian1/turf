@@ -563,3 +563,197 @@ test("mask validation, bare geometries, Feature(null), holes, and antimeridian s
   }
   t.end();
 });
+
+test("mask alignment covers overshooting last column across +/-180", (t) => {
+  const shiftPoly = (poly: Polygon, dx: number): Polygon => ({
+    type: "Polygon",
+    coordinates: poly.coordinates.map((r) => r.map(([x, y]) => [x + dx, y])),
+  });
+  const rect = (x0: number, y0: number, x1: number, y1: number): Polygon => ({
+    type: "Polygon",
+    coordinates: [
+      [
+        [x0, y0],
+        [x1, y0],
+        [x1, y1],
+        [x0, y1],
+        [x0, y0],
+      ],
+    ],
+  });
+  const lastColTri = (fc: ReturnType<typeof triangleGrid>) =>
+    fc.features.reduce((best, f) =>
+      Math.max(...f.geometry.coordinates[0].map(([x]) => x)) >
+      Math.max(...best.geometry.coordinates[0].map(([x]) => x))
+        ? f
+        : best
+    );
+
+  // Exact emitted last-column triangle on AM & unwrapped bbox
+  const fullAM = triangleGrid([175, 0, -175, 2], 1, { units: "degrees" });
+  const lastTri = lastColTri(fullAM);
+  const wrappedLast = shiftPoly(lastTri.geometry, -360);
+  for (const [label, bbox, mask] of [
+    ["AM wrapped(-360)", [175, 0, -175, 2] as BBox, wrappedLast],
+    ["AM unwrapped", [175, 0, -175, 2] as BBox, lastTri.geometry],
+    ["unwrapped bbox wrapped(-360)", [175, 0, 185, 2] as BBox, wrappedLast],
+    ["unwrapped bbox unwrapped", [175, 0, 185, 2] as BBox, lastTri.geometry],
+  ] as const) {
+    const res = triangleGrid(bbox, 1, { units: "degrees", mask });
+    t.deepEqual(res.features, [lastTri], `${label} retains last-col triangle`);
+  }
+
+  // Longitude-translation invariance on 10 km grid
+  const ref10 = triangleGrid([0, 0, 0.1, 0.1], 10, {
+    units: "kilometers",
+    mask: rect(0.11, 0.02, 0.15, 0.08),
+  });
+  t.equal(ref10.features.length, 2, "10 km reference last-col emits 2");
+  t.equal(
+    triangleGrid([179.95, 0, -179.95, 0.1], 10, {
+      units: "kilometers",
+      mask: rect(-179.94, 0.02, -179.9, 0.08),
+    }).features.length,
+    2,
+    "10 km AM wrapped last-col mask matches reference"
+  );
+  t.equal(
+    triangleGrid([179.95, 0, -179.95, 0.1], 10, {
+      units: "kilometers",
+      mask: rect(180.06, 0.02, 180.1, 0.08),
+    }).features.length,
+    2,
+    "10 km AM unwrapped last-col mask matches reference"
+  );
+
+  // Equatorial AM degree spans 2, 4, 8
+  for (const span of [2, 4, 8]) {
+    const bbox: BBox = [180 - span / 2, 0, -180 + span / 2, 2];
+    const lt = lastColTri(triangleGrid(bbox, 1, { units: "degrees" }));
+    t.equal(
+      triangleGrid(bbox, 1, {
+        units: "degrees",
+        mask: shiftPoly(lt.geometry, -360),
+      }).features.length,
+      1,
+      `equatorial AM span=${span} wrapped last-col mask emits 1`
+    );
+  }
+
+  // West-extended [-190, 0, -175, 2] last column
+  const westLast = lastColTri(
+    triangleGrid([-190, 0, -175, 2], 1, { units: "degrees" })
+  );
+  t.equal(
+    triangleGrid([-190, 0, -175, 2], 1, {
+      units: "degrees",
+      mask: westLast.geometry,
+    }).features.length,
+    1,
+    "west-extended direct last-col mask emits 1"
+  );
+  t.equal(
+    triangleGrid([-190, 0, -175, 2], 1, {
+      units: "degrees",
+      mask: shiftPoly(westLast.geometry, 360),
+    }).features.length,
+    1,
+    "west-extended +360-shifted last-col mask emits 1"
+  );
+
+  // Holed mask strictly inside overshooting last column
+  const holeRef: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      rect(15.1, 0.1, 15.9, 3.9).coordinates[0],
+      rect(15.2, 1.0, 15.8, 3.0).coordinates[0],
+    ],
+  };
+  const refHoled = triangleGrid([5, 0, 15, 4], 1, {
+    units: "degrees",
+    mask: holeRef,
+  });
+  const amHoled = triangleGrid([175, 0, -175, 4], 1, {
+    units: "degrees",
+    mask: shiftPoly(holeRef, -190),
+  });
+  t.equal(
+    amHoled.features.length,
+    refHoled.features.length,
+    "holed last-col mask matches translated reference"
+  );
+
+  // In-range bbox whose overshooting last column crosses +180
+  const refEdge = triangleGrid([5, 0, 15, 2], 1, {
+    units: "degrees",
+    mask: rect(15.2, 0.2, 15.8, 0.8),
+  });
+  t.equal(
+    triangleGrid([170, 0, 180, 2], 1, {
+      units: "degrees",
+      mask: rect(-179.8, 0.2, -179.2, 0.8),
+    }).features.length,
+    refEdge.features.length,
+    "[170,0,180,2] wrapped mask in overshooting [180..181] col matches ref"
+  );
+  t.equal(
+    triangleGrid([170, 0, 180, 2], 1, {
+      units: "degrees",
+      mask: rect(180.2, 0.2, 180.8, 0.8),
+    }).features.length,
+    refEdge.features.length,
+    "[170,0,180,2] unwrapped mask in overshooting [180..181] col matches ref"
+  );
+
+  // Full 360-deg band covers both first col and overshooting last col consistently
+  t.equal(
+    triangleGrid([-180, 0, 180, 2], 1, {
+      units: "degrees",
+      mask: rect(-179.8, 0.2, -179.2, 0.8),
+    }).features.length,
+    triangleGrid([0, 0, 360, 2], 1, {
+      units: "degrees",
+      mask: rect(0.2, 0.2, 0.8, 0.8),
+    }).features.length,
+    "360-deg band mask matches longitude-translated [0,360] band"
+  );
+
+  // Upfront mask validation stays ahead of early empty returns; huge shift/cellWidth stay bounded
+  t.throws(
+    () =>
+      triangleGrid([0, 0, 1, 1], 1e308, {
+        units: "radians",
+        mask: "BAD" as unknown as Feature<Polygon>,
+      }),
+    /Polygon or MultiPolygon/,
+    "invalid mask still throws when cellWidth overflows"
+  );
+  t.throws(
+    () =>
+      triangleGrid([0, 89.5, 5, 90], 100, {
+        units: "kilometers",
+        mask: "BAD" as unknown as Feature<Polygon>,
+      }),
+    /Polygon or MultiPolygon/,
+    "invalid mask still throws on empty polar strip"
+  );
+  t.throws(
+    () =>
+      triangleGrid([0, 0, 5, 5], 1, {
+        units: "degrees",
+        mask: rect(1e16, 0, 1e16 + 10, 4),
+      }),
+    /too large for mask alignment/,
+    "mask longitude with unsafe k*360 throws"
+  );
+  t.throws(
+    () =>
+      triangleGrid([0, -89.99, 1, 0], 2, {
+        units: "degrees",
+        mask: rect(0.2, -10, 0.8, -1),
+      }),
+    /too large for mask alignment/,
+    "near-pole huge cellWidth respects 16-wrap mask alignment cap"
+  );
+  t.end();
+});

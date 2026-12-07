@@ -60,10 +60,8 @@ function triangleGrid<P extends GeoJsonProperties = GeoJsonProperties>(
   if (!Number.isFinite(cellSide) || cellSide <= 0)
     throw new Error("cellSide must be a finite positive number");
   radiansToLength(0, options.units);
-  const maskFeature =
-    options.mask !== undefined
-      ? prepareMask(options.mask, west, east)
-      : undefined;
+  const maskParts =
+    options.mask !== undefined ? parseMask(options.mask) : undefined;
   const baseProperties = options.properties ?? null;
   const empty = () => featureCollection([]) as FeatureCollection<Polygon, P>;
 
@@ -126,6 +124,9 @@ function triangleGrid<P extends GeoJsonProperties = GeoJsonProperties>(
   const cellCount = cols * rows * 2;
   if (!Number.isFinite(cellCount) || cellCount > MAX_CELLS)
     throw new Error(`grid size exceeds maximum allowed cells (${MAX_CELLS})`);
+  const maskFeature = maskParts
+    ? alignMask(maskParts, west, east + cellWidth)
+    : maskParts;
   if (maskFeature === null) return empty();
 
   const results: Feature<Polygon>[] = [];
@@ -228,12 +229,10 @@ function parseBBox(bbox: unknown): [number, number, number, number] {
   return [west, south, east, north];
 }
 
-// Validate Polygon/MultiPolygon mask and shift parts by 360 deg into [west, east] across +/-180
-function prepareMask(
-  rawMask: unknown,
-  west: number,
-  east: number
-): Feature<Polygon | MultiPolygon> | null {
+type MaskPart = [poly: Position[][], minX: number, maxX: number];
+
+// Validate Polygon/MultiPolygon mask and extract per-part longitude bounds
+function parseMask(rawMask: unknown): MaskPart[] | null {
   if (!isRecord(rawMask)) throw new Error(INVALID_MASK);
   const geom = rawMask.type === "Feature" ? rawMask.geometry : rawMask;
   if (rawMask.type === "Feature" && geom === null) return null;
@@ -248,8 +247,7 @@ function prepareMask(
   const polys = (
     geom.type === "MultiPolygon" ? geom.coordinates : [geom.coordinates]
   ) as Position[][][];
-  const inRange = west >= -180 && east <= 180;
-  const aligned: Position[][][] = [];
+  const parts: MaskPart[] = [];
   for (const poly of polys) {
     if (!Array.isArray(poly) || poly.length === 0)
       throw new Error(INVALID_MASK);
@@ -273,21 +271,35 @@ function prepareMask(
       if (ring[0][0] !== last[0] || ring[0][1] !== last[1])
         throw new Error("First and last Position are not equivalent.");
     }
+    parts.push([poly, minX, maxX]);
+  }
+  return parts;
+}
+
+// Shift validated mask parts by 360 deg into [west, gridMaxX] across +/-180
+function alignMask(
+  parts: MaskPart[],
+  west: number,
+  gridMaxX: number
+): Feature<Polygon | MultiPolygon> | null {
+  const inRange = west >= -180 && gridMaxX <= 180;
+  const aligned: Position[][][] = [];
+  for (const [poly, minX, maxX] of parts) {
     if (inRange && minX >= -180 && maxX <= 180) {
       aligned.push(poly);
       continue;
     }
     const kMin = Math.ceil((west - maxX) / 360);
-    const kMax = Math.floor((east - minX) / 360);
+    const kMax = Math.floor((gridMaxX - minX) / 360);
     if (
-      !Number.isSafeInteger(kMin) ||
-      !Number.isSafeInteger(kMax) ||
+      !Number.isSafeInteger(kMin * 360) ||
+      !Number.isSafeInteger(kMax * 360) ||
       kMax - kMin > 16
     )
       throw new Error("bbox longitude span is too large for mask alignment");
     for (let k = kMin; k <= kMax; k++) {
       const shift = k * 360;
-      if (maxX + shift <= west || minX + shift >= east) continue;
+      if (maxX + shift <= west || minX + shift >= gridMaxX) continue;
       aligned.push(
         k === 0 ? poly : poly.map((r) => r.map((p) => [p[0] + shift, p[1]]))
       );
