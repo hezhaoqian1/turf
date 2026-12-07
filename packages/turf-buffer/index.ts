@@ -726,10 +726,11 @@ function mirrorSiblingEdges(
   sets: Set<number>[],
   mapPt: (pt: Position) => Position | null,
   cache: Map<string, [Position, Position]>,
-  matchLen: boolean
+  matchLen: boolean,
+  fh: number
 ): boolean {
-  const b0 = computeRingBBox(src[0]);
-  const ax = b0[3] - b0[1] > b0[2] - b0[0] ? 1 : 0;
+  const rb = src.map(computeRingBBox);
+  const ax = rb[0][3] - rb[0][1] > rb[0][2] - rb[0][0] ? 1 : 0;
   // [ring, edge, midX, midY, dx, dy, len, lo, hi, marked(0|1)]
   const edges: number[][] = [];
   for (let r = 0; r < src.length; r++) {
@@ -750,18 +751,49 @@ function mirrorSiblingEdges(
     }
   }
   edges.sort((a, b) => a[7] - b[7]);
-  const tryMark = (r: number, i: number, dp: number): boolean => {
+  const needMark = (r: number, i: number, dp: number): boolean | null => {
     const dR = dst[r];
     const ev = evalEdgeMidpoint(base + r, i, src[r], dR, mapPt, true, cache);
-    if (ev === null) return false;
-    if (ev === "skip") return true;
-    const [mx, my] = ev[1];
+    if (ev === null || ev === "skip") return ev === null ? null : false;
     const [x0, y0] = dR[i];
     const [x1, y1] = dR[i + 1];
-    const dl = (mx - 0.5 * (x0 + x1)) * Math.cos(my * DEG_TO_RAD);
-    const s = Math.hypot(dl, my - 0.5 * (y0 + y1));
-    if (s * DEG_TO_RAD * earthRadius > 0.25 * dp) sets[base + r].add(i);
-    return true;
+    const dl = (ev[1][0] - 0.5 * (x0 + x1)) * Math.cos(ev[1][1] * DEG_TO_RAD);
+    const s = Math.hypot(dl, ev[1][1] - 0.5 * (y0 + y1));
+    return s * DEG_TO_RAD * earthRadius > 0.25 * dp;
+  };
+  const isBlocked = (s: number[], l: number[]): boolean => {
+    const [sr, si, sx, sy] = s;
+    const [lr, li, , , ldx, ldy, ll] = l;
+    const [lx1, ly1] = src[lr][li];
+    const t = ((sx - lx1) * ldx + (sy - ly1) * ldy) / (ll * ll);
+    const fx = t <= 0 ? lx1 : t >= 1 ? src[lr][li + 1][0] : lx1 + t * ldx;
+    const fy = t <= 0 ? ly1 : t >= 1 ? src[lr][li + 1][1] : ly1 + t * ldy;
+    const xLo = sx < fx ? sx : fx;
+    const xHi = sx > fx ? sx : fx;
+    const yLo = sy < fy ? sy : fy;
+    const yHi = sy > fy ? sy : fy;
+    const mx = 0.5 * (sx + fx);
+    const my = 0.5 * (sy + fy);
+    for (let k = 0; k < src.length; k++) {
+      const b = rb[k];
+      if (b[2] < xLo || b[0] > xHi || b[3] < yLo || b[1] > yHi) continue;
+      const ring = src[k];
+      if (k >= fh && mx >= b[0] && mx <= b[2] && my >= b[1] && my <= b[3])
+        if (pointInRing(mx, my, ring) > 0) return true;
+      for (let i = 0; i < ring.length - 1; i++) {
+        if ((k === sr && i === si) || (k === lr && i === li)) continue;
+        const [x1, y1] = ring[i];
+        const [x2, y2] = ring[i + 1];
+        if ((x1 < xLo && x2 < xLo) || (x1 > xHi && x2 > xHi)) continue;
+        if ((y1 < yLo && y2 < yLo) || (y1 > yHi && y2 > yHi)) continue;
+        const p1 = (fx - sx) * (y1 - sy) - (fy - sy) * (x1 - sx);
+        const p2 = (fx - sx) * (y2 - sy) - (fy - sy) * (x2 - sx);
+        const q1 = (x2 - x1) * (sy - y1) - (y2 - y1) * (sx - x1);
+        const q2 = (x2 - x1) * (fy - y1) - (y2 - y1) * (fx - x1);
+        if (Math.sign(p1) * p2 < 0 && Math.sign(q1) * q2 < 0) return true;
+      }
+    }
+    return false;
   };
   for (let u = 0; u < edges.length; u++) {
     const a = edges[u];
@@ -788,9 +820,15 @@ function mirrorSiblingEdges(
       const dp = Math.abs(
         al >= bl ? (rx * ady - ry * adx) / al : (rx * bdy - ry * bdx) / bl
       );
-      if (dp > (near ? 2 : 0.05) * mn) continue;
-      if (mB && !tryMark(br, bi, dp)) return false;
-      if (mA && !tryMark(ar, ai, dp)) return false;
+      if (dp > (near ? 2 * mn : 0.5 * Math.max(al, bl))) continue;
+      const nB = mB ? needMark(br, bi, dp) : false;
+      const nA = mA ? needMark(ar, ai, dp) : false;
+      if (nB === false && nA === false) continue;
+      if (dp > 0.05 * mn && (al <= bl ? isBlocked(a, b) : isBlocked(b, a)))
+        continue;
+      if (nB === null || nA === null) return false;
+      if (nB) sets[base + br].add(bi);
+      if (nA) sets[base + ar].add(ai);
     }
   }
   return true;
@@ -910,12 +948,13 @@ function bisectPolygonsAdaptive(
       }
     }
     if (checkLonJump) {
+      const fh = mirrorFlat ? 0 : 1;
       const mirror = (
         b: number,
         s: Position[][],
         d: Position[][],
         ml: boolean
-      ) => mirrorSiblingEdges(b, s, d, edgeSets, mapPoint, midCache, ml);
+      ) => mirrorSiblingEdges(b, s, d, edgeSets, mapPoint, midCache, ml, fh);
       if (mirrorFlat) {
         if (
           !mirror(
@@ -1087,9 +1126,8 @@ function repairSinglePolygon(
     const hSrc = elig.map((r) => [curSrc[r]]);
     const hDst = elig.map((r) => [curDst[r]]);
     if (
-      (!isForward && modified) ||
-      ((!isForward || isMultiPolygonValid2d(hSrc)) &&
-        !isMultiPolygonValid2d(hDst))
+      !isForward ||
+      (isMultiPolygonValid2d(hSrc) && !isMultiPolygonValid2d(hDst))
     ) {
       const hV = elig.reduce((a, r) => a + curDst[r].length, 0);
       const hBud = maxVerts - (curVerts - hV);

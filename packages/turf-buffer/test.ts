@@ -3884,5 +3884,235 @@ test("turf-buffer -- Audit #135-1 symmetric sibling hole mirroring inside >180 d
     );
   }
 
+  // 6. Audit #154-A: >4x edge-ratio ribbons at km radii (ultraSliver855 r=5km, polarClean r=20km, ultraSliver3Hole r=5km)
+  const ultraSliver3Hole: GeoJSON.MultiLineString = {
+    type: "MultiLineString",
+    coordinates: [
+      polar3HoleChain.coordinates[0],
+      ultraSliver855.coordinates[1],
+      polar3HoleChain.coordinates[2],
+      polar3HoleChain.coordinates[3],
+      polar3HoleChain.coordinates[4],
+    ],
+  };
+  for (const [label, geom, rKm, expHoles, maxGap, maxSlit] of [
+    ["ultraSliver855 North r=5km", ultraSliver855, 5, 2, 0.3, 30000],
+    ["ultraSliver855 South r=5km", mirrorS(ultraSliver855), 5, 2, 0.3, 30000],
+    ["polarClean North r=20km", polarClean, 20, 2, 0.7, 80000],
+    ["polarClean South r=20km", mirrorS(polarClean), 20, 2, 0.7, 80000],
+    ["ultraSliver3Hole North r=5km", ultraSliver3Hole, 5, 3, 0.3, 30000],
+    [
+      "ultraSliver3Hole South r=5km",
+      mirrorS(ultraSliver3Hole),
+      5,
+      3,
+      0.3,
+      30000,
+    ],
+  ] as const) {
+    const out = buffer(geom, rKm, { units: "kilometers" });
+    t.equal(out?.geometry.type, "Polygon", `154-A ${label} returns Polygon`);
+    if (out && out.geometry.type === "Polygon") {
+      const totalVerts = out.geometry.coordinates.reduce(
+        (acc, r) => acc + r.length,
+        0
+      );
+      t.true(
+        totalVerts < 500,
+        `154-A ${label} total vertices (${totalVerts}) stays compact (< 500)`
+      );
+      const elig = out.geometry.coordinates
+        .slice(1)
+        .filter((r) => maxLonJump(r) <= 180);
+      t.equal(
+        elig.length,
+        expHoles,
+        `154-A ${label} preserves ${expHoles} <=180 deg holes`
+      );
+      t.true(
+        elig.every((r) => ringArea2d(r) < 0),
+        `154-A ${label} keeps CW winding on all holes`
+      );
+      t.equal(
+        countHoleCrossings(elig),
+        0,
+        `154-A ${label} has 0 inter-hole crossings`
+      );
+      const byLat = elig
+        .slice()
+        .sort(
+          (a, b) =>
+            Math.max(...b.map((p) => Math.abs(p[1]))) -
+            Math.max(...a.map((p) => Math.abs(p[1])))
+        );
+      const lo =
+        Math.max(
+          Math.min(...byLat[0].map((p) => p[0])),
+          Math.min(...byLat[1].map((p) => p[0]))
+        ) + 1;
+      const hi =
+        Math.min(
+          Math.max(...byLat[0].map((p) => p[0])),
+          Math.max(...byLat[1].map((p) => p[0]))
+        ) - 1;
+      const gap = maxGapDeg(byLat[0], byLat[1], lo, hi);
+      const slit = slitAreaKm2(byLat[0], byLat[1]);
+      t.true(
+        gap < maxGap,
+        `154-A ${label} sibling gap (${gap.toFixed(4)} deg) < ${maxGap} deg`
+      );
+      t.true(
+        slit < maxSlit,
+        `154-A ${label} slit area (${slit.toFixed(0)} km2) < ${maxSlit} km2`
+      );
+    }
+  }
+
+  // Intervening-hole & back-to-back far-edge blocking guards prevent cross-hole cascades at r=0.01m
+  const polar3HoleChain84: GeoJSON.MultiLineString = {
+    type: "MultiLineString",
+    coordinates: [
+      polar3HoleChain.coordinates[0],
+      [
+        [-70, 78],
+        [70, 78],
+        [0, 84],
+        [-70, 78],
+      ],
+      polar3HoleChain.coordinates[2],
+      polar3HoleChain.coordinates[3],
+      polar3HoleChain.coordinates[4],
+    ],
+  };
+  const polar2RectStack: GeoJSON.MultiLineString = {
+    type: "MultiLineString",
+    coordinates: [
+      polarClean.coordinates[0],
+      [
+        [-70, 78],
+        [70, 78],
+        [70, 82],
+        [-70, 82],
+        [-70, 78],
+      ],
+      [
+        [-70, 74],
+        [70, 74],
+        [70, 78],
+        [-70, 78],
+        [-70, 74],
+      ],
+      [
+        [-70, 82],
+        [70, 82],
+        [0, 86.5],
+        [-70, 82],
+      ],
+      [
+        [0, 60],
+        [0, 74],
+      ],
+    ],
+  };
+  for (const [label, geom] of [
+    ["polar3HoleChain84 r=0.01m", polar3HoleChain84],
+    ["polar2RectStack r=0.01m", polar2RectStack],
+  ] as const) {
+    const out = buffer(geom, 0.01, { units: "meters" });
+    t.equal(out?.geometry.type, "Polygon", `154-A ${label} returns Polygon`);
+    if (out && out.geometry.type === "Polygon") {
+      const totalVerts = out.geometry.coordinates.reduce(
+        (acc, r) => acc + r.length,
+        0
+      );
+      t.true(
+        totalVerts < 500,
+        `154-A ${label} total vertices (${totalVerts}) avoids cross-hole cascade (< 500)`
+      );
+      const elig = out.geometry.coordinates
+        .slice(1)
+        .filter((r) => maxLonJump(r) <= 180);
+      t.equal(
+        countHoleCrossings(elig),
+        0,
+        `154-A ${label} has 0 inter-hole crossings`
+      );
+    }
+  }
+
+  // 7. Audit #154-B: individually valid non-crossing Arctic T-junction holes still run mirrorFlat
+  const polarTJunction: GeoJSON.MultiLineString = {
+    type: "MultiLineString",
+    coordinates: [
+      polarClean.coordinates[0],
+      [
+        [-70, 78],
+        [70, 78],
+        [0, 88],
+        [-70, 78],
+      ],
+      [
+        [0, 85.6881],
+        [0, 88],
+      ],
+      polarClean.coordinates[2],
+      polarClean.coordinates[3],
+    ],
+  };
+  for (const [label, geom, rVal, units, maxGap, maxSlit] of [
+    ["polarTJunction North r=1km", polarTJunction, 1, "kilometers", 0.1, 15000],
+    [
+      "polarTJunction South r=1km",
+      mirrorS(polarTJunction),
+      1,
+      "kilometers",
+      0.1,
+      15000,
+    ],
+    ["polarTJunction North r=10m", polarTJunction, 10, "meters", 0.01, 500],
+  ] as const) {
+    const out = buffer(geom, rVal, { units });
+    t.equal(out?.geometry.type, "Polygon", `154-B ${label} returns Polygon`);
+    if (out && out.geometry.type === "Polygon") {
+      const elig = out.geometry.coordinates
+        .slice(1)
+        .filter((r) => maxLonJump(r) <= 180);
+      t.equal(elig.length, 3, `154-B ${label} preserves 3 <=180 deg holes`);
+      t.true(
+        elig.every((r) => ringArea2d(r) < 0),
+        `154-B ${label} keeps CW winding on all 3 holes`
+      );
+      t.equal(
+        countHoleCrossings(elig),
+        0,
+        `154-B ${label} has 0 inter-hole crossings`
+      );
+      const span = (r: GeoJSON.Position[]) =>
+        Math.max(...r.map((p) => p[0])) - Math.min(...r.map((p) => p[0]));
+      const wide = elig.find((r) => span(r) > 100)!;
+      const halves = elig.filter((r) => span(r) <= 100);
+      t.equal(halves.length, 2, `154-B ${label} has 2 half-span upper holes`);
+      const gap = Math.max(
+        ...halves.map((h) =>
+          maxGapDeg(
+            h,
+            wide,
+            Math.min(...h.map((p) => p[0])) + 1,
+            Math.max(...h.map((p) => p[0])) - 1
+          )
+        )
+      );
+      const slit = halves.reduce((acc, h) => acc + slitAreaKm2(h, wide), 0);
+      t.true(
+        gap < maxGap,
+        `154-B ${label} T-junction gap (${gap.toFixed(4)} deg) < ${maxGap} deg`
+      );
+      t.true(
+        slit < maxSlit,
+        `154-B ${label} T-junction slit (${slit.toFixed(0)} km2) < ${maxSlit} km2`
+      );
+    }
+  }
+
   t.end();
 });
