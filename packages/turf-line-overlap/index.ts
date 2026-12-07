@@ -99,7 +99,9 @@ function lineOverlap<G1 extends InputGeom, G2 extends InputGeom>(
   };
   const append = (piece: Seg, disjointFlush: boolean) => {
     if (!overlap) overlap = piece;
-    else if (!concatSegment(overlap, piece, tolerance === 0)) {
+    else if (
+      !concatSegment(overlap, piece, !(live.has(overlap) && live.has(piece)))
+    ) {
       if (disjointFlush) {
         flush();
         overlap = piece;

@@ -1484,3 +1484,168 @@ test("turf-line-overlap - post-merge audit regressions (138-1..3)", (t) => {
 
   t.end();
 });
+
+test("turf-line-overlap - no 180-deg hairpins at tol>0 outside LOVL-5 (142-1)", (t) => {
+  // Adjacent polygons sharing partially overlapped edge at tol = 0.001 km
+  const adjPart = lineOverlap(
+    multiPolygon([
+      [
+        [
+          [0, 0],
+          [1, 0],
+          [1, 2],
+          [0, 2],
+          [0, 0],
+        ],
+      ],
+      [
+        [
+          [1, 0],
+          [2, 0],
+          [2, 2],
+          [1, 2],
+          [1, 0],
+        ],
+      ],
+    ]),
+    lineString([
+      [1, 1],
+      [1, 3],
+    ]),
+    { tolerance: 0.001 }
+  );
+  t.equal(
+    adjPart.features.length,
+    2,
+    "142-1 adjacent polygons partial overlap tol=0.001 emits 2 segments"
+  );
+  t.deepEqual(
+    adjPart.features.map((f) => f.geometry.coordinates),
+    [
+      [
+        [1, 1],
+        [1, 2],
+      ],
+      [
+        [1, 1],
+        [1, 2],
+      ],
+    ],
+    "142-1 adjacent polygons partial overlap has no 180-deg fold"
+  );
+
+  // Shared-start 45N collinear overlap hitting 138-2 mInS fallback + equal
+  const shared45 = lineOverlap(
+    multiLineString([
+      [
+        [0, 45],
+        [0.1, 45],
+      ],
+      [
+        [0, 45],
+        [0.2, 45],
+      ],
+    ]),
+    lineString([
+      [0, 45],
+      [0.2, 45],
+    ]),
+    { tolerance: 0.001 }
+  );
+  t.equal(
+    shared45.features.length,
+    2,
+    "142-1 shared-start 45N collinear tol=0.001 emits 2 segments"
+  );
+  t.true(
+    shared45.features.every((f) => f.geometry.coordinates.length === 2),
+    "142-1 shared-start 45N collinear has no 180-deg fold"
+  );
+
+  // Repeated exact segment in line2 at tol = 0.001 km
+  const repeated = lineOverlap(
+    lineString([
+      [0, 0],
+      [1, 0],
+    ]),
+    multiLineString([
+      [
+        [0, 0],
+        [1, 0],
+      ],
+      [
+        [0, 0],
+        [1, 0],
+      ],
+    ]),
+    { tolerance: 0.001 }
+  );
+  t.equal(
+    repeated.features.length,
+    2,
+    "142-1 repeated exact segment tol=0.001 emits 2 segments"
+  );
+  t.true(
+    repeated.features.every((f) => f.geometry.coordinates.length === 2),
+    "142-1 repeated exact segment has no 180-deg fold"
+  );
+
+  // Mixed live overlap + non-live piece (and reverse order) also reject hairpins
+  const mixedLiveFirst = lineOverlap(
+    multiLineString([
+      [
+        [0, 0],
+        [0.4, 0],
+      ],
+      [
+        [0, 0],
+        [1, 0],
+      ],
+    ]),
+    lineString([
+      [0, 0],
+      [1, 0],
+    ]),
+    { tolerance: 0.001 }
+  );
+  t.equal(
+    mixedLiveFirst.features.length,
+    2,
+    "142-1 live overlap + non-live equal piece stays separate"
+  );
+  t.true(
+    mixedLiveFirst.features.every((f) => f.geometry.coordinates.length === 2),
+    "142-1 live overlap + non-live equal piece has no 180-deg fold"
+  );
+
+  const mixedNonLiveFirst = lineOverlap(
+    multiLineString([
+      [
+        [-0.5, 0],
+        [0.5, 0],
+      ],
+      [
+        [0, 0],
+        [0.4, 0],
+      ],
+    ]),
+    lineString([
+      [0, 0],
+      [1, 0],
+    ]),
+    { tolerance: 0.001 }
+  );
+  t.equal(
+    mixedNonLiveFirst.features.length,
+    2,
+    "142-1 non-live partial + live piece stays separate"
+  );
+  t.true(
+    mixedNonLiveFirst.features.every(
+      (f) => f.geometry.coordinates.length === 2
+    ),
+    "142-1 non-live partial + live piece has no 180-deg fold"
+  );
+
+  t.end();
+});
