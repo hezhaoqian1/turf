@@ -894,3 +894,184 @@ test("isobands -- interior upperBand, 1-ULP edge cancellations, and pinch vertic
   );
   t.end();
 });
+
+test("isobands -- hole/outer area inversions, multi-visit pinch stack, and narrow large-grid bands", (t) => {
+  const trapArea = (ring: Position[]) => {
+    const x0 = ring[0][0];
+    let [sum, comp] = [0, 0];
+    for (let i = 0; i < ring.length - 1; i++) {
+      const term =
+        (ring[i][0] - x0 + (ring[i + 1][0] - x0)) *
+        (ring[i + 1][1] - ring[i][1]);
+      const next = sum + term;
+      comp +=
+        Math.abs(sum) >= Math.abs(term) ? sum - next + term : term - next + sum;
+      sum = next;
+    }
+    return 0.5 * (sum + comp);
+  };
+  const mpTrapArea = (mp: Position[][][]) =>
+    mp.reduce((a, p) => a + p.reduce((b, r) => b + trapArea(r), 0), 0);
+  const rot90 = (m: number[][]) =>
+    m[0].map((_, x) => m.map((row) => row[x]).reverse());
+  const isSimple = (ring: Position[]) => {
+    const seen = new Set<string>();
+    for (let i = 0; i < ring.length - 1; i++) {
+      const k = `${ring[i][0]},${ring[i][1]}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+    }
+    return true;
+  };
+
+  // ISOB-1: GDAL Float32 NoData & antimeridian outer/hole area inversion
+  for (const [label, grid, breaks, bi] of [
+    [
+      "GDAL +3.4e38",
+      makePointGrid([
+        [1, 2, 1],
+        [3, 3.4028235e38, 1],
+        [2, 1, 8],
+      ]),
+      [0, 2, 5, 8],
+      2,
+    ],
+    [
+      "GDAL -3.4e38 3*0.1",
+      makePointGrid([
+        [9, 8, 9],
+        [7, -3.4028235e38, 9],
+        [8, 9, 0.3],
+      ]),
+      [3 * 0.1, 5, 8],
+      0,
+    ],
+    [
+      "antimeridian [179,180,-179]",
+      makePointGrid(
+        [
+          [1, 2, 1],
+          [3, 3.4028235e38, 1],
+          [2, 1, 8],
+        ],
+        [179, 180, -179],
+        [0, 1, 2]
+      ),
+      [0, 2, 5, 8],
+      2,
+    ],
+  ] as const) {
+    const mp = isobands(grid, [...breaks]).features[bi].geometry.coordinates;
+    t.ok(
+      mp.length === 1 &&
+        mp[0].length === 2 &&
+        trapArea(mp[0][0]) > 0 &&
+        trapArea(mp[0][1]) < 0 &&
+        Math.abs(mpTrapArea(mp)) < 1e-12,
+      `ISOB-1 ${label} groups CW hole inside CCW outer without inflating area`
+    );
+  }
+
+  // ISOB-1: 100x100 rings straddling y=90 (asymmetric hole & 5-level bullseye)
+  const polarHole = Array.from({ length: 100 }, (_, y) =>
+    Array.from({ length: 100 }, (_, x) =>
+      x >= 45 && x <= 55 && y >= 84 && y <= 94
+        ? 9
+        : x >= 42 && x <= 58 && y >= 82 && y <= 98
+          ? 5
+          : 1
+    )
+  );
+  const phRes = isobands(makePointGrid(polarHole), [0, 3, 7, 10]);
+  const phBand = phRes.features[1].geometry.coordinates;
+  t.ok(
+    phBand.length === 1 &&
+      phBand[0].length === 2 &&
+      trapArea(phBand[0][0]) > 0 &&
+      trapArea(phBand[0][1]) < 0,
+    "ISOB-1 100x100 y=82..98 straddling y=90 keeps CW hole inside CCW outer"
+  );
+
+  const bull90 = Array.from({ length: 100 }, (_, y) =>
+    Array.from({ length: 100 }, (_, x) => {
+      const d = Math.max(Math.abs(x - 50), Math.abs(y - 90));
+      return d <= 1 || (d > 3 && d <= 5) || (d > 7 && d <= 9) ? 5 : 1;
+    })
+  );
+  const b90 = isobands(makePointGrid(bull90), [0, 3, 7]).features[1].geometry
+    .coordinates;
+  t.deepEqual(
+    b90.map((p) => p.length).sort((a, b) => b - a),
+    [2, 2, 1],
+    "ISOB-1 100x100 5-level bullseye straddling y=90 preserves nested hole ownership"
+  );
+  t.ok(
+    b90.every(
+      (p) => trapArea(p[0]) > 0 && p.slice(1).every((h) => trapArea(h) < 0)
+    ),
+    "ISOB-1 5-level bullseye straddling y=90 keeps valid CCW/CW winding"
+  );
+
+  // ISOB-2: 2-step zero-area spike preceding crossing loop across all 4 rotations
+  for (const [label, big] of [
+    ["GDAL 3.4e38", 3.4028235e38],
+    ["Infinity", Infinity],
+    ["1e17", 1e17],
+  ] as const) {
+    let cur = [
+      [big, 0, big],
+      [1, 2, 5],
+      [8, big, big],
+    ];
+    for (let r = 0; r < 4; r++) {
+      const b25 = isobands(makePointGrid(cur), [0, 2, 5, 8]).features[1]
+        .geometry.coordinates;
+      t.ok(
+        b25.length === 3 &&
+          b25.every(
+            (p) =>
+              p.length === 1 &&
+              p[0].length === 4 &&
+              trapArea(p[0]) > 0 &&
+              isSimple(p[0])
+          ),
+        `ISOB-2 ${label} rot ${r * 90}deg emits 3 simple CCW triangles`
+      );
+      cur = rot90(cur);
+    }
+  }
+
+  // ISOB-3: narrow meandering sine and straight diagonal bands on large grids
+  for (const [n, w] of [
+    [50, 1.5e-10],
+    [100, 4e-9],
+    [200, 1.3e-7],
+  ] as const) {
+    const sine = Array.from({ length: n }, (_, y) =>
+      Array.from({ length: n }, (_, x) => y - 0.3 * n * Math.sin(x * 0.4))
+    );
+    const mp = isobands(makePointGrid(sine), [n / 2, n / 2 + w]).features[0]
+      .geometry.coordinates;
+    const exp = (n - 1) * w;
+    t.ok(
+      mp.length === 1 && Math.abs(mpTrapArea(mp) - exp) / exp < 1e-3,
+      `ISOB-3 sine ${n}x${n} w=${w} retains narrow band with accurate area`
+    );
+  }
+  for (const [n, w] of [
+    [50, 1e-10],
+    [100, 1e-9],
+  ] as const) {
+    const diag = Array.from({ length: n }, (_, y) =>
+      Array.from({ length: n }, (_, x) => x + y)
+    );
+    const mp = isobands(makePointGrid(diag), [n - 1, n - 1 + w]).features[0]
+      .geometry.coordinates;
+    const exp = (n - 1) * w - 0.5 * w * w;
+    t.ok(
+      mp.length === 1 && Math.abs(mpTrapArea(mp) - exp) / exp < 1e-3,
+      `ISOB-3 diag ${n}x${n} w=${w} retains narrow diagonal band with accurate area`
+    );
+  }
+  t.end();
+});

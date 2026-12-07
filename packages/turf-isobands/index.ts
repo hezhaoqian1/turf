@@ -614,38 +614,46 @@ function orderByArea(ringsCoords: Position[][]): Position[][] {
  */
 function groupNestedRings(orderedLinearRings: Position[][]): Position[][][] {
   // create a list of the (coordinates of) LinearRings
-  const lrList = orderedLinearRings.map((lr) => {
-    return { lrCoordinates: lr, grouped: false };
-  });
+  const lrList = orderedLinearRings.map((lr) => ({
+    lrCoordinates: lr,
+    area2: ringArea2(lr),
+    grouped: false,
+  }));
+  const holeIdx = lrList
+    .map((_, i) => i)
+    .filter((i) => lrList[i].area2 <= 0)
+    .sort((a, b) => Math.abs(lrList[b].area2) - Math.abs(lrList[a].area2));
   const groupedLinearRingsCoords: Position[][][] = [];
 
-  while (!allGrouped(lrList)) {
+  for (let pass = 0; pass < 2 && !allGrouped(lrList); pass++) {
     for (let i = 0; i < lrList.length; i++) {
-      if (!lrList[i].grouped) {
-        // create new group starting with the larger not already grouped ring
-        const group: Position[][] = [];
-        group.push(lrList[i].lrCoordinates);
-        lrList[i].grouped = true;
-        const outerMostPoly = polygon([lrList[i].lrCoordinates]);
-        // group all the rings contained by the outermost ring
-        OUTER: for (let j = i + 1; j < lrList.length; j++) {
-          if (!lrList[j].grouped && ringArea2(lrList[j].lrCoordinates) <= 0) {
-            const lrPoly = polygon([lrList[j].lrCoordinates]);
-            if (isInside(lrPoly, outerMostPoly)) {
-              // we cannot group any linear rings that are contained in hole rings for this group
-              for (let k = 1; k < group.length; k++) {
-                if (isInside(lrPoly, polygon([group[k]]))) {
-                  continue OUTER;
-                }
-              }
-              group.push(lrList[j].lrCoordinates);
-              lrList[j].grouped = true;
+      const outer = lrList[i];
+      if (outer.grouped || (pass === 0 && outer.area2 <= 0)) continue;
+      // create new group starting with the larger not already grouped ring
+      const outerMostPoly = polygon([outer.lrCoordinates]);
+      const accepted: number[] = [];
+      outer.grouped = true;
+      // group all the rings contained by the outermost ring
+      OUTER: for (const j of pass === 0 ? holeIdx : []) {
+        const cand = lrList[j];
+        if (!cand.grouped && -cand.area2 <= outer.area2 * (1 + 1e-12)) {
+          const lrPoly = polygon([cand.lrCoordinates]);
+          if (isInside(lrPoly, outerMostPoly)) {
+            // we cannot group any linear rings that are contained in hole rings for this group
+            for (const k of accepted) {
+              if (isInside(lrPoly, polygon([lrList[k].lrCoordinates])))
+                continue OUTER;
             }
+            accepted.push(j);
+            cand.grouped = true;
           }
         }
-        // insert the new group
-        groupedLinearRingsCoords.push(group);
       }
+      accepted.sort((a, b) => a - b);
+      groupedLinearRingsCoords.push([
+        outer.lrCoordinates,
+        ...accepted.map((j) => lrList[j].lrCoordinates),
+      ]);
     }
   }
   return groupedLinearRingsCoords;
@@ -757,25 +765,31 @@ function pickSegment(segs: Position[][], c: Position[], end: boolean): number {
 function splitPinchedRing(ring: Position[], dropZero = false): Position[][] {
   const out: Position[][] = [];
   const stack: Position[] = [];
-  const seen = new Map<string, number>();
+  const seen = new Map<string, number[]>();
   const emit = (r: Position[], a: number) =>
     out.push(...(a < 0 && !dropZero ? splitPinchedRing(r, true) : [r]));
   for (let i = 0; i < ring.length - 1; i++) {
     const p = ring[i];
     const k = `${p[0]},${p[1]}`;
-    const prev = seen.get(k);
+    const prev = seen.get(k)?.at(-1);
     if (prev !== undefined && stack.length - prev >= (dropZero ? 2 : 3)) {
       const sub = [...stack.slice(prev), p];
       const a = ringArea2(sub);
       if (a || (dropZero && sub.some((q) => q[0] !== p[0] || q[1] !== p[1]))) {
         if (a) emit(sub, a);
-        for (let j = prev + 1; j < stack.length; j++)
-          seen.delete(`${stack[j][0]},${stack[j][1]}`);
+        for (let j = prev + 1; j < stack.length; j++) {
+          const jk = `${stack[j][0]},${stack[j][1]}`;
+          const js = seen.get(jk);
+          if (js && js.length > 1) js.pop();
+          else seen.delete(jk);
+        }
         stack.length = prev + 1;
         continue;
       }
     }
-    seen.set(k, stack.length);
+    const ks = seen.get(k);
+    if (ks) ks.push(stack.length);
+    else seen.set(k, [stack.length]);
     stack.push(p);
   }
   stack.push(ring[ring.length - 1]);
@@ -793,15 +807,18 @@ function splitPinchedRing(ring: Position[], dropZero = false): Position[][] {
 
 // Twice the planar signed shoelace area of a closed ring (positive = CCW; 0 under roundoff)
 function ringArea2(ring: Position[]): number {
-  const [x0, y0] = ring[0];
-  let [sum, err] = [0, 0];
+  const x0 = ring[0][0];
+  let [sum, comp, err] = [0, 0, 0];
   for (let i = 0; i < ring.length - 1; i++) {
-    const p = (ring[i][0] - x0) * (ring[i + 1][1] - y0);
-    const q = (ring[i + 1][0] - x0) * (ring[i][1] - y0);
-    sum += p - q;
-    err += Math.abs(p) + Math.abs(q);
+    const term =
+      (ring[i][0] - x0 + (ring[i + 1][0] - x0)) * (ring[i + 1][1] - ring[i][1]);
+    const t = sum + term;
+    comp += Math.abs(sum) >= Math.abs(term) ? sum - t + term : term - t + sum;
+    sum = t;
+    err += Math.abs(term);
   }
-  return Math.abs(sum) <= err * ring.length * Number.EPSILON ? 0 : sum;
+  const s = sum + comp;
+  return Math.abs(s) <= err * 8 * Number.EPSILON ? 0 : s;
 }
 
 // True when the grid lies inside [lowerBand, upperBand), handling 1-ULP collapsed segments
