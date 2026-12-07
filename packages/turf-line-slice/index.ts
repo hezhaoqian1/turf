@@ -125,7 +125,8 @@ function resolveEndpoint(v: SnapVertex, coords: Position[]): Position {
     const delta = mid - pos[0];
     if (Math.abs(delta) > 180) {
       const c = pos[0] + Math.round(delta / 360) * 360;
-      if (Number.isFinite(c) && Math.abs(c - mid) <= Math.abs(half) + 1e-9)
+      const lonTol = 1e-9 / Math.max(Math.cos(toRad(pos[1])), 1e-8);
+      if (Number.isFinite(c) && Math.abs(c - mid) <= Math.abs(half) + lonTol)
         pos[0] = c;
     }
   }

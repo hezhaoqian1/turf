@@ -235,6 +235,39 @@ test("turf-line-slice -- antimeridian unwrapped and wrapped branches", (t) => {
     .coordinates;
   t.ok(Math.abs(tpCoords[0][0] - 170) < 1e-9);
   t.ok(Math.abs(tpCoords[1][0] - 350) < 1e-9, "trans-polar stays unwrapped");
+
+  for (const s of [1, -1]) {
+    const p1 = lineSlice(
+      [57, s * 0.1],
+      [147.1, s * 30],
+      lineString([
+        [57, s * 0.1],
+        [237, s * 0.1],
+      ])
+    ).geometry.coordinates;
+    t.ok(Math.abs(p1[1][0] - 237) < 1e-6, `near-pole s=${s} no 360 jump (1)`);
+
+    const p2 = lineSlice(
+      [100.0001, s * 45],
+      [192, s * 40],
+      lineString([
+        [10, s * 45],
+        [190, s * 45],
+        [195, s * 30],
+      ])
+    ).geometry.coordinates;
+    t.ok(Math.abs(p2[0][0] - 190) < 1e-6, `near-pole s=${s} no 360 jump (2)`);
+
+    const p3 = lineSlice(
+      [176, s * 0.0573],
+      [266.00000001, s],
+      lineString([
+        [176, s * 0.0573],
+        [356, s * 0.0573],
+      ])
+    ).geometry.coordinates;
+    t.ok(Math.abs(p3[1][0] - 356) < 1e-2, `near-pole s=${s} asin-floor unwrap`);
+  }
   t.end();
 });
 
@@ -270,6 +303,15 @@ test("turf-line-slice -- antipodal segments do not wrap-tear", (t) => {
     [91, 0],
     [89, 0],
   ]);
+  for (const s of [1, -1]) {
+    t.deepEqual(
+      lineSlice([-89, s * 90], [-91, s * 90], antiPos).geometry.coordinates,
+      [
+        [-89, s * 90],
+        [-91, s * 90],
+      ]
+    );
+  }
   t.end();
 });
 
