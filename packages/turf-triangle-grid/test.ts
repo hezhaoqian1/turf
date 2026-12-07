@@ -555,10 +555,11 @@ test("mask validation, bare geometries, Feature(null), holes, and antimeridian s
         ],
       ],
     };
-    t.throws(
-      () => triangleGrid([0, 0, 5, 5], 1, { units: "degrees", mask: hugeMask }),
-      /too large for mask alignment/,
-      `huge mask longitude ${x} throws instead of looping`
+    t.equal(
+      triangleGrid([0, 0, 5, 5], 1, { units: "degrees", mask: hugeMask })
+        .features.length,
+      0,
+      `huge disjoint mask longitude ${x} returns empty with k = 0`
     );
   }
   t.end();
@@ -737,23 +738,250 @@ test("mask alignment covers overshooting last column across +/-180", (t) => {
     /Polygon or MultiPolygon/,
     "invalid mask still throws on empty polar strip"
   );
-  t.throws(
-    () =>
-      triangleGrid([0, 0, 5, 5], 1, {
-        units: "degrees",
-        mask: rect(1e16, 0, 1e16 + 10, 4),
-      }),
-    /too large for mask alignment/,
-    "mask longitude with unsafe k*360 throws"
+  t.equal(
+    triangleGrid([0, 0, 5, 5], 1, {
+      units: "degrees",
+      mask: rect(1e16, 0, 1e16 + 10, 4),
+    }).features.length,
+    0,
+    "non-geographic disjoint mask longitude returns empty with k = 0"
   );
-  t.throws(
-    () =>
-      triangleGrid([0, -89.99, 1, 0], 2, {
-        units: "degrees",
-        mask: rect(0.2, -10, 0.8, -1),
-      }),
-    /too large for mask alignment/,
-    "near-pole huge cellWidth respects 16-wrap mask alignment cap"
+  const nearPoleMasked = triangleGrid([0, -89.99, 1, 0], 2, {
+    units: "degrees",
+    mask: rect(0.2, -10, 0.8, -1),
+  });
+  t.ok(
+    nearPoleMasked.features.length > 0,
+    "near-pole huge cellWidth masks with k = 0 without throwing"
+  );
+  t.ok(
+    nearPoleMasked.features.every((f) => {
+      const ys = f.geometry.coordinates[0].map(([, y]) => y);
+      return Math.max(...ys) > -10 && Math.min(...ys) < -1;
+    }),
+    "near-pole k = 0 masked triangles overlap mask latitude band"
+  );
+  t.end();
+});
+
+test("geo gate, yDist >= 360 guard, hole/edge ghost removal, and position non-aliasing", (t) => {
+  const rectRing = (x0: number, y0: number, x1: number, y1: number) => [
+    [x0, y0],
+    [x1, y0],
+    [x1, y1],
+    [x0, y1],
+    [x0, y0],
+  ];
+  const rect = (x0: number, y0: number, x1: number, y1: number): Polygon => ({
+    type: "Polygon",
+    coordinates: [rectRing(x0, y0, x1, y1)],
+  });
+
+  // 1. Non-geographic UTM / local planar / disjoint wrap / near-pole (k = 0)
+  const utmLarge = triangleGrid([500000, 4000000, 600000, 4100000], 10000, {
+    units: "degrees",
+    mask: rect(510000, 4010000, 550000, 4050000),
+  });
+  t.ok(utmLarge.features.length > 0, "large UTM masked grid succeeds");
+  t.ok(
+    utmLarge.features.every((f) => {
+      const xs = f.geometry.coordinates[0].map(([x]) => x);
+      const ys = f.geometry.coordinates[0].map(([, y]) => y);
+      return (
+        Math.max(...xs) > 510000 &&
+        Math.min(...xs) < 550000 &&
+        Math.max(...ys) > 4010000 &&
+        Math.min(...ys) < 4050000
+      );
+    }),
+    "large UTM triangles stay strictly overlapping unshifted mask"
+  );
+
+  const utm1km = triangleGrid([500000, 4000000, 501000, 4001000], 100, {
+    units: "degrees",
+    mask: rect(500010, 4000010, 500090, 4000090),
+  });
+  t.ok(
+    utm1km.features.length > 0 &&
+      utm1km.features.every((f) =>
+        f.geometry.coordinates[0].every(([x]) => x < 500300)
+      ),
+    "1 km UTM grid emits no +/-360/+720 ghost triangles"
+  );
+
+  t.equal(
+    triangleGrid([500040, 0, 500050, 10], 1, {
+      units: "degrees",
+      mask: rect(0, 0, 10, 10),
+    }).features.length,
+    0,
+    "disjoint geo mask does not wrap into distant bbox"
+  );
+
+  const localPlanar = triangleGrid([0, 0, 500, 500], 50, {
+    units: "degrees",
+    mask: rect(10, 210, 40, 240),
+  });
+  t.equal(
+    localPlanar.features.length,
+    2,
+    "local planar [0,0,500,500] emits only the 2 unshifted triangles (no +360 ghosts)"
+  );
+
+  t.equal(
+    triangleGrid([0, 0, 5, 5], 1, {
+      units: "degrees",
+      mask: rect(360e14, 0, 360e14 + 5, 5),
+    }).features.length,
+    0,
+    "non-safe k*360 mask returns empty instead of throwing"
+  );
+
+  t.ok(
+    triangleGrid([0, -89.999999, 10, 0], 1, {
+      units: "degrees",
+      mask: rect(1, -10, 5, -1),
+    }).features.length > 0,
+    "near-pole [0,-89.999999,10,0] masked grid succeeds with k = 0"
+  );
+
+  // 2. yDist >= 360 guard
+  const utm360 = triangleGrid([500000, 4000000, 500360, 4000360], 60, {
+    units: "degrees",
+  });
+  t.ok(
+    utm360.features.length > 0,
+    "360-deg height span does not wrap yDist modulo 360 to 0"
+  );
+  const planarRows = new Set(
+    triangleGrid([0, 0, 500, 500], 100, { units: "degrees" }).features.map(
+      (f) => Math.min(...f.geometry.coordinates[0].map(([, y]) => y))
+    )
+  );
+  t.equal(
+    planarRows.size,
+    6,
+    "[0,0,500,500] @ 100 deg yields 6 rows without modulo-360 wrap"
+  );
+
+  // 3. Exact hole & edge ghost elimination
+  const hole01: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      rectRing(0, 0, 1, 1),
+      [...rectRing(0.2, 0.2, 0.3, 0.3)].reverse(),
+    ],
+  };
+  t.equal(
+    triangleGrid([0, 0, 1, 1], 0.1, { units: "degrees", mask: hole01 }).features
+      .length,
+    198,
+    "0.1 deg grid with exact [0.2,0.3]^2 hole emits exact 198 triangles"
+  );
+
+  const amHole1: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      rectRing(175, 0, 185, 6),
+      [...rectRing(177, 1, 183, 4)].reverse(),
+    ],
+  };
+  t.equal(
+    triangleGrid([175, 0, -175, 6], 1, { units: "degrees", mask: amHole1 })
+      .features.length,
+    84,
+    "1 deg AM holed mask emits exact 84 triangles (0 hole/edge ghosts)"
+  );
+
+  const amSplit02: MultiPolygon = {
+    type: "MultiPolygon",
+    coordinates: [
+      [
+        [
+          [179.5, 0],
+          [180, 0],
+          [180, 0.4],
+          [179.9, 0.4],
+          [179.9, 0.6],
+          [180, 0.6],
+          [180, 1],
+          [179.5, 1],
+          [179.5, 0],
+        ],
+      ],
+      [
+        [
+          [-180, 0],
+          [-179.5, 0],
+          [-179.5, 1],
+          [-180, 1],
+          [-180, 0.6],
+          [-179.9, 0.6],
+          [-179.9, 0.4],
+          [-180, 0.4],
+          [-180, 0],
+        ],
+      ],
+    ],
+  };
+  t.equal(
+    triangleGrid([179.5, 0, -179.5, 1], 0.2, {
+      units: "degrees",
+      mask: amSplit02,
+    }).features.length,
+    48,
+    "0.2 deg AM-split hole [179.9,0.4,180.1,0.6] emits exact 48 triangles"
+  );
+
+  // Reverse-wound rings and genuine slivers (>= 1e-6 area fraction)
+  const revMask: Polygon = {
+    type: "Polygon",
+    coordinates: [
+      [...rectRing(0, 0, 1, 1)].reverse(),
+      rectRing(0.2, 0.2, 0.3, 0.3),
+    ],
+  };
+  t.equal(
+    triangleGrid([0, 0, 1, 1], 0.1, { units: "degrees", mask: revMask })
+      .features.length,
+    198,
+    "reverse-wound outer/hole rings match standard winding"
+  );
+
+  t.equal(
+    triangleGrid([0, 0, 1, 1], 1, {
+      units: "degrees",
+      mask: rect(0.01, 0.01, 0.011, 0.011),
+    }).features.length,
+    1,
+    "genuine 1e-6 sliver overlap is retained"
+  );
+
+  // 3-level nested island MultiPolygon
+  const nested: MultiPolygon = {
+    type: "MultiPolygon",
+    coordinates: [
+      [rectRing(0, 0, 8, 8), [...rectRing(1, 1, 7, 7)].reverse()],
+      [rectRing(2, 2, 6, 6), [...rectRing(3, 3, 5, 5)].reverse()],
+      [rectRing(3, 3, 4, 4)],
+    ],
+  };
+  // Cells: (64 - 36) + (16 - 4) + 1 = 41 cells -> 82 triangles
+  t.equal(
+    triangleGrid([0, 0, 8, 8], 1, { units: "degrees", mask: nested }).features
+      .length,
+    82,
+    "3-level nested island MultiPolygon emits exact 82 triangles"
+  );
+
+  // Non-aliased vertex position arrays
+  const simple = triangleGrid([0, 0, 1, 1], 1, { units: "degrees" });
+  const r0 = simple.features[0].geometry.coordinates[0];
+  t.notEqual(r0[0], r0[3], "closing vertex is not aliased to opening vertex");
+  t.notEqual(
+    r0[1],
+    simple.features[1].geometry.coordinates[0][0],
+    "adjacent triangles do not alias vertex arrays"
   );
   t.end();
 });
