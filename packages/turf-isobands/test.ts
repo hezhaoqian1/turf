@@ -637,3 +637,260 @@ test("isobands -- 1-ULP IEEE-754 decimal breaks and collinear +-Infinity rings",
   );
   t.end();
 });
+
+test("isobands -- interior upperBand, 1-ULP edge cancellations, and pinch vertices", (t) => {
+  // 144-1: zero-area interior rings at upperBand or 1-ULP decimal breaks
+  const intPeak = isobands(
+    makePointGrid([
+      [1, 1, 1],
+      [1, 5, 1],
+      [1, 1, 1],
+    ]),
+    [0, 5, 10]
+  );
+  t.ok(
+    Math.abs(multiPolyArea(intPeak.features[0].geometry.coordinates) - 4) <
+      1e-9,
+    "interior upperBand point fills full 3x3 grid"
+  );
+  t.equal(
+    intPeak.features[1].geometry.coordinates.length,
+    0,
+    "empty band above interior upperBand point drops zero-area ring"
+  );
+
+  const dem5 = isobands(
+    makePointGrid([
+      [20, 30, 40, 30, 20],
+      [30, 60, 80, 60, 30],
+      [40, 80, 100, 80, 40],
+      [30, 60, 80, 60, 30],
+      [20, 30, 40, 30, 20],
+    ]),
+    [0, 100, 200]
+  );
+  t.ok(
+    Math.abs(multiPolyArea(dem5.features[0].geometry.coordinates) - 16) < 1e-9,
+    "5x5 DEM with interior peak equal to upperBand fills full grid"
+  );
+
+  const intRidge = isobands(
+    makePointGrid([
+      [1, 1, 1, 1],
+      [1, 1, 5, 1],
+      [1, 1, 5, 1],
+      [1, 1, 1, 1],
+    ]),
+    [0, 5, 10]
+  );
+  t.ok(
+    Math.abs(multiPolyArea(intRidge.features[0].geometry.coordinates) - 9) <
+      1e-9,
+    "4x4 interior 1D upperBand ridge fills full grid"
+  );
+
+  const decInt = isobands(
+    makePointGrid([
+      [0.5, 0.5, 0.5],
+      [0.5, 0.3 - 0.2, 0.5],
+      [0.5, 0.5, 0.5],
+    ]),
+    [0.1, 1.0]
+  );
+  t.ok(
+    Math.abs(multiPolyArea(decInt.features[0].geometry.coordinates) - 4) < 1e-9,
+    "3x3 interior 0.3-0.2 fills full grid"
+  );
+
+  const g6 = Array.from({ length: 6 }, () => Array(6).fill(0.5));
+  g6[4][4] = 0.3;
+  const g6Res = isobands(makePointGrid(g6), [0, 3 * 0.1, 0.7, 1.0]);
+  t.equal(
+    g6Res.features[0].geometry.coordinates.length,
+    0,
+    "6x6 interior 0.3 band 0 is empty"
+  );
+  t.ok(
+    Math.abs(multiPolyArea(g6Res.features[1].geometry.coordinates) - 25) < 1e-9,
+    "6x6 interior 0.3 vs 3*0.1 fills full grid"
+  );
+
+  const holePlusPoint = isobands(
+    makePointGrid([
+      [1, 1, 1, 1, 1],
+      [1, 7, 1, 1, 1],
+      [1, 1, 1, 5, 1],
+      [1, 1, 1, 1, 1],
+    ]),
+    [0, 5, 10]
+  );
+  t.ok(
+    ringSignedArea(holePlusPoint.features[0].geometry.coordinates[0][0]) > 0 &&
+      Math.abs(
+        multiPolyArea(holePlusPoint.features[0].geometry.coordinates) +
+          multiPolyArea(holePlusPoint.features[1].geometry.coordinates) -
+          12
+      ) < 1e-9,
+    "real CW hole plus interior upperBand point preserves partition area"
+  );
+
+  // 144-2: same-threshold self-cancelling segments on all 4 boundary edges & interior ridge
+  const edgeCases: [string, number[][], number[], number, number][] = [
+    [
+      "bottom edge 0.3-0.2",
+      [
+        [0.5, 0.3 - 0.2, 0.5],
+        [0.5, 0.5, 0.5],
+      ],
+      [0.1, 1.0],
+      0,
+      2,
+    ],
+    [
+      "top edge 0.3 vs 3*0.1",
+      [
+        [0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+        [0.5, 0.5, 0.5, 0.5, 0.3, 0.5],
+      ],
+      [0, 3 * 0.1, 0.7, 1.0],
+      1,
+      5,
+    ],
+    [
+      "left edge 0.3-0.2",
+      [
+        [0.5, 0.5],
+        [0.3 - 0.2, 0.5],
+        [0.5, 0.5],
+      ],
+      [0.1, 1.0],
+      0,
+      2,
+    ],
+    [
+      "right edge 0.3 vs 3*0.1",
+      [
+        [0.5, 0.5],
+        [0.5, 0.5],
+        [0.5, 0.5],
+        [0.5, 0.5],
+        [0.5, 0.3],
+        [0.5, 0.5],
+      ],
+      [0, 3 * 0.1, 0.7, 1.0],
+      1,
+      5,
+    ],
+    [
+      "bottom edge 0.3-0.1-0.2",
+      [
+        [1.2, 0.3 - 0.1 - 0.2, 1.2],
+        [1.2, 1.2, 1.2],
+      ],
+      [0, 5],
+      0,
+      2,
+    ],
+    [
+      "bottom edge 0.1+0.2 vs 0.3",
+      [
+        [0.1, 0.1, 0.1, 0.1, 0.1 + 0.2, 0.1],
+        [0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      ],
+      [0, 0.3, 1.0],
+      0,
+      5,
+    ],
+    [
+      "4x3 interior ridge 0.3-0.2",
+      [
+        [0.5, 0.5, 0.5, 0.5],
+        [0.5, 0.3 - 0.2, 0.3 - 0.2, 0.5],
+        [0.5, 0.5, 0.5, 0.5],
+      ],
+      [0.1, 1.0],
+      0,
+      6,
+    ],
+  ];
+  for (const [label, rows, breaks, band, expArea] of edgeCases) {
+    const res = isobands(makePointGrid(rows), breaks);
+    t.ok(
+      Math.abs(
+        multiPolyArea(res.features[band].geometry.coordinates) - expArea
+      ) < 1e-9,
+      `1-ULP cancellation (${label}) fills full grid`
+    );
+  }
+
+  // 144-3: pinch vertex winding, hole retention, spike stripping, and GDAL Float32 NoData
+  const rot90 = (m: number[][]) =>
+    m[0].map((_, x) => m.map((row) => row[x]).reverse());
+  for (const [label, nd] of [
+    ["-Infinity", -Infinity],
+    ["GDAL -3.4028235e38", -3.4028235e38],
+  ] as const) {
+    let cur = [
+      [2, 5, 2, 0, nd],
+      [1, 0, 10, 5, 5],
+      [5, 3, 1, nd, 1],
+    ];
+    for (let r = 0; r < 4; r++) {
+      const b25 = isobands(makePointGrid(cur), [0, 2, 5, 8]).features[1]
+        .geometry.coordinates;
+      const areas = b25.map((p) => p.map(ringSignedArea));
+      t.ok(
+        areas.every((ra) => ra[0] > 0 && ra.slice(1).every((a) => a <= 0)) &&
+          areas.some((ra) => ra.slice(1).some((a) => a < -0.8)) &&
+          Math.abs(multiPolyArea(b25) - 3.74125) < 1e-6,
+        `pinch vertex ${label} rot ${r * 90}deg keeps CCW outer + CW hole`
+      );
+      cur = rot90(cur);
+    }
+  }
+
+  const spikedHole = isobands(
+    makePointGrid([
+      [5, -Infinity, 0, -Infinity, 1],
+      [0, 5, 10, 2, 1],
+      [0, -Infinity, 2, 3, 2],
+    ]),
+    [0, 2, 5, 8]
+  ).features[1].geometry.coordinates;
+  t.ok(
+    spikedHole.every((p) => ringSignedArea(p[0]) >= 0) &&
+      spikedHole.some((p) => p.length > 1 && ringSignedArea(p[1]) < -0.9),
+    "zero-area spike on CW hole does not drop hole to CW exterior"
+  );
+
+  const gdalSliver = isobands(
+    makePointGrid([
+      [1, 2, 2, 5, 0, 5],
+      [
+        -3.4028235e38, 3.4028235e38, 2, 3.4028235e38, 3.4028235e38,
+        3.4028235e38,
+      ],
+    ]),
+    [0, 2, 5, 8]
+  ).features[2].geometry.coordinates;
+  t.equal(
+    gdalSliver.length,
+    0,
+    "GDAL Float32 NoData roundoff sliver emits no false full-grid border"
+  );
+
+  const adjTri = isobands(
+    makePointGrid([
+      [5, -0.6, -0.1, Infinity],
+      [8, Infinity, -2, Infinity],
+      [Infinity, 8.1, 0, -1.2],
+      [5.7, -Infinity, 4.1, Infinity],
+    ]),
+    [0, 2, 5, 8]
+  ).features[0].geometry.coordinates;
+  t.ok(
+    adjTri.every((p) => p.slice(1).every((h) => ringSignedArea(h) <= 0)),
+    "adjacent CCW triangle sharing boundary vertices is not grouped as hole"
+  );
+  t.end();
+});

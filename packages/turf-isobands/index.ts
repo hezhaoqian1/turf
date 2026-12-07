@@ -174,20 +174,22 @@ function createContourLines(
     const orderedRings = orderByArea(rings);
     const dx = matrix[0].length;
     const dy = matrix.length;
-    if (needsGridBorder(orderedRings)) {
-      orderedRings.unshift(createGridBorderRing(dx, dy));
+    let [maxAbs, maxSigned] = [0, 0];
+    for (const ring of orderedRings) {
+      const sum = ringArea2(ring);
+      const abs = Math.abs(sum);
+      if (abs > maxAbs || (abs === maxAbs && sum > maxSigned))
+        [maxAbs, maxSigned] = [abs, sum];
     }
-    const polygons = groupNestedRings(orderedRings);
-
-    // If we got no polygons, we can infer that the values are either all above, below, or between the thresholds.
-    // If everything is between, we need a polygon that covers the entire grid
+    if (maxSigned < 0) orderedRings.unshift(createGridBorderRing(dx, dy));
+    // Fall back to a full-grid border when only empty/zero-area rings exist and grid lies in band
     // see https://github.com/Turfjs/turf/issues/1797, https://github.com/Turfjs/turf/issues/2956
-    if (
-      polygons.length === 0 &&
-      isFullBand(matrix, lowerBand, upperBand, prevSegments!, segments)
-    ) {
-      polygons.push([createGridBorderRing(dx, dy)]);
-    }
+    const polygons =
+      maxAbs === 0
+        ? isFullBand(matrix, lowerBand, upperBand, prevSegments!, segments)
+          ? [[createGridBorderRing(dx, dy)]]
+          : []
+        : groupNestedRings(orderedRings);
 
     // this can add an entry where groupedRings is exactly an empty array
     contours.push({
@@ -409,39 +411,14 @@ function assembleRings(
     const contour: Position[] = [...segments.shift()!];
     contours.push(contour);
 
-    let found: boolean;
-    do {
-      found = false;
-      for (let i = 0; i < segments.length; i++) {
-        const segment = segments[i];
-        // add the segment's end point to the end of the contour
-        if (
-          segment[0][0] === contour[contour.length - 1][0] &&
-          segment[0][1] === contour[contour.length - 1][1]
-        ) {
-          found = true;
-          contour.push(segment[1]);
-          segments.splice(i, 1);
-          break;
-        }
-        // add the segment's start point to the start of the contour
-        if (
-          segment[1][0] === contour[0][0] &&
-          segment[1][1] === contour[0][1]
-        ) {
-          found = true;
-          contour.unshift(segment[0]);
-          segments.splice(i, 1);
-          break;
-        }
-
-        // note that because the segments are all guaranteed to be counterclockwise,
-        // we do not join segment start to end of the contour or segment end to the start of contour
-      }
-
-      // if we reach here with found === false, that means that no remaining segments can be
-      // added to our contour. We begin again creating the next indepdenent contour.
-    } while (found);
+    for (;;) {
+      const e = pickSegment(segments, contour, true);
+      const s = pickSegment(segments, contour, false);
+      if (e < 0 && s < 0) break;
+      if (e >= 0 && (s < 0 || e <= s))
+        contour.push(segments.splice(e, 1)[0][1]);
+      else contour.unshift(segments.splice(s, 1)[0][0]);
+    }
   }
 
   // Now we loop again, taking the contours and ensuring that all of them are closed rings.
@@ -537,16 +514,11 @@ function assembleRings(
     }
   }
 
-  // If we get *just* a corner we close it immediately with itself, which results in
-  // a 2 point 'ring', which has zero area. We omit these before returning.
-  for (let i = 0; i < result.length; i++) {
-    if (result[i].length < 4) {
-      result.splice(i, 1);
-      i--;
-    }
-  }
-
-  return result;
+  // Split pinched non-zero cycles and omit degenerate rings with < 4 positions
+  const rings: Position[][] = [];
+  for (const ring of result)
+    rings.push(...splitPinchedRing(ring).filter((r) => r.length >= 4));
+  return rings;
 }
 
 /**
@@ -657,7 +629,7 @@ function groupNestedRings(orderedLinearRings: Position[][]): Position[][][] {
         const outerMostPoly = polygon([lrList[i].lrCoordinates]);
         // group all the rings contained by the outermost ring
         OUTER: for (let j = i + 1; j < lrList.length; j++) {
-          if (!lrList[j].grouped) {
+          if (!lrList[j].grouped && ringArea2(lrList[j].lrCoordinates) <= 0) {
             const lrPoly = polygon([lrList[j].lrCoordinates]);
             if (isInside(lrPoly, outerMostPoly)) {
               // we cannot group any linear rings that are contained in hole rings for this group
@@ -751,25 +723,85 @@ function createGridBorderRing(dx: number, dy: number): Position[] {
   ];
 }
 
-// True when largest planar-area ring is clockwise (unclosed interior hole)
-function needsGridBorder(rings: Position[][]): boolean {
-  let maxAbs = 0;
-  let maxSigned = 0;
-  for (const ring of rings) {
-    const [x0, y0] = ring[0];
-    let sum = 0;
-    for (let i = 0; i < ring.length - 1; i++) {
-      sum +=
-        (ring[i][0] - x0) * (ring[i + 1][1] - y0) -
-        (ring[i + 1][0] - x0) * (ring[i][1] - y0);
-    }
-    const abs = Math.abs(sum);
-    if (abs > maxAbs || (abs === maxAbs && sum > maxSigned)) {
-      maxAbs = abs;
-      maxSigned = sum;
-    }
+// Pick next segment at contour end/start; take sharpest left turn at pinch vertices
+function pickSegment(segs: Position[][], c: Position[], end: boolean): number {
+  const pt = c[end ? c.length - 1 : 0];
+  const s = end ? -1 : 1;
+  let rx = 0,
+    ry = 0;
+  for (let k = end ? c.length - 2 : 1; k >= 0 && k < c.length; k += s) {
+    rx = s * (c[k][0] - pt[0]);
+    ry = s * (c[k][1] - pt[1]);
+    if (rx || ry) break;
   }
-  return maxSigned < 0;
+  const ref = rx || ry ? Math.atan2(ry, rx) : NaN;
+  let [first, best, nz, bestT] = [-1, -1, 0, -Infinity];
+  for (let i = 0; i < segs.length; i++) {
+    const [a, b] = segs[i];
+    const m = end ? a : b;
+    if (m[0] !== pt[0] || m[1] !== pt[1]) continue;
+    if (first < 0) first = i;
+    const cx = end ? b[0] - pt[0] : pt[0] - a[0];
+    const cy = end ? b[1] - pt[1] : pt[1] - a[1];
+    if ((!cx && !cy) || (++nz && Number.isNaN(ref))) continue;
+    let d =
+      rx === -cx && ry === -cy ? -Math.PI : -s * (Math.atan2(cy, cx) - ref);
+    if (d >= Math.PI) d -= 2 * Math.PI;
+    else if (d < -Math.PI) d += 2 * Math.PI;
+    if (d > bestT) [bestT, best] = [d, i];
+  }
+  return nz > 1 && best >= 0 ? best : first;
+}
+
+// Split closed walks at pinch vertices and strip zero-area spikes from CW holes
+function splitPinchedRing(ring: Position[], dropZero = false): Position[][] {
+  const out: Position[][] = [];
+  const stack: Position[] = [];
+  const seen = new Map<string, number>();
+  const emit = (r: Position[], a: number) =>
+    out.push(...(a < 0 && !dropZero ? splitPinchedRing(r, true) : [r]));
+  for (let i = 0; i < ring.length - 1; i++) {
+    const p = ring[i];
+    const k = `${p[0]},${p[1]}`;
+    const prev = seen.get(k);
+    if (prev !== undefined && stack.length - prev >= (dropZero ? 2 : 3)) {
+      const sub = [...stack.slice(prev), p];
+      const a = ringArea2(sub);
+      if (a || (dropZero && sub.some((q) => q[0] !== p[0] || q[1] !== p[1]))) {
+        if (a) emit(sub, a);
+        for (let j = prev + 1; j < stack.length; j++)
+          seen.delete(`${stack[j][0]},${stack[j][1]}`);
+        stack.length = prev + 1;
+        continue;
+      }
+    }
+    seen.set(k, stack.length);
+    stack.push(p);
+  }
+  stack.push(ring[ring.length - 1]);
+  const remA = stack.length >= 4 ? ringArea2(stack) : 0;
+  if (remA) emit(stack, remA);
+  if (!out.length) return dropZero || ringArea2(ring) < 0 ? [] : [ring];
+  if (out.length > 1 || dropZero) return out;
+  const [qx, qy] = out[0][0];
+  const sp =
+    remA < 0
+      ? out[0].length < ring.length
+      : stack.some((p) => p[0] !== qx || p[1] !== qy);
+  return sp && ringArea2(out[0]) < 0 ? out : [ring];
+}
+
+// Twice the planar signed shoelace area of a closed ring (positive = CCW; 0 under roundoff)
+function ringArea2(ring: Position[]): number {
+  const [x0, y0] = ring[0];
+  let [sum, err] = [0, 0];
+  for (let i = 0; i < ring.length - 1; i++) {
+    const p = (ring[i][0] - x0) * (ring[i + 1][1] - y0);
+    const q = (ring[i + 1][0] - x0) * (ring[i][1] - y0);
+    sum += p - q;
+    err += Math.abs(p) + Math.abs(q);
+  }
+  return Math.abs(sum) <= err * ring.length * Number.EPSILON ? 0 : sum;
 }
 
 // True when the grid lies inside [lowerBand, upperBand), handling 1-ULP collapsed segments
@@ -789,9 +821,7 @@ function isFullBand(
     }
   }
   if (allIn) return hasStrictBelow;
-  const hasSeg = (s: ReadonlyArray<Position[]>) =>
-    s.some(([a, b]) => a[0] !== b[0] || a[1] !== b[1]);
-  if (hasSeg(prev) || hasSeg(curr)) return false;
+  if (hasUncancelledSeg(prev) || hasUncancelledSeg(curr)) return false;
   for (let y = 0; y < matrix.length - 1; y++) {
     for (let x = 0; x < matrix[0].length - 1; x++) {
       const avg =
@@ -805,6 +835,22 @@ function isFullBand(
   return true;
 }
 
+const segKey = (a: Position, b: Position) => `${a[0]},${a[1]}|${b[0]},${b[1]}`;
+
+// True when non-zero segments remain after cancelling exact opposites within one threshold
+function hasUncancelledSeg(s: ReadonlyArray<Position[]>): boolean {
+  const bal = new Map<string, number>();
+  for (const [a, b] of s) {
+    if (a[0] === b[0] && a[1] === b[1]) continue;
+    const fwd = a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
+    const k = fwd ? segKey(a, b) : segKey(b, a);
+    const v = (bal.get(k) || 0) + (fwd ? 1 : -1);
+    if (v) bal.set(k, v);
+    else bal.delete(k);
+  }
+  return bal.size > 0;
+}
+
 // Cancel exact opposite non-zero-length segments between adjacent thresholds
 function mergeBandSegments(
   prev: Position[][],
@@ -814,22 +860,19 @@ function mergeBandSegments(
   for (let i = 0; i < rev.length; i++) {
     const [a, b] = rev[i];
     if (a[0] === b[0] && a[1] === b[1]) continue;
-    const k = `${b[0]},${b[1]}|${a[0]},${a[1]}`;
+    const k = segKey(b, a);
     const list = revIdx.get(k);
     if (list) list.push(i);
     else revIdx.set(k, [i]);
   }
   const skip = new Set<number>();
   const merged = prev.filter(([a, b]) => {
-    const list = revIdx.get(`${a[0]},${a[1]}|${b[0]},${b[1]}`);
-    if (!list || list.length === 0) return true;
+    const list = revIdx.get(segKey(a, b));
+    if (!list?.length) return true;
     skip.add(list.pop()!);
     return false;
   });
-  for (let i = 0; i < rev.length; i++) {
-    if (!skip.has(i)) merged.push(rev[i]);
-  }
-  return merged;
+  return merged.concat(rev.filter((_, i) => !skip.has(i)));
 }
 
 export { isobands };
